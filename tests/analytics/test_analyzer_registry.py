@@ -63,9 +63,9 @@ class AnalyzerRegistryTests(unittest.TestCase):
         registry = default_registry()
         self.assertEqual(
             [analyzer.analyzer_id for analyzer in registry],
-            ["media.duplicates", "text.links.duplicates"],
+            ["media.duplicates", "text.links.duplicates", "text.embedding.retrieval"],
         )
-        self.assertEqual([analyzer.version for analyzer in registry], ["1", "1"])
+        self.assertEqual([analyzer.version for analyzer in registry], ["1", "1", "1"])
 
 
 if __name__ == "__main__":
