@@ -16,7 +16,11 @@ from analytics.analysis_store import (
     StageSpec,
     StageStatus,
 )
-from analytics.analyzers import MediaDuplicateAnalyzer, TextLinkDuplicateAnalyzer
+from analytics.analyzers import (
+    EmbeddingRetrievalAnalyzer,
+    MediaDuplicateAnalyzer,
+    TextLinkDuplicateAnalyzer,
+)
 from analytics.analyzer import (
     AnalysisCancelled,
     AnalysisContext,
@@ -29,6 +33,7 @@ from analytics.analyzer import (
     ProgressReporter,
     default_registry,
 )
+from analytics.evaluation import RetrievalMetrics, evaluate_retrieval
 from analytics.models import (
     CoverageSummary,
     ForwardChild,
@@ -50,6 +55,9 @@ from analytics.models import (
 )
 from analytics.privacy import Pseudonymizer, resolve_safe_path
 from analytics.providers import (
+    EmbeddingBatch,
+    EmbeddingError,
+    EmbeddingProvider,
     GenerationBudget,
     GenerationError,
     GenerationMessage,
@@ -57,6 +65,7 @@ from analytics.providers import (
     GenerationRequest,
     GenerationRequestError,
     GenerationResponse,
+    HashingEmbeddingProvider,
     MockGenerationProvider,
     OpenAICompatibleGenerationProvider,
     TokenUsage,
@@ -87,6 +96,10 @@ __all__ = [
     "Cancellation",
     "ChatSourceAdapter",
     "CoverageSummary",
+    "EmbeddingBatch",
+    "EmbeddingError",
+    "EmbeddingProvider",
+    "EmbeddingRetrievalAnalyzer",
     "ForwardChild",
     "GenerationBudget",
     "GenerationError",
@@ -96,6 +109,7 @@ __all__ = [
     "GenerationRequestError",
     "GenerationResponse",
     "GroupInfo",
+    "HashingEmbeddingProvider",
     "JsonlExportAdapter",
     "LinkMeta",
     "LocalEvidenceLocator",
@@ -113,6 +127,7 @@ __all__ = [
     "ProgressReporter",
     "Pseudonymizer",
     "QuoteRef",
+    "RetrievalMetrics",
     "RunManifest",
     "RunRecord",
     "RunStatus",
@@ -134,6 +149,7 @@ __all__ = [
     "TypeCoverage",
     "build_facts",
     "default_registry",
+    "evaluate_retrieval",
     "make_stable_message_id",
     "resolve_safe_path",
 ]

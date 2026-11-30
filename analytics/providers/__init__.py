@@ -1,4 +1,13 @@
 """Typed local/remote provider contracts for ChatLens analytics."""
+from analytics.providers.embedding import (
+    EmbeddingBatch,
+    EmbeddingConfigurationError,
+    EmbeddingError,
+    EmbeddingInputError,
+    EmbeddingProvider,
+    HashingEmbeddingProvider,
+    cosine_similarity,
+)
 from analytics.providers.generation import (
     GenerationBudget,
     GenerationBudgetExceeded,
@@ -23,6 +32,11 @@ from analytics.providers.generation import (
 from analytics.providers.schema import SchemaValidationError, validate_json_schema
 
 __all__ = [
+    "EmbeddingBatch",
+    "EmbeddingConfigurationError",
+    "EmbeddingError",
+    "EmbeddingInputError",
+    "EmbeddingProvider",
     "GenerationBudget",
     "GenerationBudgetExceeded",
     "GenerationConfigurationError",
@@ -37,11 +51,13 @@ __all__ = [
     "GenerationResponseError",
     "GenerationSchemaError",
     "GenerationTimeout",
+    "HashingEmbeddingProvider",
     "MockGenerationProvider",
     "OpenAICompatibleGenerationProvider",
     "ProviderDisabled",
     "SchemaValidationError",
     "TokenUsage",
+    "cosine_similarity",
     "estimate_tokens",
     "validate_json_schema",
 ]

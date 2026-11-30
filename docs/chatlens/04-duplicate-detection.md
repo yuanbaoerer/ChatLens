@@ -31,3 +31,15 @@ Clusters: exact equivalence grouped by key; approximate semantic joins checked a
 - Forwards: top-level and nested forward text/link children are scanned; evidence IDs are child IDs where applicable. Link text is not double-counted as text.
 - Privacy/output: raw text and titles are never emitted; text clusters expose only length/short-form and opaque cluster IDs. Canonical link URLs are emitted locally for report drill-down. Evidence IDs and all outputs are bounded by `max_clusters`, `max_member_ids` and `max_evidence_ids`.
 - No semantic near matching or model calls are part of CL-04; deterministic exact grouping only. Link-title-only records are excluded rather than guessed.
+
+## CL-07 local embedding retrieval
+
+`text.embedding.retrieval` v1 adds bounded semantic candidates without network calls:
+
+- Provider: `HashingEmbeddingProvider` (NFKC + casefold, word and character 2–3-gram features, signed feature hashing, top-64 features, L2 normalization). Deterministic across runs and platforms; no model download, raw-text logging or external service. `EmbeddingProvider` is the seam for a future opt-in remote provider; CL-07 ships only the local baseline.
+- Eligibility: top-level and forward-child text messages. Blank, placeholder-only and shorter-than-`min_text_chars` (default 13) text is excluded and counted; link messages stay with CL-04.
+- Exact bypass: identical normalized text is grouped and excluded from retrieval (`exact_pairs_excluded`); `text.links.duplicates` owns exact duplicates. Exact groups are never embedded for pairwise comparison.
+- Retrieval: sparse postings over normalized vectors, top-K per message (`top_k` default 5), same `time_window_days` (default 30; 0 disables), `min_similarity` default 0.25. Each unordered pair is emitted once with its best directional rank and maximum similarity. Output is candidates only: no decision, no cluster merge, no transitive grouping.
+- Bounds: `max_items` (1000), `max_comparisons` (2,000,000 posting visits), `max_postings_per_dimension` (128; common stopword-like dimensions are skipped), `max_candidates` (5000), `max_evidence_ids` (5000), `max_text_chars` (2000). Truncation is counted in `coverage` and `diagnostics`; it is never silent.
+- Privacy/output: no raw text, titles or vectors are emitted. Candidates contain evidence IDs, similarity (an uncalibrated candidate score), rank and time distance; embeddings stay in memory.
+- Evaluation: `analytics.evaluation.evaluate_retrieval` measures symmetric candidate Recall@K and labeled precision against frozen labeled pairs, with `None` for undefined denominators. Distant repeats are measured by running with a wider `time_window_days`; the default window may exclude them by design.
