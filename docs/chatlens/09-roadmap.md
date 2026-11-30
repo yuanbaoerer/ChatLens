@@ -13,7 +13,8 @@ Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logi
 | CL-04 | Text/link/forward detection merged in [PR #6](https://github.com/yuanbaoerer/ChatLens/pull/6) (`8a1ef62`). | 93 Analytics tests and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native workspace-lock, WebView2 demo and WeChat integration checks remain pending. |
 | CL-05 | Generation provider merged in [PR #7](https://github.com/yuanbaoerer/ChatLens/pull/7) (`2167242`). | 116 Analytics tests and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native workspace-lock, WebView2 demo and WeChat integration checks remain pending. |
 | CL-06 | Objective/roast summary merged in [PR #8](https://github.com/yuanbaoerer/ChatLens/pull/8) (`1bb11df`). | 149 Analytics tests (including 33 CL-06 summary tests) and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native workspace-lock, WebView2 demo and WeChat integration checks remain pending. |
-| CL-07 | Local embedding retrieval implemented on `feat/cl-07-embedding-retrieval` in [PR #10](https://github.com/yuanbaoerer/ChatLens/pull/10); pending review. | 170 Analytics tests (including 21 CL-07 provider/retrieval/evaluation tests) and 8 Moect baseline tests passed in WSL with Python 3.11 on 2026-11-30. Windows native workspace-lock, WebView2 demo and WeChat integration checks remain pending. |
+| CL-07 | Local embedding retrieval merged in [PR #10](https://github.com/yuanbaoerer/ChatLens/pull/10) (`8688ebf`). | 170 Analytics tests (including 21 CL-07 provider/retrieval/evaluation tests) and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native workspace-lock, WebView2 demo and WeChat integration checks remain pending. |
+| CL-08 | Next implementation task. | Planned scope is the Jev decision provider: official API contract verified, mock/real test, and failure uncertainty. |
 
 ## Task roadmap
 
