@@ -16,7 +16,8 @@ Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logi
 | CL-07 | Local embedding retrieval merged in [PR #10](https://github.com/yuanbaoerer/ChatLens/pull/10) (`8688ebf`). | 170 Analytics tests (including 21 CL-07 provider/retrieval/evaluation tests) and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native workspace-lock, WebView2 demo and WeChat integration checks remain pending. |
 | CL-08 | Jev decision provider merged in [PR #12](https://github.com/yuanbaoerer/ChatLens/pull/12) (`115fbde`). | 197 Analytics tests (including 27 CL-08 decision provider/policy tests) and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Official TypeSafe contract verified from documentation; a live authorized endpoint call remains pending. Windows native checks remain pending. |
 | CL-09 | Semantic decision and clustering merged in [PR #14](https://github.com/yuanbaoerer/ChatLens/pull/14) (`6f30f28`). | 213 Analytics tests (including 16 CL-09 clustering tests) and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native checks remain pending. |
-| CL-10 | Activity and topics implemented on `feat/cl-10-activity-topics` in [PR #16](https://github.com/yuanbaoerer/ChatLens/pull/16); pending review. | 234 Analytics tests (including 21 CL-10 activity/topic tests) and 8 Moect baseline tests passed in WSL with Python 3.11 on 2026-12-01. Windows native checks remain pending. |
+| CL-10 | Activity and topics merged in [PR #16](https://github.com/yuanbaoerer/ChatLens/pull/16) (`90b387a`). | 234 Analytics tests (including 21 CL-10 activity/topic tests) and 8 Moect baseline tests passed in WSL with Python 3.11 before merge. Windows native checks remain pending. |
+| CL-11 | Next implementation task. | Planned scope is the GUI workflow for group/date-range selection, coverage/quality, progress/cancel and consent. |
 
 ## Task roadmap
 
