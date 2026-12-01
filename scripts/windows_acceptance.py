@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,7 @@ class StepResult:
     output_tail: str = ""
     note: str = ""
     error: str | None = None
+    required: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +65,7 @@ class StepResult:
             "output_tail": self.output_tail,
             "note": self.note,
             "error": self.error,
+            "required": self.required,
         }
 
 
@@ -212,6 +214,7 @@ def run_step(
             command=command,
             note=step.note,
             error="requires_windows",
+            required=step.required,
         )
     started = time.monotonic()
     try:
@@ -233,6 +236,7 @@ def run_step(
             command=command,
             output_tail=_tail((completed.stdout or "") + (completed.stderr or "")),
             note=step.note,
+            required=step.required,
         )
     except FileNotFoundError:
         return StepResult(
@@ -243,6 +247,7 @@ def run_step(
             command=command,
             note=step.note,
             error="command_not_found",
+            required=step.required,
         )
     except subprocess.TimeoutExpired:
         return StepResult(
@@ -253,6 +258,7 @@ def run_step(
             command=command,
             note=step.note,
             error="timeout",
+            required=step.required,
         )
     except OSError as error:
         return StepResult(
@@ -263,6 +269,7 @@ def run_step(
             command=command,
             note=step.note,
             error=type(error).__name__,
+            required=step.required,
         )
 
 
@@ -363,20 +370,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 command=_sanitize(" ".join(step.command)),
                 note=step.note,
                 error="inno_setup_not_found",
+                required=step.required,
             ))
             continue
         result = run_step(step)
         if result.status == "pass" and step.name == "host-self-check":
             valid, error = validate_selfcheck(ROOT / "windows-selfcheck.json")
             if not valid:
-                result = StepResult(
-                    **{**result.__dict__, "status": "fail", "error": error or "selfcheck_not_ok"}
+                result = replace(
+                    result,
+                    status="fail",
+                    error=error or "selfcheck_not_ok",
                 )
         if result.status == "pass" and step.name == "packaged-self-check":
             valid, error = validate_selfcheck(ROOT / "dist-selfcheck.json")
             if not valid:
-                result = StepResult(
-                    **{**result.__dict__, "status": "fail", "error": error or "selfcheck_not_ok"}
+                result = replace(
+                    result,
+                    status="fail",
+                    error=error or "selfcheck_not_ok",
                 )
         if result.status == "pass" and step.name == "package-build":
             files = (

@@ -88,6 +88,31 @@ class WindowsAcceptanceTests(unittest.TestCase):
         broken.write_text("{", encoding="utf-8")
         self.assertFalse(ACCEPTANCE.validate_selfcheck(broken)[0])
 
+    def test_complete_requires_no_skipped_required_steps(self):
+        report = ACCEPTANCE.AcceptanceReport(platform={}, started_at="2026-01-01T00:00:00+00:00")
+        report.steps.append(ACCEPTANCE.StepResult(
+            name="required",
+            status="skip",
+            exit_code=None,
+            duration_seconds=0.0,
+            command="synthetic",
+            required=True,
+        ))
+        self.assertTrue(report.ok)
+        self.assertFalse(report.complete)
+        self.assertIn("required", json.dumps(report.to_dict()))
+
+        optional = ACCEPTANCE.AcceptanceReport(platform={}, started_at="2026-01-01T00:00:00+00:00")
+        optional.steps.append(ACCEPTANCE.StepResult(
+            name="optional",
+            status="skip",
+            exit_code=None,
+            duration_seconds=0.0,
+            command="synthetic",
+            required=False,
+        ))
+        self.assertTrue(optional.complete)
+
     def test_repository_license_files(self):
         checks = ACCEPTANCE.required_license_files()
         self.assertTrue(checks["license"])
