@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
 
-REDACTION_VERSION = "regex-v5"
+REDACTION_VERSION = "regex-v6"
 
 
 class Pseudonymizer:
@@ -69,6 +70,7 @@ class Pseudonymizer:
 # Boundaries must be ASCII-aware: Python's `\w` and `\b` include CJK, so `\b`
 # would fail to match a URL/ID directly after a Chinese character.
 _REDACTION_PATTERNS = (
+    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[密钥]"),
     (re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE), "[链接]"),
     (re.compile(r"(?<![A-Za-z0-9])www\.[^\s<>\"']+", re.IGNORECASE), "[链接]"),
     # ASCII local parts are handled first so Chinese prose before an ASCII
@@ -118,6 +120,23 @@ _REDACTION_PATTERNS = (
             re.IGNORECASE,
         ),
         "[微信ID]",
+    ),
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            re.DOTALL,
+        ),
+        "[密钥]",
+    ),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "[密钥]"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"), "[密钥]"),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])"), "[密钥]"),
+    (
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|access[_-]?token|secret[_-]?key)\b\s*[:=]\s*"
+            r"[\"']?[A-Za-z0-9._~+/=-]{8,}"
+        ),
+        "[密钥]",
     ),
     (
         re.compile(
@@ -179,6 +198,32 @@ def redact_text(
         )
     value = _MENTION_PATTERN.sub("[提及]", value)
     return value[:max_chars]
+
+
+def ensure_private_directory(path: Path | str, *, exist_ok: bool = True) -> Path:
+    """Create a local directory and restrict POSIX access to its owner.
+
+    Windows ACLs are handled by the desktop host; this helper does not pretend
+    a POSIX mode is an ACL. On POSIX, failure to set 0700 propagates so callers
+    do not silently keep a readable analysis workspace.
+    """
+    target = Path(path)
+    target.mkdir(parents=True, exist_ok=exist_ok)
+    if os.name != "nt":
+        target.chmod(0o700)
+    return target
+
+
+def ensure_private_file(path: Path | str, *, missing_ok: bool = True) -> Path:
+    """Restrict a local file to owner read/write on POSIX; Windows is a no-op."""
+    target = Path(path)
+    if os.name != "nt":
+        try:
+            target.chmod(0o600)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+    return target
 
 
 def resolve_safe_path(root: Path, relative_path: str, *, base: Path | None = None) -> Path | None:

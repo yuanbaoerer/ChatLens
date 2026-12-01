@@ -14,6 +14,7 @@ from typing import Any, Iterator
 
 from analytics.analyzer import AnalysisResult, ArtifactRef
 from analytics.models import TimeRange
+from analytics.privacy import ensure_private_directory, ensure_private_file
 
 
 class RunStatus(str, Enum):
@@ -351,7 +352,7 @@ class RunStore:
         path = Path(workspace)
         if path.exists() and not path.is_dir():
             raise ValueError("analysis workspace must be a directory")
-        path.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(path)
         self.workspace = path.resolve()
         self.db_path = self.workspace / self.DB_FILENAME
         self._initialize()
@@ -370,6 +371,8 @@ class RunStore:
             raise
         finally:
             connection.close()
+            for suffix in ("", "-wal", "-shm"):
+                ensure_private_file(Path(str(self.db_path) + suffix))
 
     def _initialize(self) -> None:
         with self._connect() as connection:

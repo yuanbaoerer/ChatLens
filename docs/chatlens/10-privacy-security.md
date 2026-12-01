@@ -5,3 +5,21 @@ Default local processing and scoped single group/date. User must have appropriat
 Local storage separate analytics workspace, least-privilege file access, safe path resolution, no credentials/raw messages in logs, telemetry, git, CI or release. Protect API keys with OS credential store or environment; no plaintext committed config. Ignore run artifacts, fixtures with real data, database/media/cache/export folders; verify existing ignores before editing. Provide clear deletion controls and retention settings. Export redacted by default; review before sharing. No automatic remote URL fetching. Treat message text/HTML/links as untrusted; escape report, validate paths/URLs, prevent prompt injection and arbitrary code/tool execution. Only typed provider requests with bounded payloads; fail closed when authorization absent.
 
 Tests: no network when disabled, only selected group/time data, no raw IDs or secrets in payload/log, malicious text and HTML, traversal, partial/error and cancellation. Audit upstream updater before distribution: do not silently install upstream builds over fork or impersonate upstream; isolate release/config identity before packaging. Review third-party licenses and dependencies; GPL compliance does not resolve separate data access risks.
+
+## CL-14 privacy/security hardening (WSL scope)
+
+Implemented on branch `feat/cl-14-privacy-security`:
+
+- **Redaction `regex-v6`** adds PEM private-key blocks, `Bearer` tokens, AWS access keys, Google API keys, JWTs and `api_key=`/`access_token=`/`secret_key=` assignments. JWTs are matched before generic domain/link rules so the whole token is removed. Existing URL/email/phone/WeChat/secret/mention tests remain green.
+- **Consent scope binding**: `WorkflowService.start()` now rejects options whose `include_forward_children` or `ai_stages` differ from the previewed options. A caller can add `consent=True` at start, but cannot silently expand the data or provider scope after preview; the user must create a new preview.
+- **Opt-in enforcement**: disabled decision/generation providers stay out of `available_ai_stages`; preview reports `requested_ai_stages_unavailable`, and start raises `WorkflowUnavailable` without calling the provider.
+- **Filesystem isolation**: on POSIX, the analysis workspace and each run directory are created/chmodded `0700`; `analysis-runs.db` and its WAL/SHM sidecars are `0600`. Path-component validation for run IDs and artifact containment remains enforced.
+- **Deletion coverage**: tests verify deleting a terminal run removes its workspace artifacts and database row; active-run deletion is still refused.
+
+Evidence: `tests/analytics/test_privacy_security.py` covers secret shapes, redaction version, POSIX modes, traversal, artifact deletion, consent-scope changes and disabled-provider opt-in. Full WSL results are recorded in `09-roadmap.md`.
+
+Not yet verified or implemented:
+- Windows ACL/DPAPI credential storage and Windows-native log destinations; POSIX modes are not Windows ACLs.
+- Retention-period settings and automatic age/count purge (explicit deletion exists).
+- Real provider payload/log inspection with authorized data, live endpoint calls, and Windows native checks.
+- The branch is stacked on CL-13 (`feat/cl-13-evaluation`) until PR #20 merges.

@@ -736,6 +736,13 @@ class WorkflowService:
             raise TypeError("options must be WorkflowOptions or None")
         if not selected.consent:
             raise WorkflowConsentRequired("explicit consent is required before analysis")
+        if (
+            selected.include_forward_children != entry.options.include_forward_children
+            or selected.ai_stages != entry.options.ai_stages
+        ):
+            raise WorkflowConsentRequired(
+                "options changed after preview; create a new preview before starting"
+            )
         available = set(self._available_ai_stages())
         unavailable = [stage for stage in selected.ai_stages if stage not in available]
         if unavailable:
