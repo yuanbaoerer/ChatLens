@@ -7,6 +7,14 @@ from analytics.reporting.summary import (
     SummaryResult,
     build_facts,
 )
+from analytics.reporting.topics import (
+    TopicComposer,
+    TopicConfig,
+    TopicError,
+    TopicGroundingError,
+    TopicInputError,
+    TopicResult,
+)
 
 __all__ = [
     "SummaryComposer",
@@ -14,5 +22,11 @@ __all__ = [
     "SummaryGroundingError",
     "SummaryInputError",
     "SummaryResult",
+    "TopicComposer",
+    "TopicConfig",
+    "TopicError",
+    "TopicGroundingError",
+    "TopicInputError",
+    "TopicResult",
     "build_facts",
 ]

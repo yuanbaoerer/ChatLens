@@ -22,7 +22,7 @@ Prompts versioned under analytics/prompts; separate facts and style. Example roa
 
 ## CL-06 objective/roast summary implementation
 
-`analytics/reporting/summary.py` composes the report narrative; CL-12 owns the full report/export and CL-16 owns exact quotes.
+`analytics.reporting.summary.py` composes the report narrative; CL-12 owns the full report/export and CL-16 owns exact quotes.
 
 - Deterministic facts are built from snapshot coverage and analyzer coverage only (`F1..Fn`), including message totals, time range, media/text duplicate counts and truncation counters. Analyzer metrics are prioritized before detailed kind/date breakdowns; any omitted facts are reported by an appended `facts_truncated` fact and diagnostic. Facts never contain raw chat text, links, paths or identifiers.
 - Chat items are flattened from top-level messages and named forward children, using evidence IDs, pseudonyms, timestamps and redacted reply context. Repeated cluster members from CL-03/CL-04 are omitted only for exact-duplicate relations; same-meme-template/uncertain relations remain distinct. URLs, emails (including Unicode/IDN and trailing punctuation), phones, WeChat/secret-like IDs, @mentions and long digit sequences are redacted; link/media paths are replaced by markers. Redaction fails closed at ambiguous boundaries. Caller-authorized member names can be supplied as `redact_terms`, including spaced names, and are applied before mention redaction. Reply target IDs are citable only when present in the snapshot.
@@ -31,3 +31,18 @@ Prompts versioned under analytics/prompts; separate facts and style. Example roa
 - All three prompt versions live under `analytics/prompts` (`cl-06-chunk-v1`, `cl-06-fact-v1`, `cl-06-style-v1`) and each result carries versioned prompt SHA-256 hashes covering system text, user template, schema, version and serialization behavior. Chat/chunk/fact data is JSON-escaped inside explicit untrusted-data delimiters; system prompts forbid tool/link execution and invention.
 - Final grounding rejects unknown evidence/fact IDs, unsupported numbers, quoted material and unsupported schema output. CL-06 intentionally emits no quotes; CL-16 will add verbatim quotation validation.
 - Empty snapshots return an honest deterministic no-content result without provider calls, distinguishing `no_summary_content` and reporting `facts_truncated` when applicable. Provider failures/cancellation propagate; CL-12 can render partial/failed states. Budgets, schema validation, request/response caps and credential opt-in come from CL-05.
+
+## CL-10 activity and topic implementation
+
+`analytics.analyzers.activity.ActivityAnalyzer` (`activity.stats`) is deterministic, network-free and registered in the default registry.
+
+- Counts analyzed messages, kinds, senders and local-time hour/weekday/date buckets. Top-level messages are the default activity scope; `include_forward_children=True` also counts named forward children. `forward_child_messages` is always reported separately.
+- Local time uses the snapshot timezone through `zoneinfo`. On environments without IANA tzdata (notably some Windows installs), callers can pass `utc_offset_minutes` (for example `480` for UTC+8); `timezone_source` records `zoneinfo`, `configured_offset` or `utc_fallback`. A fallback is explicit in diagnostics, never silent.
+- Bounds: `max_senders` (50), `max_dates` (400), `max_evidence_ids` (5000). Output contains counts, pseudonymous sender labels, UTC timestamps and local buckets only; no message text.
+
+`analytics.reporting.topics.TopicComposer` labels topics from bounded chunks with a `GenerationProvider`; it is a typed composer, not a service analyzer yet.
+
+- Reuses `analytics.reporting.context` for redacted item collection and token/message chunking; CL-06 now uses the same helpers with unchanged behavior (33 summary tests remain green).
+- Prompt `cl-10-topic-v1` asks only for labels plus evidence IDs per chunk. Code validates every evidence ID against that chunk (including in-snapshot reply targets), normalizes labels, rejects digits/control characters/sensitive patterns and merges identical labels across chunks. Counts are the number of distinct assigned evidence IDs; the model never supplies counts, quotes or numeric claims.
+- Bounds: `max_chunk_tokens` (1200), `max_chunks` (12, sampled evenly), `max_messages_per_chunk` (150), `max_message_chars` (400), `max_topics` (10), `max_evidence_ids_per_topic` (50), `max_evidence_ids` (5000). Empty snapshots make no provider call; provider errors propagate; cancellation is cooperative.
+- Output contains topic labels, counts, evidence IDs, chunk hits, first/last seen, coverage, usage and prompt hashes; no raw chat text. Request payloads are redacted and JSON-escaped inside untrusted-data delimiters.
