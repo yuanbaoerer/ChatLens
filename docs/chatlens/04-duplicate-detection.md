@@ -43,3 +43,15 @@ Clusters: exact equivalence grouped by key; approximate semantic joins checked a
 - Bounds: `max_items` (1000), `max_comparisons` (2,000,000 posting visits), `max_postings_per_dimension` (128; common stopword-like dimensions are skipped), `max_candidates` (5000), `max_evidence_ids` (5000), `max_text_chars` (2000). Truncation is counted in `coverage` and `diagnostics`; it is never silent.
 - Privacy/output: no raw text, titles or vectors are emitted. Candidates contain evidence IDs, similarity (an uncalibrated candidate score), rank and time distance; embeddings stay in memory.
 - Evaluation: `analytics.evaluation.evaluate_retrieval` measures symmetric candidate Recall@K and labeled precision against frozen labeled pairs, with `None` for undefined denominators. Distant repeats are measured by running with a wider `time_window_days`; the default window may exclude them by design.
+
+## CL-09 semantic decision and clustering
+
+`analytics.clustering.semantic` composes CL-07 retrieval output with CL-08 decisions:
+
+- Input: an immutable snapshot plus bounded retrieval candidates. The caller supplies an opted-in `DecisionProvider`, an optional `DecisionPolicy` and `SemanticClusteringConfig`. The engine is a typed module, not a service analyzer yet; CL-11/CL-12 own GUI/report wiring.
+- Questions: the four required atomic Nouls (same event, equivalent claims, new material claim, contradiction) plus optional same-meme-template when the provider declares support.
+- Edges: accepted `semantic_duplicate` edges form clusters. `same_event_with_update` is rejected as `update_veto`, `contradictory` as `conflict_veto`, `same_meme_template` as `template_relation`, and `unrelated` as `unrelated`. Provider/policy failures are `uncertain`; unknown or blank evidence is rejected before any provider call.
+- Clusters: a member joins only through the cluster representative. An accepted edge to a non-representative member is `deferred` (`representative_required`); an accepted edge joining two existing clusters is `bridge_rejected` (`cross_cluster_bridge`). No transitive union by connected components. Conflict/update inside an existing cluster marks `review_required`.
+- Metrics: `confirmed_duplicate_occurrences = sum(cluster size - 1)` for review-free disjoint clusters only; review-required occurrences are reported separately. Edges, rejected/uncertain/deferred candidates and truncation counters are retained.
+- Bounds and privacy: `max_decisions` (200 provider calls), `max_clusters` (1000), `max_member_ids` (1000), `max_evidence_ids` (5000), `max_edges` (1000). Output contains evidence IDs, relation, uncalibrated probabilities, provider/model, timestamps and cluster metadata only; no raw message text. Decisions are optional: deterministic-only analysis remains usable without a provider.
+- Tests cover update/conflict vetoes, A~B~C bridge non-merge, cross-cluster bridges, star clusters, provider failure uncertainty, bounds, determinism and cancellation.

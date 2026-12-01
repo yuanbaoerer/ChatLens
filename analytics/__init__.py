@@ -33,6 +33,16 @@ from analytics.analyzer import (
     ProgressReporter,
     default_registry,
 )
+from analytics.clustering import (
+    SemanticCluster,
+    SemanticClusteringConfig,
+    SemanticClusteringInputError,
+    SemanticClusteringResult,
+    SemanticClusterer,
+    SemanticEdge,
+    SemanticEdgeStatus,
+    cluster_semantics,
+)
 from analytics.evaluation import RetrievalMetrics, evaluate_retrieval
 from analytics.models import (
     CoverageSummary,
@@ -156,6 +166,13 @@ __all__ = [
     "RunRecord",
     "RunStatus",
     "RunStore",
+    "SemanticCluster",
+    "SemanticClusteringConfig",
+    "SemanticClusteringInputError",
+    "SemanticClusteringResult",
+    "SemanticClusterer",
+    "SemanticEdge",
+    "SemanticEdgeStatus",
     "Snapshot",
     "SnapshotBuilder",
     "SqliteArchiveAdapter",
@@ -173,6 +190,7 @@ __all__ = [
     "TypeCoverage",
     "TypeSafeJevProvider",
     "build_facts",
+    "cluster_semantics",
     "default_registry",
     "evaluate_decision",
     "evaluate_retrieval",
