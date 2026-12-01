@@ -63,4 +63,4 @@ checks above.
 
 | Date | Environment | Result | Notes |
 |---|---|---|---|
-| pending | Windows GitHub runner | pending | Added with CL-15 tooling; fill from the workflow artifact. |
+| 2026-12-01 | GitHub Actions `windows-latest` (Windows Server 2025 `10.0.26100`, AMD64, Python 3.11.9) | Automated pass | [Run 46652913486](https://github.com/yuanbaoerer/ChatLens/actions/runs/46652913486): 300 Analytics tests, 8 Moect baseline tests, frontend build, source-host self-check, `python build.py`, and frozen `Moect.exe --self-check` all passed. Self-check covered .NET, DPAPI, AES ZIP, Excel, Silk/WAV, favorites export, fonts and game emojis. Interactive WebView2, real WeChat, installer and authorized media checks remain manual. |
