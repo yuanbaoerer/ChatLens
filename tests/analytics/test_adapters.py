@@ -321,7 +321,10 @@ class PrivacyAndTimeTests(OfflineTestCase):
         (approved / "image..png").touch()
         (approved / "local.png").symlink_to("image..png")
         (approved / "outside.png").symlink_to(self.root / "outside.png")
-        self.assertEqual(resolve_safe_path(approved, "local.png"), approved / "image..png")
+        self.assertEqual(
+            resolve_safe_path(approved, "local.png"),
+            (approved / "image..png").resolve(),
+        )
         for invalid in ("../outside.png", "outside.png", r"C:\sample.png", r"C:sample.png", "/sample.png"):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(resolve_safe_path(approved, invalid))

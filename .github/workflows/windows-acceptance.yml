@@ -35,6 +35,10 @@ jobs:
       - name: Run Windows acceptance
         run: python scripts/windows_acceptance.py --output windows-acceptance.json
 
+      - name: Windows test diagnostics
+        if: failure()
+        run: python -m unittest discover -s tests/analytics -p "test_*.py" -v
+
       - name: Upload acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4

@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import unittest
+import urllib.error
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -359,15 +360,18 @@ class GenerationProviderTests(unittest.TestCase):
             provider.generate(self.request())
 
     def test_real_provider_reports_network_error(self):
-        import socket
+        class BrokenOpener:
+            def open(self, request, timeout=None):
+                raise urllib.error.URLError(ConnectionRefusedError("synthetic refusal"))
 
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        endpoint = f"http://127.0.0.1:{port}/v1/chat/completions"
-        provider = self.provider(endpoint, enabled=True, timeout=0.2)
-        with self.assertRaises(GenerationNetworkError):
-            provider.generate(self.request())
+        provider = self.provider(
+            "https://example.invalid/v1/chat/completions",
+            enabled=True,
+            timeout=0.2,
+        )
+        with patch.object(provider, "_opener", BrokenOpener()):
+            with self.assertRaises(GenerationNetworkError):
+                provider.generate(self.request())
 
     def test_real_provider_cancellation_skips_network(self):
         server, endpoint = self.start_server(self.success_payload())
