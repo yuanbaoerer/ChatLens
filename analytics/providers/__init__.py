@@ -9,6 +9,10 @@ from analytics.providers.embedding import (
     cosine_similarity,
 )
 from analytics.providers.generation import (
+    GENERATION_PROVIDER_PROFILES,
+    OPENCODE_API_KEY_ENV,
+    OPENCODE_GO_GENERATION_ENDPOINT,
+    OPENCODE_ZEN_GENERATION_ENDPOINT,
     GenerationBudget,
     GenerationBudgetExceeded,
     GenerationConfigurationError,
@@ -27,9 +31,15 @@ from analytics.providers.generation import (
     OpenAICompatibleGenerationProvider,
     ProviderDisabled,
     TokenUsage,
+    create_generation_provider,
     estimate_tokens,
 )
 from analytics.providers.decision import (
+    JEV_PROVIDER_PROFILES,
+    OPENCODE_DEFAULT_JEV_MODEL,
+    OPENCODE_GO_JEV_ENDPOINT,
+    OPENCODE_INFERENCE_JEV_ENDPOINT,
+    OPENCODE_ZEN_JEV_ENDPOINT,
     QUESTION_VERSION,
     DecisionAuthenticationError,
     DecisionBudget,
@@ -53,11 +63,21 @@ from analytics.providers.decision import (
     DecisionTimeout,
     MockDecisionProvider,
     TypeSafeJevProvider,
+    create_jev_provider,
     evaluate_decision,
 )
 from analytics.providers.schema import SchemaValidationError, validate_json_schema
 
 __all__ = [
+    "GENERATION_PROVIDER_PROFILES",
+    "JEV_PROVIDER_PROFILES",
+    "OPENCODE_API_KEY_ENV",
+    "OPENCODE_DEFAULT_JEV_MODEL",
+    "OPENCODE_GO_GENERATION_ENDPOINT",
+    "OPENCODE_GO_JEV_ENDPOINT",
+    "OPENCODE_INFERENCE_JEV_ENDPOINT",
+    "OPENCODE_ZEN_GENERATION_ENDPOINT",
+    "OPENCODE_ZEN_JEV_ENDPOINT",
     "QUESTION_VERSION",
     "DecisionAuthenticationError",
     "DecisionBudget",
@@ -107,6 +127,8 @@ __all__ = [
     "TokenUsage",
     "TypeSafeJevProvider",
     "cosine_similarity",
+    "create_generation_provider",
+    "create_jev_provider",
     "estimate_tokens",
     "evaluate_decision",
     "validate_json_schema",

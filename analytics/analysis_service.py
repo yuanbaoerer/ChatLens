@@ -6,9 +6,11 @@ import json
 import logging
 import os
 import queue
+import shutil
 import threading
 import uuid
 from collections import deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -232,13 +234,23 @@ class AnalysisService:
             raise ValueError("analysis clock must return a timezone-aware datetime")
         return value.astimezone(timezone.utc)
 
-    def submit(self, snapshot: Snapshot, context: AnalysisContext | None = None) -> str:
+    def submit(
+        self,
+        snapshot: Snapshot,
+        context: AnalysisContext | None = None,
+        *,
+        extra_analyzers: Iterable[Analyzer] = (),
+    ) -> str:
         """Persist a queued run and enqueue it; returns the new run ID."""
         if not isinstance(snapshot, Snapshot):
             raise TypeError("snapshot must be a Snapshot")
         if context is not None and not isinstance(context, AnalysisContext):
             raise TypeError("context must be an AnalysisContext or None")
-        plan = self.registry.plan()
+        extras = tuple(extra_analyzers)
+        if extras:
+            plan = AnalyzerRegistry(tuple(self.registry.analyzers) + extras).plan()
+        else:
+            plan = self.registry.plan()
         now = self._now()
         run_id = uuid.uuid4().hex
         stages = tuple(
@@ -324,6 +336,21 @@ class AnalysisService:
     def list_runs(self, limit: int = 50) -> tuple[RunRecord, ...]:
         """Return recent run records, newest first."""
         return self.store.list_runs(limit)
+
+    def delete_run(self, run_id: str) -> bool:
+        """Delete a finished/cancelled/interrupted run and its workspace artifacts."""
+        run_dir = self.run_workspace(run_id)
+        runs_root = (self.workspace / "runs").resolve()
+        with self._state_lock:
+            deleted = self.store.delete_run(run_id)
+            if not deleted:
+                return False
+            self._events.pop(run_id, None)
+            self._tokens.pop(run_id, None)
+            resolved_dir = run_dir.resolve()
+            if resolved_dir != runs_root and resolved_dir.is_relative_to(runs_root) and resolved_dir.exists():
+                shutil.rmtree(resolved_dir, ignore_errors=True)
+            return True
 
     def run_workspace(self, run_id: str) -> Path:
         """Return the per-run directory used for artifacts and analyzer files."""
@@ -501,6 +528,7 @@ class AnalysisService:
         succeeded: set[str] = set()
         failed: set[str] = set()
         skipped: set[str] = set()
+        completed_outputs: dict[str, Mapping[str, object]] = {}
 
         for stage, analyzer in zip(request.stages, request.plan):
             if request.cancellation.is_cancelled:
@@ -530,10 +558,11 @@ class AnalysisService:
             progress = ProgressReporter(
                 self._progress_callback(request.run_id, stage.analyzer_id)
             )
+            stage_context = replace(request.context, stage_outputs=dict(completed_outputs))
             try:
                 result = analyzer.run(
                     request.snapshot,
-                    request.context,
+                    stage_context,
                     request.cancellation,
                     progress,
                 )
@@ -550,6 +579,7 @@ class AnalysisService:
                 if not committed:
                     self._signal(request.run_id)
                     return
+                completed_outputs[stage.analyzer_id] = dict(result.output)
                 succeeded.add(stage.analyzer_id)
             except Exception as error:
                 error_type = type(error).__name__

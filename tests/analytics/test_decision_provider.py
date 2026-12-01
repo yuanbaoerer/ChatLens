@@ -12,6 +12,10 @@ from unittest.mock import patch
 from analytics.analyzer import AnalysisCancelled, Cancellation
 from analytics.privacy import REDACTION_VERSION
 from analytics.providers.decision import (
+    OPENCODE_DEFAULT_JEV_MODEL,
+    OPENCODE_GO_JEV_ENDPOINT,
+    OPENCODE_INFERENCE_JEV_ENDPOINT,
+    OPENCODE_ZEN_JEV_ENDPOINT,
     QUESTION_VERSION,
     DecisionAuthenticationError,
     DecisionBudget,
@@ -28,9 +32,10 @@ from analytics.providers.decision import (
     DecisionTimeout,
     MockDecisionProvider,
     TypeSafeJevProvider,
+    create_jev_provider,
     evaluate_decision,
 )
-from analytics.providers.generation import TokenUsage
+from analytics.providers.generation import OPENCODE_API_KEY_ENV, TokenUsage
 
 QUESTIONS = (
     DecisionQuestion.same_event,
@@ -357,10 +362,64 @@ class DecisionProviderTests(unittest.TestCase):
             {"max_snippet_chars": 0},
             {"redaction_terms": "name"},
             {"sleep": None},
+            {"provider_id": ""},
+            {"session_id": "bad\nheader"},
+            {"extra_headers": {"Authorization": "Bearer hijack"}},
+            {"extra_headers": {"x-opencode-session": "dup"}, "session_id": "s1"},
         ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(DecisionConfigurationError):
                     TypeSafeJevProvider(**kwargs)
+
+    def test_opencode_profiles_and_gateway_compatibility(self):
+        for profile, expected_endpoint, expected_provider_id in (
+            ("opencode-go", OPENCODE_GO_JEV_ENDPOINT, "opencode-go-jev"),
+            ("opencode_go", OPENCODE_GO_JEV_ENDPOINT, "opencode-go-jev"),
+            ("opencode-zen", OPENCODE_ZEN_JEV_ENDPOINT, "opencode-zen-jev"),
+            ("opencode-console", OPENCODE_INFERENCE_JEV_ENDPOINT, "opencode-console-jev"),
+        ):
+            with self.subTest(profile=profile):
+                built = create_jev_provider(profile)
+                self.assertEqual(built.provider_id, expected_provider_id)
+                self.assertEqual(built.model_id, OPENCODE_DEFAULT_JEV_MODEL)
+                self.assertEqual(built._endpoint, expected_endpoint)
+                self.assertEqual(built._api_key_env, OPENCODE_API_KEY_ENV)
+                self.assertEqual(built.endpoint_host, "opencode.ai")
+                self.assertFalse(built.enabled)
+
+        with self.assertRaises(DecisionConfigurationError):
+            create_jev_provider("custom")
+        with self.assertRaises(DecisionConfigurationError):
+            create_jev_provider("unknown-profile")
+
+        gateway_payload = {
+            "model": "jev-1.14",
+            "answers": {
+                question.value: {"noul": VALUES[question]}
+                for question in QUESTIONS
+            },
+            "usage": {"input_tokens": 88},
+        }
+        server, endpoint = self.start_server(gateway_payload)
+        provider = create_jev_provider(
+            "opencode-go",
+            endpoint=endpoint,
+            enabled=True,
+            session_id="chatlens-session-1",
+            extra_headers={"X-Custom-Gateway": "go"},
+        )
+        with patch.dict(os.environ, {OPENCODE_API_KEY_ENV: "oc-secret-key"}):
+            response = provider.evaluate(self.candidate(), QUESTIONS)
+        self.assertEqual(response.provider_id, "opencode-go-jev")
+        self.assertEqual(response.model_id, "jev-1.14")
+        self.assertEqual(response.usage, TokenUsage(88, 0))
+        self.assertNotIn("usage_estimated", response.diagnostics)
+        headers = {k.lower(): v for k, v in server.requests[0]["headers"].items()}
+        self.assertEqual(headers["authorization"], "Bearer oc-secret-key")
+        self.assertEqual(headers["x-opencode-session"], "chatlens-session-1")
+        self.assertEqual(headers["x-custom-gateway"], "go")
+        self.assertNotIn("oc-secret-key", repr(provider))
+        self.assertNotIn("chatlens-session-1", repr(provider))
 
 
 class MockDecisionProviderTests(unittest.TestCase):

@@ -25,3 +25,12 @@ Contract verified from the official TypeSafe documentation on 2026-12-01:
 - `MockDecisionProvider` for CI and local rule-only mode.
 - `DecisionPolicy` composes probabilities with explicit thresholds. Defaults follow the design example (duplicate >=0.90, 0.60–0.90 uncertain, new/contradictory veto >=0.60) but are **not calibrated**. `evaluate_decision` returns `UNCERTAIN` for timeouts, HTTP/network errors, malformed or incomplete answers, and policy uncertainty; it never guesses `UNRELATED` on failure.
 - WSL tests use a local synthetic HTTP server matching the official contract; no live TypeSafe call is made in CI. A live authorized call with a real key and synthetic or authorized sample remains pending.
+
+## OpenCode Go / OpenCode Zen / Custom Jev gateway support
+
+`analytics.providers.decision` also supports OpenCode and custom System One endpoints through `create_jev_provider(profile=...)` and `JEV_PROVIDER_PROFILES`:
+
+- Presets: `typesafe` (`https://api.typesafe.ai/v1/systemone`, `TYPESAFE_API_KEY`, `jev-latest`), `opencode-go` (`https://opencode.ai/zen/go/v1/systemone`, `OPENCODE_API_KEY`, `jev-1.14`), `opencode-zen` (`https://opencode.ai/zen/v1/systemone`, `OPENCODE_API_KEY`, `jev-1.14`), `opencode-console` (`https://opencode.ai/inference/systemone/v1/systemone`, `OPENCODE_API_KEY`, `jev-1.14`), and `custom` (caller-supplied HTTPS endpoint).
+- Note on OpenCode Go vs Zen: OpenCode Go's standard chat subscription does not always include Jev directly; `opencode-go` allows routing to a user-configured Go/proxy System One endpoint with `x-opencode-session` (`session_id`) and validated `extra_headers` (reserved headers such as `Authorization` cannot be overridden), while `opencode-zen` and `opencode-console` target OpenCode's System One endpoints directly.
+- Gateway compatibility: `_extract_noul_answers` accepts both `{"type": "noul", "noul": p}` and `{"noul": p}` (while still rejecting non-noul explicit types), and `_parse_response` accepts `usage` containing `input_tokens` when `output_tokens` is omitted (`0` output tokens).
+- `SemanticClusterer` short-circuits remaining candidates on fatal decision errors (`DecisionBudgetExceeded`, `DecisionAuthenticationError`, `DecisionProviderDisabled`) and records `skipped_after_fatal_error` and `decision_stopped:<ErrorType>`.

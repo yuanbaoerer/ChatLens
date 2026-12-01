@@ -13,6 +13,9 @@ from unittest.mock import patch
 from analytics.analyzer import AnalysisCancelled, Cancellation
 from analytics.providers.generation import (
     DEFAULT_API_KEY_ENV,
+    OPENCODE_API_KEY_ENV,
+    OPENCODE_GO_GENERATION_ENDPOINT,
+    OPENCODE_ZEN_GENERATION_ENDPOINT,
     GenerationBudget,
     GenerationBudgetExceeded,
     GenerationConfigurationError,
@@ -29,6 +32,7 @@ from analytics.providers.generation import (
     OpenAICompatibleGenerationProvider,
     ProviderDisabled,
     TokenUsage,
+    create_generation_provider,
     estimate_tokens,
 )
 from analytics.providers.schema import SchemaValidationError, validate_json_schema
@@ -401,10 +405,69 @@ class GenerationProviderTests(unittest.TestCase):
             {"endpoint": "https://example.com/x", "model": "m", "max_concurrency": 0},
             {"endpoint": "https://example.com/x", "model": "m", "max_request_bytes": 0},
             {"endpoint": "https://example.com/x", "model": "m", "max_response_bytes": 0},
+            {"endpoint": "https://example.com/x", "model": "m", "max_retries": 11},
+            {"endpoint": "https://example.com/x", "model": "m", "session_id": "bad\nline"},
+            {"endpoint": "https://example.com/x", "model": "m", "extra_headers": {"Authorization": "x"}},
         ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(GenerationConfigurationError):
                     OpenAICompatibleGenerationProvider(**kwargs)
+
+    def test_opencode_generation_profiles_headers_and_retries(self):
+        go_preset = create_generation_provider("opencode_go", model="opencode-go/kimi-k3")
+        self.assertEqual(go_preset.provider_id, "opencode-go")
+        self.assertEqual(go_preset._endpoint, OPENCODE_GO_GENERATION_ENDPOINT)
+        self.assertEqual(go_preset._api_key_env, OPENCODE_API_KEY_ENV)
+        self.assertEqual(go_preset.endpoint_host, "opencode.ai")
+
+        zen_preset = create_generation_provider("opencode-zen", model="qwen3-coder")
+        self.assertEqual(zen_preset.provider_id, "opencode-zen")
+        self.assertEqual(zen_preset._endpoint, OPENCODE_ZEN_GENERATION_ENDPOINT)
+
+        with self.assertRaises(GenerationConfigurationError):
+            create_generation_provider("unknown", model="m")
+
+        server, endpoint = self.start_server(self.success_payload())
+        sleeps: list[float] = []
+        attempt = [0]
+        original_do_post = _Handler.do_POST
+
+        def flaky_post(handler):
+            attempt[0] += 1
+            if attempt[0] == 1:
+                length = int(handler.headers.get("Content-Length", "0"))
+                raw = handler.rfile.read(length)
+                handler.server.requests.append({"headers": dict(handler.headers), "body": json.loads(raw)})
+                data = json.dumps({"error": "rate_limit"}).encode("utf-8")
+                handler.send_response(429)
+                handler.send_header("Retry-After", "0.5")
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
+                return
+            original_do_post(handler)
+
+        with patch.object(_Handler, "do_POST", flaky_post):
+            provider = create_generation_provider(
+                "opencode-go",
+                model="opencode-go/deepseek",
+                endpoint=endpoint,
+                enabled=True,
+                session_id="gen-session-1",
+                extra_headers={"X-Client": "chatlens"},
+                max_retries=1,
+                sleep=sleeps.append,
+            )
+            with patch.dict(os.environ, {OPENCODE_API_KEY_ENV: "oc-gen-key"}):
+                response = provider.generate(self.request())
+        self.assertEqual(response.provider_id, "opencode-go")
+        self.assertIn("retries:1", response.diagnostics)
+        self.assertAlmostEqual(sum(sleeps), 0.5)
+        headers = {k.lower(): v for k, v in server.requests[-1]["headers"].items()}
+        self.assertEqual(headers["authorization"], "Bearer oc-gen-key")
+        self.assertEqual(headers["x-opencode-session"], "gen-session-1")
+        self.assertEqual(headers["x-client"], "chatlens")
 
 
 if __name__ == "__main__":

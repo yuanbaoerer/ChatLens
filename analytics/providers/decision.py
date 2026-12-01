@@ -26,24 +26,67 @@ from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import urlsplit
 
 from analytics.analyzer import Cancellation
 from analytics.privacy import REDACTION_VERSION, redact_text
-from analytics.providers.generation import TokenUsage, estimate_tokens
+from analytics.providers.generation import (
+    OPENCODE_API_KEY_ENV,
+    _MAX_BACKOFF_SECONDS,
+    _RETRYABLE_STATUSES,
+    _NoRedirectHandler,
+    _normalize_extra_headers,
+    _retry_after_seconds,
+    _sleep_with_cancellation,
+    _validate_endpoint,
+    TokenUsage,
+    estimate_tokens,
+)
 
 DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 DEFAULT_MODEL = "jev-latest"
 DEFAULT_API_KEY_ENV = "TYPESAFE_API_KEY"
+OPENCODE_GO_JEV_ENDPOINT = "https://opencode.ai/zen/go/v1/systemone"
+OPENCODE_ZEN_JEV_ENDPOINT = "https://opencode.ai/zen/v1/systemone"
+OPENCODE_INFERENCE_JEV_ENDPOINT = "https://opencode.ai/inference/systemone/v1/systemone"
+OPENCODE_DEFAULT_JEV_MODEL = "jev-1.14"
+JEV_PROVIDER_PROFILES = MappingProxyType({
+    "typesafe": MappingProxyType({
+        "provider_id": "typesafe-jev",
+        "endpoint": DEFAULT_ENDPOINT,
+        "model": DEFAULT_MODEL,
+        "api_key_env": DEFAULT_API_KEY_ENV,
+    }),
+    "opencode-go": MappingProxyType({
+        "provider_id": "opencode-go-jev",
+        "endpoint": OPENCODE_GO_JEV_ENDPOINT,
+        "model": OPENCODE_DEFAULT_JEV_MODEL,
+        "api_key_env": OPENCODE_API_KEY_ENV,
+    }),
+    "opencode-zen": MappingProxyType({
+        "provider_id": "opencode-zen-jev",
+        "endpoint": OPENCODE_ZEN_JEV_ENDPOINT,
+        "model": OPENCODE_DEFAULT_JEV_MODEL,
+        "api_key_env": OPENCODE_API_KEY_ENV,
+    }),
+    "opencode-console": MappingProxyType({
+        "provider_id": "opencode-console-jev",
+        "endpoint": OPENCODE_INFERENCE_JEV_ENDPOINT,
+        "model": OPENCODE_DEFAULT_JEV_MODEL,
+        "api_key_env": OPENCODE_API_KEY_ENV,
+    }),
+    "custom": MappingProxyType({
+        "provider_id": "custom-jev",
+        "endpoint": None,
+        "model": DEFAULT_MODEL,
+        "api_key_env": DEFAULT_API_KEY_ENV,
+    }),
+})
 DEFAULT_MAX_REQUEST_BYTES = 1_000_000
 DEFAULT_MAX_RESPONSE_BYTES = 1_000_000
 DEFAULT_MAX_SNIPPET_CHARS = 500
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BACKOFF = 0.5
 QUESTION_VERSION = "jev-atomic-v1"
-_MAX_RETRY_AFTER_SECONDS = 60.0
-_MAX_BACKOFF_SECONDS = 30.0
-_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
 
 
 class DecisionError(RuntimeError):
@@ -214,7 +257,8 @@ def _extract_noul_answers(
         answer = lookup.get(question)
         if not isinstance(answer, Mapping):
             raise DecisionResponseError(f"missing answer for question: {question.value}")
-        if answer.get("type") != "noul":
+        answer_type = answer.get("type")
+        if answer_type is not None and answer_type != "noul":
             raise DecisionResponseError(f"answer is not a noul: {question.value}")
         result[question] = _probability(answer.get("noul"), question)
     return result
@@ -678,30 +722,8 @@ class MockDecisionProvider:
             raise
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects so bearer credentials cannot be forwarded to a new host."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
-
-
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON number: {value}")
-
-
-def _retry_after_seconds(headers: Any) -> float | None:
-    if headers is None:
-        return None
-    raw = headers.get("Retry-After")
-    if raw is None:
-        return None
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(value) or not 0.0 <= value <= _MAX_RETRY_AFTER_SECONDS:
-        return None
-    return value
 
 
 def _validate_timeout(timeout: float | None) -> float:
@@ -718,7 +740,7 @@ def _validate_timeout(timeout: float | None) -> float:
 
 
 class TypeSafeJevProvider:
-    """Opt-in TypeSafe System One provider using stdlib HTTP and Noul questions."""
+    """Opt-in System One decision provider (TypeSafe / OpenCode / custom) using Noul questions."""
 
     provider_id = "typesafe-jev"
     version = "1"
@@ -741,28 +763,20 @@ class TypeSafeJevProvider:
         max_snippet_chars: int = DEFAULT_MAX_SNIPPET_CHARS,
         redaction_terms: Sequence[str] = (),
         user_agent: str = "ChatLens/analytics",
+        provider_id: str = "typesafe-jev",
+        extra_headers: Mapping[str, str] | None = None,
+        session_id: str | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if not isinstance(endpoint, str) or not endpoint.strip():
-            raise DecisionConfigurationError("endpoint must be a non-empty URL")
-        endpoint = endpoint.strip()
-        try:
-            parsed = urlsplit(endpoint)
-            scheme = parsed.scheme.lower()
-            if scheme not in ("http", "https"):
-                raise DecisionConfigurationError("endpoint must use http or https")
-            if not parsed.hostname:
-                raise DecisionConfigurationError("endpoint must include a host")
-            if parsed.username is not None or parsed.password is not None:
-                raise DecisionConfigurationError("endpoint must not contain credentials")
-            if parsed.fragment:
-                raise DecisionConfigurationError("endpoint must not contain a fragment")
-            if scheme == "http" and parsed.hostname.lower() not in ("localhost", "127.0.0.1", "::1"):
-                raise DecisionConfigurationError("remote decision endpoints must use https")
-        except ValueError as error:
-            raise DecisionConfigurationError("endpoint is not a valid URL") from error
+        endpoint, endpoint_host = _validate_endpoint(
+            endpoint,
+            DecisionConfigurationError,
+            label="decision",
+        )
         if not isinstance(model, str) or not model.strip():
             raise DecisionConfigurationError("model must be a non-empty string")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise DecisionConfigurationError("provider_id must be a non-empty string")
         if not isinstance(enabled, bool):
             raise DecisionConfigurationError("enabled must be a boolean")
         if api_key is not None and (not isinstance(api_key, str) or not api_key.strip()):
@@ -809,7 +823,14 @@ class TypeSafeJevProvider:
             raise DecisionConfigurationError("user_agent must be a non-empty string")
         if not callable(sleep):
             raise DecisionConfigurationError("sleep must be callable")
+        normalized_headers = _normalize_extra_headers(
+            extra_headers,
+            session_id,
+            DecisionConfigurationError,
+        )
         self._endpoint = endpoint
+        self._endpoint_host = endpoint_host
+        self.provider_id = provider_id.strip()
         self.model_id = model.strip()
         self._enabled = enabled
         self._api_key = api_key.strip() if isinstance(api_key, str) else None
@@ -823,6 +844,7 @@ class TypeSafeJevProvider:
         self._max_snippet_chars = max_snippet_chars
         self._redaction_terms = tuple(redaction_terms)
         self._user_agent = user_agent.strip()
+        self._extra_headers = normalized_headers
         self._sleep = sleep
         self._semaphore = threading.BoundedSemaphore(max_concurrency)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -831,8 +853,15 @@ class TypeSafeJevProvider:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def endpoint_host(self) -> str:
+        return self._endpoint_host
+
     def __repr__(self) -> str:
-        return f"TypeSafeJevProvider(model={self.model_id!r}, enabled={self._enabled})"
+        return (
+            f"TypeSafeJevProvider(provider_id={self.provider_id!r}, "
+            f"model={self.model_id!r}, enabled={self._enabled})"
+        )
 
     def capabilities(self) -> DecisionCapabilities:
         return DecisionCapabilities(
@@ -900,12 +929,11 @@ class TypeSafeJevProvider:
         api_key: str,
         cancellation: Cancellation | None,
     ) -> bytes:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": self._user_agent,
-        }
+        headers = {key: value for key, value in self._extra_headers}
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["User-Agent"] = self._user_agent
         request = urllib.request.Request(
             self._endpoint,
             data=body,
@@ -920,17 +948,6 @@ class TypeSafeJevProvider:
         if len(raw) > self._max_response_bytes:
             raise DecisionResponseError("decision response exceeded the size limit")
         return raw
-
-    def _sleep_with_cancellation(self, delay: float, cancellation: Cancellation | None) -> None:
-        remaining = max(0.0, float(delay))
-        while remaining > 0:
-            if cancellation is not None:
-                cancellation.check()
-            chunk = min(remaining, 0.25)
-            self._sleep(chunk)
-            remaining -= chunk
-        if cancellation is not None:
-            cancellation.check()
 
     def _post_with_retries(
         self,
@@ -959,7 +976,7 @@ class TypeSafeJevProvider:
                         _MAX_BACKOFF_SECONDS,
                         self._retry_backoff * (2 ** (retries - 1)),
                     )
-                self._sleep_with_cancellation(delay, cancellation)
+                _sleep_with_cancellation(delay, cancellation, self._sleep)
             except (TimeoutError, socket.timeout) as error:
                 raise DecisionTimeout("decision request timed out") from error
             except urllib.error.URLError as error:
@@ -997,7 +1014,8 @@ class TypeSafeJevProvider:
         estimated = False
         if isinstance(usage_raw, Mapping):
             input_tokens = usage_raw.get("input_tokens")
-            output_tokens = usage_raw.get("output_tokens")
+            has_output = "output_tokens" in usage_raw and usage_raw.get("output_tokens") is not None
+            output_tokens = usage_raw.get("output_tokens", 0) if not has_output else usage_raw.get("output_tokens")
             if (
                 isinstance(input_tokens, int)
                 and not isinstance(input_tokens, bool)
@@ -1120,4 +1138,41 @@ def evaluate_decision(
         model_id=response.model_id,
         usage=response.usage,
         diagnostics=response.diagnostics + (f"policy:{selected.version}",),
+    )
+
+
+def create_jev_provider(
+    profile: str = "typesafe",
+    *,
+    endpoint: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+    provider_id: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+    session_id: str | None = None,
+    **kwargs: Any,
+) -> TypeSafeJevProvider:
+    """Create a Jev decision provider from a preset profile or custom HTTPS endpoint."""
+    if not isinstance(profile, str) or not profile.strip():
+        raise DecisionConfigurationError("profile must be a non-empty string")
+    normalized = profile.strip().lower().replace("_", "-")
+    preset = JEV_PROVIDER_PROFILES.get(normalized)
+    if preset is None:
+        raise DecisionConfigurationError(f"unknown decision provider profile: {normalized}")
+    resolved_endpoint = endpoint if endpoint is not None else preset["endpoint"]
+    if resolved_endpoint is None:
+        raise DecisionConfigurationError(f"endpoint is required for profile: {normalized}")
+    resolved_model = model if model is not None else preset["model"]
+    resolved_env = api_key_env if api_key_env is not None else preset["api_key_env"]
+    resolved_provider_id = provider_id if provider_id is not None else preset["provider_id"]
+    return TypeSafeJevProvider(
+        resolved_endpoint,
+        resolved_model,
+        api_key=api_key,
+        api_key_env=resolved_env,
+        provider_id=resolved_provider_id,
+        extra_headers=extra_headers,
+        session_id=session_id,
+        **kwargs,
     )

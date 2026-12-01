@@ -10,11 +10,13 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
@@ -26,6 +28,40 @@ from analytics.providers.schema import SchemaValidationError, validate_json_sche
 DEFAULT_API_KEY_ENV = "CHATLENS_GENERATION_API_KEY"
 DEFAULT_MAX_RESPONSE_BYTES = 4_000_000
 DEFAULT_MAX_REQUEST_BYTES = 1_000_000
+OPENCODE_GO_GENERATION_ENDPOINT = "https://opencode.ai/inference/go/v1/chat/completions"
+OPENCODE_ZEN_GENERATION_ENDPOINT = "https://opencode.ai/zen/v1/chat/completions"
+OPENCODE_API_KEY_ENV = "OPENCODE_API_KEY"
+GENERATION_PROVIDER_PROFILES = MappingProxyType({
+    "openai-compatible": MappingProxyType({
+        "provider_id": "openai-compatible",
+        "endpoint": None,
+        "api_key_env": DEFAULT_API_KEY_ENV,
+    }),
+    "opencode-go": MappingProxyType({
+        "provider_id": "opencode-go",
+        "endpoint": OPENCODE_GO_GENERATION_ENDPOINT,
+        "api_key_env": OPENCODE_API_KEY_ENV,
+    }),
+    "opencode-zen": MappingProxyType({
+        "provider_id": "opencode-zen",
+        "endpoint": OPENCODE_ZEN_GENERATION_ENDPOINT,
+        "api_key_env": OPENCODE_API_KEY_ENV,
+    }),
+})
+_MAX_RETRY_AFTER_SECONDS = 60.0
+_MAX_BACKOFF_SECONDS = 30.0
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+_RESERVED_HEADER_NAMES = frozenset({
+    "authorization",
+    "content-type",
+    "accept",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "user-agent",
+})
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class GenerationError(RuntimeError):
@@ -70,6 +106,108 @@ class GenerationResponseError(GenerationError):
 
 class GenerationRequestError(GenerationError):
     """Raised when an outgoing generation request exceeds provider limits."""
+
+
+def _validate_endpoint(
+    endpoint: Any,
+    error_cls: type[Exception],
+    *,
+    label: str,
+) -> tuple[str, str]:
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise error_cls("endpoint must be a non-empty URL")
+    normalized = endpoint.strip()
+    try:
+        parsed = urlsplit(normalized)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise error_cls("endpoint must use http or https")
+        if not parsed.hostname:
+            raise error_cls("endpoint must include a host")
+        if parsed.username is not None or parsed.password is not None:
+            raise error_cls("endpoint must not contain credentials")
+        if parsed.fragment:
+            raise error_cls("endpoint must not contain a fragment")
+        host = parsed.hostname.lower()
+        if scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+            raise error_cls(f"remote {label} endpoints must use https")
+        port = parsed.port
+    except ValueError as error:
+        raise error_cls("endpoint is not a valid URL") from error
+    host_display = f"[{host}]" if ":" in host else host
+    if port is not None:
+        host_display = f"{host_display}:{port}"
+    return normalized, host_display
+
+
+def _normalize_extra_headers(
+    extra_headers: Mapping[str, str] | None,
+    session_id: str | None,
+    error_cls: type[Exception],
+) -> tuple[tuple[str, str], ...]:
+    headers: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if extra_headers is not None:
+        if not isinstance(extra_headers, Mapping):
+            raise error_cls("extra_headers must be a mapping or None")
+        for key, value in extra_headers.items():
+            if not isinstance(key, str) or not key.strip():
+                raise error_cls("extra_headers keys must be non-empty strings")
+            if not isinstance(value, str):
+                raise error_cls("extra_headers values must be strings")
+            clean_key = key.strip()
+            if _CONTROL_CHAR_RE.search(clean_key) or not _HEADER_NAME_RE.match(clean_key):
+                raise error_cls("extra_headers contains an invalid header name")
+            if _CONTROL_CHAR_RE.search(value):
+                raise error_cls("extra_headers contains control characters")
+            lowered = clean_key.lower()
+            if lowered in _RESERVED_HEADER_NAMES:
+                raise error_cls(f"extra_headers cannot override reserved header: {lowered}")
+            if lowered in seen:
+                raise error_cls(f"extra_headers contains duplicate header: {lowered}")
+            seen.add(lowered)
+            headers.append((clean_key, value.strip()))
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise error_cls("session_id must be a non-empty string or None")
+        clean_session = session_id.strip()
+        if len(clean_session) > 256 or _CONTROL_CHAR_RE.search(clean_session):
+            raise error_cls("session_id must be at most 256 characters without control characters")
+        if "x-opencode-session" in seen:
+            raise error_cls("duplicate x-opencode-session header")
+        headers.append(("x-opencode-session", clean_session))
+    return tuple(headers)
+
+
+def _retry_after_seconds(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or not 0.0 <= value <= _MAX_RETRY_AFTER_SECONDS:
+        return None
+    return value
+
+
+def _sleep_with_cancellation(
+    delay: float,
+    cancellation: Cancellation | None,
+    sleep: Callable[[float], None],
+) -> None:
+    remaining = max(0.0, float(delay))
+    while remaining > 0:
+        if cancellation is not None:
+            cancellation.check()
+        chunk = min(remaining, 0.25)
+        sleep(chunk)
+        remaining -= chunk
+    if cancellation is not None:
+        cancellation.check()
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -474,27 +612,22 @@ class OpenAICompatibleGenerationProvider:
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         user_agent: str = "ChatLens/analytics",
+        provider_id: str = "openai-compatible",
+        extra_headers: Mapping[str, str] | None = None,
+        session_id: str | None = None,
+        max_retries: int = 0,
+        retry_backoff: float = 0.5,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if not isinstance(endpoint, str) or not endpoint.strip():
-            raise GenerationConfigurationError("endpoint must be a non-empty URL")
-        endpoint = endpoint.strip()
-        try:
-            parsed = urlsplit(endpoint)
-            scheme = parsed.scheme.lower()
-            if scheme not in ("http", "https"):
-                raise GenerationConfigurationError("endpoint must use http or https")
-            if not parsed.hostname:
-                raise GenerationConfigurationError("endpoint must include a host")
-            if parsed.username is not None or parsed.password is not None:
-                raise GenerationConfigurationError("endpoint must not contain credentials")
-            if parsed.fragment:
-                raise GenerationConfigurationError("endpoint must not contain a fragment")
-            if scheme == "http" and parsed.hostname.lower() not in ("localhost", "127.0.0.1", "::1"):
-                raise GenerationConfigurationError("remote generation endpoints must use https")
-        except ValueError as error:
-            raise GenerationConfigurationError("endpoint is not a valid URL") from error
+        endpoint, endpoint_host = _validate_endpoint(
+            endpoint,
+            GenerationConfigurationError,
+            label="generation",
+        )
         if not isinstance(model, str) or not model.strip():
             raise GenerationConfigurationError("model must be a non-empty string")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise GenerationConfigurationError("provider_id must be a non-empty string")
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
@@ -504,6 +637,15 @@ class OpenAICompatibleGenerationProvider:
             raise GenerationConfigurationError("timeout must be a positive finite number")
         if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
             raise GenerationConfigurationError("max_concurrency must be a positive integer")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or not 0 <= max_retries <= 10:
+            raise GenerationConfigurationError("max_retries must be an integer between 0 and 10")
+        if (
+            isinstance(retry_backoff, bool)
+            or not isinstance(retry_backoff, (int, float))
+            or not math.isfinite(float(retry_backoff))
+            or not 0 <= retry_backoff <= 60
+        ):
+            raise GenerationConfigurationError("retry_backoff must be between 0 and 60 seconds")
         if isinstance(max_request_bytes, bool) or not isinstance(max_request_bytes, int) or max_request_bytes < 1:
             raise GenerationConfigurationError("max_request_bytes must be a positive integer")
         if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes < 1:
@@ -518,17 +660,30 @@ class OpenAICompatibleGenerationProvider:
             raise GenerationConfigurationError("budget must be a GenerationBudget or None")
         if not isinstance(enabled, bool):
             raise GenerationConfigurationError("enabled must be a boolean")
+        if not callable(sleep):
+            raise GenerationConfigurationError("sleep must be callable")
+        normalized_headers = _normalize_extra_headers(
+            extra_headers,
+            session_id,
+            GenerationConfigurationError,
+        )
         self._endpoint = endpoint
+        self._endpoint_host = endpoint_host
+        self.provider_id = provider_id.strip()
         self.model_id = model.strip()
         self._enabled = enabled
         self._api_key = api_key.strip() if isinstance(api_key, str) else None
         self._api_key_env = api_key_env.strip()
         self._timeout = float(timeout)
+        self._max_retries = max_retries
+        self._retry_backoff = float(retry_backoff)
         self._budget = budget
         self._json_mode = bool(json_mode)
         self._max_request_bytes = max_request_bytes
         self._max_response_bytes = max_response_bytes
         self._user_agent = user_agent.strip()
+        self._extra_headers = normalized_headers
+        self._sleep = sleep
         self._semaphore = threading.BoundedSemaphore(max_concurrency)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
@@ -536,8 +691,15 @@ class OpenAICompatibleGenerationProvider:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def endpoint_host(self) -> str:
+        return self._endpoint_host
+
     def __repr__(self) -> str:
-        return f"OpenAICompatibleGenerationProvider(model={self.model_id!r}, enabled={self._enabled})"
+        return (
+            f"OpenAICompatibleGenerationProvider(provider_id={self.provider_id!r}, "
+            f"model={self.model_id!r}, enabled={self._enabled})"
+        )
 
     def _api_key_value(self) -> str | None:
         if self._api_key is not None:
@@ -568,12 +730,11 @@ class OpenAICompatibleGenerationProvider:
             raise GenerationRequestError("generation request exceeded the size limit")
         return body
 
-    def _post(self, body: bytes) -> bytes:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": self._user_agent,
-        }
+    def _post_once(self, body: bytes) -> bytes:
+        headers = {key: value for key, value in self._extra_headers}
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        headers["User-Agent"] = self._user_agent
         api_key = self._api_key_value()
         if api_key is not None:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -583,24 +744,48 @@ class OpenAICompatibleGenerationProvider:
             headers=headers,
             method="POST",
         )
-        try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                raw = response.read(self._max_response_bytes + 1)
-        except urllib.error.HTTPError as error:
-            raise GenerationHTTPError(error.code) from error
-        except urllib.error.URLError as error:
-            if isinstance(error.reason, (TimeoutError, socket.timeout)):
-                raise GenerationTimeout("generation request timed out") from error
-            raise GenerationNetworkError("generation endpoint is unavailable") from error
-        except (TimeoutError, socket.timeout) as error:
-            raise GenerationTimeout("generation request timed out") from error
-        except http.client.HTTPException as error:
-            raise GenerationResponseError("generation response was truncated") from error
-        except OSError as error:
-            raise GenerationNetworkError("generation endpoint is unavailable") from error
+        with self._opener.open(request, timeout=self._timeout) as response:
+            raw = response.read(self._max_response_bytes + 1)
         if len(raw) > self._max_response_bytes:
             raise GenerationResponseError("generation response exceeded the size limit")
         return raw
+
+    def _post_with_retries(
+        self,
+        body: bytes,
+        cancellation: Cancellation | None,
+    ) -> tuple[bytes, int]:
+        retries = 0
+        while True:
+            if cancellation is not None:
+                cancellation.check()
+            try:
+                return self._post_once(body), retries
+            except urllib.error.HTTPError as error:
+                status = error.code
+                retry_after = _retry_after_seconds(error.headers)
+                error.close()
+                if status not in _RETRYABLE_STATUSES or retries >= self._max_retries:
+                    raise GenerationHTTPError(status) from error
+                retries += 1
+                if retry_after is not None:
+                    delay = retry_after
+                else:
+                    delay = min(
+                        _MAX_BACKOFF_SECONDS,
+                        self._retry_backoff * (2 ** (retries - 1)),
+                    )
+                _sleep_with_cancellation(delay, cancellation, self._sleep)
+            except urllib.error.URLError as error:
+                if isinstance(error.reason, (TimeoutError, socket.timeout)):
+                    raise GenerationTimeout("generation request timed out") from error
+                raise GenerationNetworkError("generation endpoint is unavailable") from error
+            except (TimeoutError, socket.timeout) as error:
+                raise GenerationTimeout("generation request timed out") from error
+            except http.client.HTTPException as error:
+                raise GenerationResponseError("generation response was truncated") from error
+            except OSError as error:
+                raise GenerationNetworkError("generation endpoint is unavailable") from error
 
     def _parse_envelope(
         self,
@@ -694,7 +879,7 @@ class OpenAICompatibleGenerationProvider:
             with self._semaphore:
                 if cancellation is not None:
                     cancellation.check()
-                raw = self._post(body)
+                raw, retries = self._post_with_retries(body, cancellation)
                 content, usage, usage_estimated, finish_reason, model_id = self._parse_envelope(raw, request)
                 if self._budget is not None:
                     self._budget.record(usage, reservation=reservation)
@@ -702,6 +887,8 @@ class OpenAICompatibleGenerationProvider:
                     cancellation.check()
                 output = _validate_output(self._parse_content(content), request.response_schema)
                 diagnostics = []
+                if retries:
+                    diagnostics.append(f"retries:{retries}")
                 if self._json_mode and request.response_schema:
                     diagnostics.append("json_mode")
                 if usage_estimated:
@@ -718,3 +905,39 @@ class OpenAICompatibleGenerationProvider:
             if self._budget is not None and reservation is not None:
                 self._budget.release(reservation)
             raise
+
+
+def create_generation_provider(
+    profile: str = "openai-compatible",
+    *,
+    model: str,
+    endpoint: str | None = None,
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+    provider_id: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+    session_id: str | None = None,
+    **kwargs: Any,
+) -> OpenAICompatibleGenerationProvider:
+    """Create a typed generation provider from a named preset or custom endpoint."""
+    if not isinstance(profile, str) or not profile.strip():
+        raise GenerationConfigurationError("profile must be a non-empty string")
+    normalized = profile.strip().lower().replace("_", "-")
+    preset = GENERATION_PROVIDER_PROFILES.get(normalized)
+    if preset is None:
+        raise GenerationConfigurationError(f"unknown generation provider profile: {normalized}")
+    resolved_endpoint = endpoint if endpoint is not None else preset["endpoint"]
+    if resolved_endpoint is None:
+        raise GenerationConfigurationError(f"endpoint is required for profile: {normalized}")
+    resolved_env = api_key_env if api_key_env is not None else preset["api_key_env"]
+    resolved_provider_id = provider_id if provider_id is not None else preset["provider_id"]
+    return OpenAICompatibleGenerationProvider(
+        resolved_endpoint,
+        model,
+        api_key=api_key,
+        api_key_env=resolved_env,
+        provider_id=resolved_provider_id,
+        extra_headers=extra_headers,
+        session_id=session_id,
+        **kwargs,
+    )
