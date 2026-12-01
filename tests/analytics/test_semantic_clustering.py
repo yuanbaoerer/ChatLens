@@ -15,6 +15,8 @@ from analytics.clustering import (
 )
 from analytics.models import Message
 from analytics.providers.decision import (
+    DecisionBudget,
+    DecisionBudgetExceeded,
     DecisionQuestion,
     DecisionRelation,
     DecisionTimeout,
@@ -428,6 +430,32 @@ class SemanticClusteringTests(unittest.TestCase):
                 cancellation=cancellation,
             )
         self.assertEqual(provider.calls, 0)
+
+    def test_fatal_budget_error_short_circuits_remaining_candidates(self):
+        first = self.add("alpha budget first", offset=0)
+        second = self.add("beta budget second", offset=60)
+        third = self.add("gamma budget third", offset=120)
+        fourth = self.add("delta budget fourth", offset=180)
+        budget = DecisionBudget(max_calls=1)
+        provider = MockDecisionProvider(
+            responder=lambda _candidate, _questions: answer(),
+            budget=budget,
+        )
+        result = self.run_cluster(
+            provider,
+            [
+                self.candidate(first, second, 0.99),
+                self.candidate(first, third, 0.98),
+                self.candidate(first, fourth, 0.97),
+            ],
+        )
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(len(result.clusters), 1)
+        self.assertEqual(len(result.edges), 2)
+        self.assertEqual(result.edges[1].status, SemanticEdgeStatus.uncertain)
+        self.assertEqual(result.edges[1].error_type, "DecisionBudgetExceeded")
+        self.assertEqual(result.coverage["skipped_after_fatal_error"], 1)
+        self.assertIn("decision_stopped:DecisionBudgetExceeded", result.diagnostics)
 
 
 if __name__ == "__main__":

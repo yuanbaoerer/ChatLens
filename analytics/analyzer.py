@@ -57,6 +57,7 @@ class AnalysisContext:
 
     config_version: str = "cl-02-default"
     config: Mapping[str, Any] = field(default_factory=dict)
+    stage_outputs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     model_id: str | None = None
     prompt_version: str | None = None
     provider: str | None = None
@@ -70,6 +71,16 @@ class AnalysisContext:
         if not isinstance(self.config, Mapping):
             raise TypeError("config must be a mapping")
         object.__setattr__(self, "config", MappingProxyType(dict(self.config)))
+        if not isinstance(self.stage_outputs, Mapping):
+            raise TypeError("stage_outputs must be a mapping")
+        normalized_outputs: dict[str, Mapping[str, Any]] = {}
+        for key, value in self.stage_outputs.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("stage_outputs keys must be non-empty strings")
+            if not isinstance(value, Mapping):
+                raise TypeError("stage_outputs values must be mappings")
+            normalized_outputs[key] = MappingProxyType(dict(value))
+        object.__setattr__(self, "stage_outputs", MappingProxyType(normalized_outputs))
         for name in ("model_id", "prompt_version", "provider", "prompt_hash"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):

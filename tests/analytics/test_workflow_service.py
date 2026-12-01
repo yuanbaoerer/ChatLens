@@ -6,8 +6,12 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from PIL import Image
+
+from analytics.adapters.jsonl_adapter import JsonlExportAdapter
 from analytics.analysis_service import AnalysisService
 from analytics.analysis_store import RunStatus, StageStatus
 from analytics.analyzer import AnalysisResult, AnalyzerRegistry, default_registry
@@ -19,6 +23,17 @@ from analytics.models import (
     MediaStatus,
     Message,
 )
+from analytics.providers.decision import (
+    DecisionQuestion,
+    MockDecisionProvider,
+    create_jev_provider,
+)
+from analytics.providers.generation import (
+    GenerationError,
+    MockGenerationProvider,
+    create_generation_provider,
+)
+from analytics.reporting.export import ExportOptions
 from analytics.service import (
     WorkflowActions,
     WorkflowConsentRequired,
@@ -339,6 +354,310 @@ class WorkflowServiceTests(unittest.TestCase):
         actions = WorkflowActions(self.workflow)
         with self.assertRaises(WorkflowError):
             actions.dispatch("chatlens_preview", {"group_id": ""})
+
+    def test_ai_stages_report_evidence_export_and_delete(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-ai",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-ai",
+            message_id="m-1",
+            sender_pseudonym="u_a",
+            sent_at=STAMP,
+            kind="text",
+            text="Quarterly release readiness review starts tomorrow morning in conference room.",
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-ai",
+            message_id="m-2",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=30),
+            kind="text",
+            text="Quarterly release readiness review starts tomorrow morning in conference room!",
+        ))
+        snapshot = builder.build()
+        adapter = _FakeAdapter(
+            [GroupInfo("synthetic-source", "synthetic-account", "g-ai", "AI Group", 2)],
+            {"g-ai": snapshot},
+        )
+        decision = MockDecisionProvider(responder=lambda _c, _q: {
+            DecisionQuestion.same_event: 0.96,
+            DecisionQuestion.equivalent_claims: 0.96,
+            DecisionQuestion.new_material_claim: 0.04,
+            DecisionQuestion.contradiction: 0.01,
+            DecisionQuestion.same_meme_template: 0.02,
+        })
+
+        def gen_responder(request):
+            if request.metadata.get("purpose") == "topics":
+                return {"topics": [{"label": "Release readiness", "evidence_ids": ["m-1"]}]}
+            stage = request.metadata.get("stage")
+            user_text = request.messages[1].content
+            if stage == "chunk":
+                return {
+                    "summary": "Members discussed readiness review.",
+                    "evidence_ids": ["m-1"],
+                }
+            if stage == "facts":
+                facts_raw = user_text.split("DETERMINISTIC FACTS (canonical ground truth):\n", 1)[1].split("\n\nCHUNK SUMMARIES", 1)[0]
+                facts = json.loads(facts_raw)
+                return {
+                    "objective": "Group discussed release readiness.",
+                    "topics": [{"label": "Release review", "evidence_ids": ["m-1"]}],
+                    "claims": [{"text": "Messages repeated the readiness notice.", "fact_ids": [facts[0]["id"]], "evidence_ids": ["m-1"]}],
+                }
+            return {"roast": "Same announcement, fresh punctuation."}
+
+        generation = MockGenerationProvider(responder=gen_responder)
+        workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            decision_provider=decision,
+            generation_provider=generation,
+            utc_offset_minutes=480,
+        )
+        options = WorkflowOptions(
+            consent=True,
+            ai_stages=("jev", "objective_roast", "topics"),
+        )
+        preview = workflow.preview("g-ai", options=options)
+        self.assertEqual(set(preview.consent.available_ai_stages), {"jev", "objective_roast", "topics"})
+        self.assertFalse(preview.consent.network_required)
+        self.assertGreater(preview.consent.estimated_calls, 0)
+
+        actions = WorkflowActions(workflow)
+        run_id = actions.dispatch("chatlens_start", {
+            "preview_id": preview.preview_id,
+            "options": options.to_dict(),
+        })["run_id"]
+        record = self.analysis.wait(run_id, timeout=10)
+        self.assertEqual(record.status, RunStatus.succeeded)
+
+        report_payload = actions.dispatch("chatlens_report", {"run_id": run_id})
+        self.assertEqual(report_payload["sections"]["jev"]["status"], "available")
+        self.assertEqual(report_payload["sections"]["objective_roast"]["status"], "available")
+        self.assertEqual(report_payload["sections"]["topics"]["status"], "available")
+        self.assertEqual(report_payload["repetition"]["by_type"]["semantic"]["confirmed_duplicate_occurrences"], 1)
+
+        evidence_payload = actions.dispatch("chatlens_evidence", {
+            "run_id": run_id,
+            "evidence_ids": ["m-2"],
+            "context_window": 1,
+            "redact": True,
+        })
+        self.assertTrue(evidence_payload["records"][0]["found"])
+        self.assertEqual(evidence_payload["records"][0]["context_before"][0]["evidence_id"], "m-1")
+
+        export_preview = actions.dispatch("chatlens_export_preview", {
+            "run_id": run_id,
+            "format": "html",
+        })
+        self.assertTrue(export_preview["redact"])
+        exported = actions.dispatch("chatlens_export_report", {
+            "run_id": run_id,
+            "format": "html",
+            "save": True,
+        })
+        self.assertEqual(exported["relative_path"], "report.html")
+        saved_file = self.analysis.run_workspace(run_id) / "report.html"
+        self.assertTrue(saved_file.is_file())
+
+        deleted = actions.dispatch("chatlens_delete_run", {"run_id": run_id})
+        self.assertTrue(deleted["deleted"])
+        self.assertFalse(self.analysis.run_workspace(run_id).exists())
+        with self.assertRaises(WorkflowRunNotFound):
+            workflow.status(run_id)
+
+    def test_opencode_go_http_workflow_and_partial_ai_failure(self):
+        jev_requests: list[dict] = []
+        gen_requests: list[dict] = []
+
+        class _MockGateway(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                if self.path.endswith("/systemone"):
+                    jev_requests.append({"headers": headers, "body": body})
+                    payload = {
+                        "model": "jev-1.14",
+                        "answers": {
+                            q: {"noul": 0.96 if q in ("same_event", "equivalent_claims") else 0.02}
+                            for q in body["questions"]
+                        },
+                        "usage": {"input_tokens": 64},
+                    }
+                else:
+                    gen_requests.append({"headers": headers, "body": body})
+                    payload = {
+                        "model": "opencode-go/kimi-k3",
+                        "choices": [{"message": {"content": json.dumps({
+                            "topics": [{"label": "Schedule update", "evidence_ids": ["m-oc-1"]}]
+                        })}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                    }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockGateway)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+
+        base = f"http://127.0.0.1:{server.server_port}"
+        jev = create_jev_provider(
+            "opencode-go",
+            endpoint=f"{base}/zen/go/v1/systemone",
+            api_key="oc-key",
+            session_id="sess-go-1",
+            enabled=True,
+        )
+        gen = create_generation_provider(
+            "opencode-go",
+            endpoint=f"{base}/inference/go/v1/chat/completions",
+            model="opencode-go/kimi-k3",
+            api_key="oc-key",
+            session_id="sess-go-1",
+            enabled=True,
+        )
+
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-oc",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-oc",
+            message_id="m-oc-1",
+            sender_pseudonym="u_a",
+            sent_at=STAMP,
+            kind="text",
+            text="Please contact 13800138000 for the Friday release schedule details.",
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-oc",
+            message_id="m-oc-2",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=20),
+            kind="text",
+            text="Please contact a@example.com for the Friday release schedule details now.",
+        ))
+        adapter = _FakeAdapter(
+            [GroupInfo("synthetic-source", "synthetic-account", "g-oc", "OpenCode Group", 2)],
+            {"g-oc": builder.build()},
+        )
+        workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            decision_provider=jev,
+            generation_provider=gen,
+        )
+        options = WorkflowOptions(consent=True, ai_stages=("jev", "topics"))
+        preview = workflow.preview("g-oc", options=options)
+        self.assertTrue(preview.consent.network_required)
+        self.assertIn(f"127.0.0.1:{server.server_port}", preview.consent.destination)
+        self.assertIn("pseudonymization_is_not_anonymization", preview.consent.warnings)
+
+        run_id = workflow.start(preview.preview_id, options=options)
+        record = self.analysis.wait(run_id, timeout=10)
+        self.assertEqual(record.status, RunStatus.succeeded)
+        self.assertEqual(len(jev_requests), 1)
+        self.assertEqual(len(gen_requests), 1)
+        self.assertEqual(jev_requests[0]["headers"]["x-opencode-session"], "sess-go-1")
+        self.assertNotIn("13800138000", json.dumps(jev_requests[0]["body"]))
+        self.assertNotIn("a@example.com", json.dumps(jev_requests[0]["body"]))
+
+        report = workflow.report(run_id)
+        self.assertEqual(report.sections["jev"].status, "available")
+        self.assertEqual(report.sections["topics"].status, "available")
+        self.assertEqual(report.sections["objective_roast"].status, "disabled")
+
+        # Partial AI failure keeps deterministic sections available.
+        def failing_gen(_req):
+            raise GenerationError("upstream outage")
+
+        partial_workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            generation_provider=MockGenerationProvider(responder=failing_gen),
+        )
+        partial_opts = WorkflowOptions(consent=True, ai_stages=("topics",))
+        p_preview = partial_workflow.preview("g-oc", options=partial_opts)
+        p_run_id = partial_workflow.start(p_preview.preview_id, options=partial_opts)
+        p_record = self.analysis.wait(p_run_id, timeout=10)
+        self.assertEqual(p_record.status, RunStatus.partial)
+        p_report = partial_workflow.report(p_run_id)
+        self.assertEqual(p_report.sections["topics"].status, "failed")
+        self.assertEqual(p_report.sections["topics"].error_type, "GenerationError")
+        self.assertEqual(p_report.sections["activity"].status, "available")
+
+    def test_media_root_auto_forwarding_and_active_delete_refusal(self):
+        export_dir = self.root / "export"
+        assets_dir = export_dir / "assets"
+        assets_dir.mkdir(parents=True)
+        img1 = Image.new("RGB", (64, 64), color=(10, 20, 30))
+        for x in range(32):
+            for y in range(64):
+                img1.putpixel((x, y), (220, 220, 220))
+        img1.save(assets_dir / "a.png")
+        img2 = img1.resize((48, 48))
+        img2.save(assets_dir / "b.png")
+
+        jsonl_path = export_dir / "group.jsonl"
+        rows = [
+            {"metadata": {"application": "Moect", "version": "1.3.2", "session": "g-media@chatroom", "name": "Media", "time_zone": "Asia/Shanghai"}},
+            {"local_id": 1, "server_id": "s1", "shard": 0, "type": 3, "kind": "image", "create_time": 1767225600, "sender_wxid": "wx1", "sender": "A", "text": "[图片]", "resources": [{"kind": "image", "path": "assets/a.png", "status": "available", "role": "main", "quality": "original"}]},
+            {"local_id": 2, "server_id": "s2", "shard": 0, "type": 3, "kind": "image", "create_time": 1767225660, "sender_wxid": "wx2", "sender": "B", "text": "[图片]", "resources": [{"kind": "image", "path": "assets/b.png", "status": "available", "role": "main", "quality": "original"}]},
+        ]
+        jsonl_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+        adapter = JsonlExportAdapter(jsonl_path, approved_root=export_dir)
+        workflow = WorkflowService(adapter, self.analysis)
+        preview = workflow.preview("g-media@chatroom", options=WorkflowOptions(consent=True))
+        run_id = workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        record = self.analysis.wait(run_id, timeout=10)
+        self.assertEqual(record.status, RunStatus.succeeded)
+        report = workflow.report(run_id)
+        self.assertEqual(report.repetition["separate_counts"]["near_duplicate_candidates"], 1)
+        self.assertTrue(workflow.delete_run(run_id))
+        self.assertTrue(jsonl_path.exists())
+
+        # Active run deletion is refused.
+        started = threading.Event()
+        release = threading.Event()
+        slow = SyntheticAnalyzer("slow.stage", result=AnalysisResult(output={}), started=started, release=release)
+        slow_service = AnalysisService(AnalyzerRegistry((slow,)), self.root / "slow-del")
+        self.addCleanup(slow_service.close)
+        slow_wf = WorkflowService(adapter, slow_service)
+        p2 = slow_wf.preview("g-media@chatroom", options=WorkflowOptions(consent=True))
+        r2 = slow_wf.start(p2.preview_id, options=WorkflowOptions(consent=True))
+        self.assertTrue(started.wait(2))
+        try:
+            with self.assertRaises(WorkflowError):
+                slow_wf.delete_run(r2)
+        finally:
+            release.set()
+        slow_service.wait(r2, timeout=5)
+        self.assertTrue(slow_wf.delete_run(r2))
 
 
 if __name__ == "__main__":

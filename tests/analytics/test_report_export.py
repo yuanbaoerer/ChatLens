@@ -1,0 +1,167 @@
+"""Synthetic tests for CL-12 redacted HTML/JSON report export and XSS safety."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from analytics.analysis_service import AnalysisService
+from analytics.analyzer import default_registry
+from analytics.models import LinkMeta, MediaQuality, MediaRef, MediaRole, MediaStatus, Message
+from analytics.reporting.export import (
+    ExportOptions,
+    export_report_html,
+    export_report_json,
+    preview_export,
+    write_report_export,
+)
+from analytics.reporting.report import ReportComposer
+from analytics.snapshot import SnapshotBuilder
+
+STAMP = datetime(2026, 2, 1, 10, 0, 0, tzinfo=timezone.utc)
+
+
+class ReportExportTests(unittest.TestCase):
+    def _compose_report(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-export",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-export",
+            message_id="m-1",
+            sender_pseudonym="u_alice_secret",
+            sent_at=STAMP,
+            kind="link",
+            text="https://secret.example.org/private?token=abc",
+            link_meta=LinkMeta(url="https://secret.example.org/private?token=abc", title="Doc"),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-export",
+            message_id="m-2",
+            sender_pseudonym="u_bob_secret",
+            sent_at=STAMP,
+            kind="link",
+            text="https://secret.example.org/private?token=abc",
+            link_meta=LinkMeta(url="https://secret.example.org/private?token=abc", title="Doc 2"),
+        ))
+        h = "c" * 64
+        for idx, sender in enumerate(("u_alice_secret", "u_bob_secret"), start=3):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-export",
+                message_id=f"m-{idx}",
+                sender_pseudonym=sender,
+                sent_at=STAMP,
+                kind="image",
+                text="",
+                media_refs=(MediaRef(
+                    media_id=f"med-{idx}",
+                    kind="image",
+                    relative_path="assets/private_meme.png",
+                    content_hash=h,
+                    role=MediaRole.main,
+                    quality=MediaQuality.original,
+                    status=MediaStatus.readable,
+                ),),
+            ))
+        snapshot = builder.build()
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = AnalysisService(default_registry(), tmp / "ws")
+        self.addCleanup(service.close)
+        run_id = service.submit(snapshot)
+        record = service.wait(run_id, timeout=10)
+        return ReportComposer().compose(
+            record,
+            snapshot=snapshot,
+            group_name='Group <script>alert(1)</script>',
+            summary_output={
+                "objective": '<img src=x onerror=alert(1)> Contact alice@example.com for details.',
+                "roast": "Check 13800138000 for updates <script>bad()</script>.",
+                "topics": [{"label": '"><script>evil()</script>', "summary": "ok", "evidence_ids": ["m-1"]}],
+                "claims": [{"text": "Links were repeated.", "fact_ids": ["F1"], "evidence_ids": ["m-1"]}],
+                "facts": [],
+                "evidence_ids": ["m-1"],
+                "coverage": {},
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                "model_ids": ["mock-v1"],
+                "prompt_versions": {},
+                "prompt_hashes": {},
+                "diagnostics": [],
+            },
+            topic_output={
+                "topics": [{"label": "<b>Topic</b>", "count": 1, "evidence_ids": ["m-1"]}],
+                "coverage": {},
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                "model_ids": ["mock-v1"],
+                "prompt_versions": {},
+                "prompt_hashes": {},
+                "diagnostics": [],
+            },
+            disabled_ai_stages=("jev",),
+        )
+
+    def test_default_export_redacts_pseudonyms_urls_images_and_escapes_html(self):
+        report = self._compose_report()
+        preview = preview_export(report, format="html")
+        self.assertTrue(preview.redact)
+        self.assertIn("member_pseudonyms", preview.excluded_data)
+        self.assertIn("raw_images", preview.excluded_data)
+        self.assertIn("canonical_urls", preview.excluded_data)
+        self.assertIn("pseudonymization_is_not_anonymization_review_before_sharing", preview.warnings)
+        self.assertGreater(preview.estimated_bytes, 0)
+
+        exported_json = export_report_json(report)
+        self.assertNotIn("u_alice_secret", exported_json)
+        self.assertNotIn("u_bob_secret", exported_json)
+        self.assertNotIn("assets/private_meme.png", exported_json)
+        self.assertNotIn("secret.example.org", exported_json)
+        self.assertNotIn("alice@example.com", exported_json)
+        self.assertNotIn("13800138000", exported_json)
+        self.assertIn("member_#1", exported_json)
+        self.assertIn("[链接]", exported_json)
+
+        exported_html = export_report_html(report)
+        self.assertIn("Content-Security-Policy", exported_html)
+        self.assertNotIn("<script>", exported_html)
+        self.assertNotIn("<img ", exported_html)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", exported_html)
+        self.assertIn("&lt;script&gt;", exported_html)
+        self.assertNotIn("u_alice_secret", exported_html)
+        self.assertNotIn("assets/private_meme.png", exported_html)
+        self.assertNotIn("secret.example.org", exported_html)
+
+    def test_opt_in_toggles_and_safe_file_write(self):
+        report = self._compose_report()
+        opts = ExportOptions(
+            redact=True,
+            include_member_pseudonyms=True,
+            include_raw_images=True,
+            include_canonical_urls=True,
+        )
+        exported_json = export_report_json(report, opts)
+        self.assertIn("u_alice_secret", exported_json)
+        self.assertIn("assets/private_meme.png", exported_json)
+        self.assertIn("https://secret.example.org/private?token=abc", exported_json)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_path, file_preview = write_report_export(report, root, "report.html", format="html")
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(file_preview.format, "html")
+            with self.assertRaises(ValueError):
+                write_report_export(report, root, "../escape.html", format="html")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -44,6 +44,11 @@ _REQUIRED_ORDER = (
     DecisionQuestion.contradiction,
 )
 _REQUIRED_QUESTIONS = frozenset(_REQUIRED_ORDER)
+_FATAL_DECISION_ERRORS = frozenset({
+    "DecisionBudgetExceeded",
+    "DecisionAuthenticationError",
+    "DecisionProviderDisabled",
+})
 
 
 class SemanticClusteringInputError(ValueError):
@@ -402,9 +407,11 @@ class SemanticClusterer:
         deferred_edges = 0
         bridge_edges = 0
         cluster_limit = 0
+        skipped_after_fatal_error = 0
+        fatal_error_type: str | None = None
         usage = TokenUsage()
 
-        for left, right, similarity, rank in selected:
+        for index, (left, right, similarity, rank) in enumerate(selected):
             if cancellation is not None:
                 cancellation.check()
             left_item = evidence.get(left)
@@ -472,6 +479,10 @@ class SemanticClusterer:
                     relation=DecisionRelation.uncertain,
                     reason=evaluation.error_type or "policy_uncertain",
                 ))
+                if evaluation.error_type in _FATAL_DECISION_ERRORS:
+                    fatal_error_type = evaluation.error_type
+                    skipped_after_fatal_error = len(selected) - (index + 1)
+                    break
                 continue
             relation = evaluation.relation
             by_relation[relation.value] = by_relation.get(relation.value, 0) + 1
@@ -554,12 +565,15 @@ class SemanticClusterer:
         review_clusters = sum(1 for cluster in finalized if cluster.review_required)
         if review_clusters:
             diagnostics.append(f"review_required_clusters:{review_clusters}")
+        if fatal_error_type is not None:
+            diagnostics.append(f"decision_stopped:{fatal_error_type}")
 
         coverage = {
             "candidates_received": len(pairs),
             "candidates_selected": len(selected),
             "candidates_truncated": candidates_truncated,
             "decisions": decisions,
+            "skipped_after_fatal_error": skipped_after_fatal_error,
             "unknown_evidence": unknown_evidence,
             "empty_text": empty_text,
             "uncertain_edges": uncertain_edges,

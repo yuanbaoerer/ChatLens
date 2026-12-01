@@ -1,4 +1,22 @@
 """Report narrative composition for ChatLens analytics."""
+from analytics.reporting.export import (
+    ExportOptions,
+    RedactionPreview,
+    export_report_html,
+    export_report_json,
+    preview_export,
+    sanitize_report_for_export,
+    write_report_export,
+)
+from analytics.reporting.report import (
+    REPORT_VERSION,
+    AnalysisReport,
+    EvidenceRecord,
+    ReportComposer,
+    SectionStatus,
+    TypeRepetitionMetric,
+    lookup_evidence,
+)
 from analytics.reporting.summary import (
     SummaryComposer,
     SummaryConfig,
@@ -17,6 +35,13 @@ from analytics.reporting.topics import (
 )
 
 __all__ = [
+    "REPORT_VERSION",
+    "AnalysisReport",
+    "EvidenceRecord",
+    "ExportOptions",
+    "RedactionPreview",
+    "ReportComposer",
+    "SectionStatus",
     "SummaryComposer",
     "SummaryConfig",
     "SummaryGroundingError",
@@ -28,5 +53,12 @@ __all__ = [
     "TopicGroundingError",
     "TopicInputError",
     "TopicResult",
+    "TypeRepetitionMetric",
     "build_facts",
+    "export_report_html",
+    "export_report_json",
+    "lookup_evidence",
+    "preview_export",
+    "sanitize_report_for_export",
+    "write_report_export",
 ]

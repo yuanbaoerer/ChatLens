@@ -46,3 +46,8 @@ Prompts versioned under analytics/prompts; separate facts and style. Example roa
 - Prompt `cl-10-topic-v1` asks only for labels plus evidence IDs per chunk. Code validates every evidence ID against that chunk (including in-snapshot reply targets), normalizes labels, rejects digits/control characters/sensitive patterns and merges identical labels across chunks. Counts are the number of distinct assigned evidence IDs; the model never supplies counts, quotes or numeric claims.
 - Bounds: `max_chunk_tokens` (1200), `max_chunks` (12, sampled evenly), `max_messages_per_chunk` (150), `max_message_chars` (400), `max_topics` (10), `max_evidence_ids_per_topic` (50), `max_evidence_ids` (5000). Empty snapshots make no provider call; provider errors propagate; cancellation is cooperative.
 - Output contains topic labels, counts, evidence IDs, chunk hits, first/last seen, coverage, usage and prompt hashes; no raw chat text. Request payloads are redacted and JSON-escaped inside untrusted-data delimiters.
+
+## OpenCode Go / Zen generation preset and retries
+
+- `analytics.providers.generation` adds `create_generation_provider(profile=..., model=...)` and `GENERATION_PROVIDER_PROFILES` supporting `openai-compatible`, `opencode-go` (`https://opencode.ai/inference/go/v1/chat/completions`, `OPENCODE_API_KEY`), and `opencode-zen` (`https://opencode.ai/zen/v1/chat/completions`, `OPENCODE_API_KEY`).
+- `OpenAICompatibleGenerationProvider` supports `session_id` (`x-opencode-session`), validated `extra_headers` (cannot override reserved auth/host headers), `endpoint_host` for safe consent preview, and opt-in retries (`max_retries`, `retry_backoff`) on `429`/`529`/transient `5xx` with `Retry-After` and cooperative cancellation.

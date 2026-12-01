@@ -1,0 +1,538 @@
+"""Redacted, self-contained HTML and JSON report export for ChatLens."""
+from __future__ import annotations
+
+import copy
+import html
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from analytics.privacy import REDACTION_VERSION, redact_text, resolve_safe_path
+from analytics.reporting.report import AnalysisReport
+
+
+def _esc(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _safe_http_url(url: Any) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    text = url.strip()
+    if any(ord(ch) < 32 for ch in text):
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return text
+
+
+def _pct(value: float | None) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value * 100:.1f}%"
+
+
+@dataclass(frozen=True)
+class ExportOptions:
+    """Explicit privacy and formatting controls for report export."""
+
+    redact: bool = True
+    include_member_pseudonyms: bool = False
+    include_raw_images: bool = False
+    include_canonical_urls: bool = False
+    redact_terms: tuple[str, ...] = ()
+    title: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in (
+            "redact",
+            "include_member_pseudonyms",
+            "include_raw_images",
+            "include_canonical_urls",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        if isinstance(self.redact_terms, str) or not isinstance(self.redact_terms, Sequence):
+            raise ValueError("redact_terms must be a sequence of strings")
+        cleaned: list[str] = []
+        for term in self.redact_terms:
+            if not isinstance(term, str):
+                raise ValueError("redact_terms must contain strings")
+            stripped = term.strip()
+            if not 2 <= len(stripped) <= 64:
+                raise ValueError("redact_terms entries must be 2..64 characters")
+            if stripped not in cleaned:
+                cleaned.append(stripped)
+        if len(cleaned) > 200:
+            raise ValueError("redact_terms must contain at most 200 entries")
+        object.__setattr__(self, "redact_terms", tuple(cleaned))
+        if self.title is not None:
+            if not isinstance(self.title, str) or not self.title.strip():
+                raise ValueError("title must be a non-empty string or None")
+            object.__setattr__(self, "title", self.title.strip()[:120])
+
+
+@dataclass(frozen=True)
+class RedactionPreview:
+    """User-facing preview shown before exporting or sharing a report."""
+
+    format: str
+    destination: str
+    redact: bool
+    included_sections: tuple[str, ...]
+    excluded_data: tuple[str, ...]
+    warnings: tuple[str, ...]
+    estimated_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format": self.format,
+            "destination": self.destination,
+            "redact": self.redact,
+            "included_sections": list(self.included_sections),
+            "excluded_data": list(self.excluded_data),
+            "warnings": list(self.warnings),
+            "estimated_bytes": self.estimated_bytes,
+        }
+
+
+def _export_policy(report: AnalysisReport, options: ExportOptions) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    excluded = ["raw_message_text", "raw_sender_ids"]
+    if not options.include_member_pseudonyms:
+        excluded.append("member_pseudonyms")
+    if not options.include_raw_images:
+        excluded.append("raw_images")
+    if options.redact and not options.include_canonical_urls:
+        excluded.append("canonical_urls")
+
+    warnings = ["pseudonymization_is_not_anonymization_review_before_sharing"]
+    if not options.redact:
+        warnings.append("unredacted_export_selected")
+    if options.include_member_pseudonyms:
+        warnings.append("member_pseudonyms_included")
+    if options.include_raw_images:
+        warnings.append("raw_image_paths_included")
+    if options.include_canonical_urls:
+        warnings.append("canonical_urls_included")
+    if report.run_status in ("partial", "failed", "cancelled", "interrupted"):
+        warnings.append("partial_or_incomplete_report")
+    return tuple(excluded), tuple(warnings)
+
+
+def sanitize_report_for_export(
+    report: AnalysisReport,
+    options: ExportOptions | None = None,
+) -> dict[str, Any]:
+    """Return a deep-copied, policy-sanitized report payload safe for export."""
+    if not isinstance(report, AnalysisReport):
+        raise TypeError("report must be an AnalysisReport")
+    selected = options or ExportOptions()
+    if not isinstance(selected, ExportOptions):
+        raise TypeError("options must be ExportOptions or None")
+
+    payload = copy.deepcopy(report.to_dict())
+    excluded, warnings = _export_policy(report, selected)
+
+    if selected.redact and isinstance(payload.get("group_name"), str):
+        payload["group_name"] = redact_text(
+            payload["group_name"],
+            max_chars=120,
+            terms=selected.redact_terms,
+        )
+
+    if not selected.include_member_pseudonyms:
+        activity = payload.get("activity")
+        if isinstance(activity, dict):
+            inner = activity.get("activity")
+            if isinstance(inner, dict) and isinstance(inner.get("top_senders"), list):
+                inner["top_senders"] = [
+                    {"sender": f"member_#{idx + 1}", "count": item.get("count", 0)}
+                    for idx, item in enumerate(inner["top_senders"])
+                    if isinstance(item, dict)
+                ]
+
+    if not selected.include_raw_images:
+        for meme in payload.get("memes", ()):
+            if isinstance(meme, dict):
+                meme["thumbnail_relative_path"] = None
+        clusters = payload.get("duplicate_clusters")
+        if isinstance(clusters, dict):
+            for media_cluster in clusters.get("media", ()):
+                if isinstance(media_cluster, dict):
+                    media_cluster["thumbnail_relative_path"] = None
+
+    if selected.redact:
+        if not selected.include_canonical_urls:
+            clusters = payload.get("duplicate_clusters", {})
+            if isinstance(clusters, dict):
+                for link in clusters.get("links", ()):
+                    if isinstance(link, dict):
+                        link["canonical_url"] = "[链接]"
+                        link["host"] = "[域名]"
+        narrative = payload.get("narrative")
+        if isinstance(narrative, dict):
+            for key in ("objective", "roast"):
+                if isinstance(narrative.get(key), str):
+                    narrative[key] = redact_text(
+                        narrative[key],
+                        max_chars=4000,
+                        terms=selected.redact_terms,
+                    )
+            for claim in narrative.get("claims", ()):
+                if isinstance(claim, dict) and isinstance(claim.get("text"), str):
+                    claim["text"] = redact_text(
+                        claim["text"],
+                        max_chars=1000,
+                        terms=selected.redact_terms,
+                    )
+            for topic in narrative.get("topics", ()):
+                if isinstance(topic, dict):
+                    for key in ("label", "summary"):
+                        if isinstance(topic.get(key), str):
+                            topic[key] = redact_text(
+                                topic[key],
+                                max_chars=500,
+                                terms=selected.redact_terms,
+                            )
+        topics = payload.get("topics")
+        if isinstance(topics, dict):
+            for topic in topics.get("topics", ()):
+                if isinstance(topic, dict) and isinstance(topic.get("label"), str):
+                    topic["label"] = redact_text(
+                        topic["label"],
+                        max_chars=120,
+                        terms=selected.redact_terms,
+                    )
+
+    payload["export_metadata"] = {
+        "redacted": selected.redact,
+        "redaction_version": REDACTION_VERSION if selected.redact else None,
+        "include_member_pseudonyms": selected.include_member_pseudonyms,
+        "include_raw_images": selected.include_raw_images,
+        "include_canonical_urls": selected.include_canonical_urls,
+        "excluded_data": list(excluded),
+        "warnings": list(warnings),
+    }
+    return payload
+
+
+def export_report_json(
+    report: AnalysisReport,
+    options: ExportOptions | None = None,
+) -> str:
+    """Serialize a sanitized report to deterministic formatted JSON."""
+    payload = sanitize_report_for_export(report, options)
+    return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+
+
+def export_report_html(
+    report: AnalysisReport,
+    options: ExportOptions | None = None,
+) -> str:
+    """Render a self-contained, strictly escaped HTML report with zero external assets."""
+    selected = options or ExportOptions()
+    payload = sanitize_report_for_export(report, selected)
+    title = selected.title or f"ChatLens Report — {payload.get('group_name') or payload['group_id']}"
+    cov = payload["coverage"]
+    rep = payload["repetition"]
+    overall = rep["overall"]
+    sep = rep["separate_counts"]
+    sections = payload["sections"]
+    export_meta = payload["export_metadata"]
+
+    type_rows = []
+    for key in ("media", "text", "link", "semantic"):
+        item = rep["by_type"].get(key)
+        if not item:
+            continue
+        type_rows.append(
+            "<tr>"
+            f"<td>{_esc(item['kind'])}</td>"
+            f"<td>{_esc(item['eligible'])}</td>"
+            f"<td>{_esc(item['analyzed'])}</td>"
+            f"<td>{_esc(item['unresolved'])}</td>"
+            f"<td>{_esc(_pct(item['coverage_ratio']))}</td>"
+            f"<td>{_esc(item['confirmed_duplicate_occurrences'])}</td>"
+            f"<td>{_esc(_pct(item['duplicate_rate']))}</td>"
+            f"<td>{_esc(item['clusters'])}</td>"
+            "</tr>"
+        )
+    if not type_rows:
+        type_rows.append('<tr><td colspan="8">No repetition detector outputs available.</td></tr>')
+
+    meme_rows = []
+    for meme in payload["memes"][:30]:
+        meme_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(meme['cluster_id'])}</code></td>"
+            f"<td>{_esc(meme['relation'])}</td>"
+            f"<td>{_esc(', '.join(meme.get('media_kinds', ())))}</td>"
+            f"<td>{_esc(meme['reuse_frequency'])}</td>"
+            f"<td>{_esc(meme['duplicate_occurrences'])}</td>"
+            f"<td>{_esc(meme['unique_sender_count'])}</td>"
+            f"<td>{_esc(meme['first_seen'] or '')}</td>"
+            f"<td>{_esc(meme['last_seen'] or '')}</td>"
+            "</tr>"
+        )
+    if not meme_rows:
+        meme_rows.append('<tr><td colspan="8">No repeated memes detected.</td></tr>')
+
+    link_rows = []
+    for link in payload["duplicate_clusters"].get("links", ())[:30]:
+        raw_url = link.get("canonical_url")
+        safe_url = _safe_http_url(raw_url) if selected.include_canonical_urls else None
+        if safe_url is not None:
+            url_cell = f'<a href="{_esc(safe_url)}" rel="noopener noreferrer"><code>{_esc(safe_url)}</code></a>'
+        else:
+            url_cell = f"<code>{_esc(raw_url)}</code>"
+        link_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(link.get('cluster_id'))}</code></td>"
+            f"<td>{url_cell}</td>"
+            f"<td>{_esc(link.get('occurrence_count'))}</td>"
+            f"<td>{_esc(link.get('unique_sender_count'))}</td>"
+            f"<td>{_esc(link.get('title_variant_count'))}</td>"
+            "</tr>"
+        )
+    if not link_rows:
+        link_rows.append('<tr><td colspan="5">No duplicate links detected.</td></tr>')
+
+    update_rows = []
+    for edge in payload.get("semantic_updates", ())[:30]:
+        update_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(edge.get('left_evidence_id'))}</code></td>"
+            f"<td><code>{_esc(edge.get('right_evidence_id'))}</code></td>"
+            f"<td>{_esc(edge.get('relation'))}</td>"
+            f"<td>{_esc(edge.get('reason') or '')}</td>"
+            f"<td>{_esc(edge.get('similarity'))}</td>"
+            "</tr>"
+        )
+    for edge in payload.get("semantic_conflicts", ())[:30]:
+        update_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(edge.get('left_evidence_id'))}</code></td>"
+            f"<td><code>{_esc(edge.get('right_evidence_id'))}</code></td>"
+            f"<td>{_esc(edge.get('relation'))}</td>"
+            f"<td>{_esc(edge.get('reason') or '')}</td>"
+            f"<td>{_esc(edge.get('similarity'))}</td>"
+            "</tr>"
+        )
+    if not update_rows:
+        update_rows.append('<tr><td colspan="5">No same-event updates or conflicts recorded.</td></tr>')
+
+    activity_html = "<p>Activity statistics unavailable.</p>"
+    if payload.get("activity"):
+        act = payload["activity"].get("activity", {})
+        hours = act.get("hour_distribution", [])
+        peak_hour = max(hours) if hours else 0
+        bars = []
+        for hour, count in enumerate(hours):
+            width = int(round(100 * count / peak_hour)) if peak_hour else 0
+            bars.append(
+                '<div class="bar-row">'
+                f'<span class="bar-label">{hour:02d}:00</span>'
+                f'<div class="bar-track"><div class="bar-fill" style="width:{width}%"></div></div>'
+                f'<span class="bar-val">{_esc(count)}</span>'
+                "</div>"
+            )
+        sender_items = "".join(
+            f"<li><code>{_esc(item.get('sender'))}</code>: {_esc(item.get('count'))}</li>"
+            for item in act.get("top_senders", ())[:15]
+        )
+        activity_html = (
+            f"<p>Analyzed: <strong>{_esc(act.get('messages_analyzed'))}</strong> | "
+            f"Unique senders: <strong>{_esc(act.get('unique_senders'))}</strong> | "
+            f"Active days: <strong>{_esc(act.get('active_days'))}</strong> | "
+            f"Timezone source: <code>{_esc(act.get('timezone_source'))}</code></p>"
+            f'<div class="bars">{"".join(bars)}</div>'
+            f"<h3>Top Senders</h3><ul>{sender_items or '<li>None</li>'}</ul>"
+        )
+
+    topics_html = f"<p>Topics status: <strong>{_esc(sections['topics']['status'])}</strong></p>"
+    if payload.get("topics") and payload["topics"].get("topics"):
+        topic_items = "".join(
+            f"<li><strong>{_esc(item.get('label'))}</strong> "
+            f"(count={_esc(item.get('count'))}, evidence={_esc(len(item.get('evidence_ids', ())))})</li>"
+            for item in payload["topics"]["topics"]
+        )
+        topics_html = f"<ul>{topic_items}</ul>"
+
+    narrative_html = f"<p>Narrative status: <strong>{_esc(sections['objective_roast']['status'])}</strong></p>"
+    if payload.get("narrative"):
+        nar = payload["narrative"]
+        claims_html = "".join(
+            f"<li>{_esc(item.get('text'))} "
+            f"<span class='muted'>(facts: {_esc(', '.join(item.get('fact_ids', ())))}; "
+            f"evidence: {_esc(', '.join(item.get('evidence_ids', ())))})</span></li>"
+            for item in nar.get("claims", ())
+        )
+        narrative_html = (
+            f"<h3>Objective Summary</h3><p>{_esc(nar.get('objective'))}</p>"
+            f"<h3>Roast Summary</h3><p>{_esc(nar.get('roast') or 'Style summary omitted.')}</p>"
+            f"<h3>Grounded Claims</h3><ul>{claims_html or '<li>None</li>'}</ul>"
+        )
+
+    section_rows = "".join(
+        "<tr>"
+        f"<td><code>{_esc(name)}</code></td>"
+        f"<td><span class='badge badge-{_esc(info['status'])}'>{_esc(info['status'])}</span></td>"
+        f"<td>{_esc(info.get('reason') or '')}</td>"
+        f"<td>{_esc(info.get('error_type') or '')}</td>"
+        "</tr>"
+        for name, info in sections.items()
+    )
+    limitation_items = "".join(f"<li>{_esc(item)}</li>" for item in payload.get("limitations", ()))
+    warning_items = "".join(f"<li><code>{_esc(item)}</code></li>" for item in export_meta["warnings"])
+
+    return "\n".join([
+        "<!doctype html>",
+        '<html lang="zh-CN">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src \'none\';">',
+        f"<title>{_esc(title)}</title>",
+        "<style>",
+        "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:1040px;margin:24px auto;padding:0 16px;color:#1f2328;background:#f8fafc;line-height:1.5;}",
+        "h1,h2,h3{color:#0f172a;margin-top:24px;}",
+        ".card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px 20px;margin:16px 0;}",
+        ".warn{background:#fffbeb;border-color:#f59e0b;}",
+        "table{width:100%;border-collapse:collapse;font-size:14px;margin-top:8px;}",
+        "th,td{border-bottom:1px solid #e2e8f0;padding:8px 10px;text-align:left;vertical-align:top;}",
+        "th{background:#f1f5f9;font-weight:600;}",
+        "code{background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:12px;}",
+        ".muted{color:#64748b;font-size:13px;}",
+        ".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#e2e8f0;}",
+        ".badge-available{background:#dcfce7;color:#166534;}",
+        ".badge-partial{background:#fef3c7;color:#92400e;}",
+        ".badge-disabled,.badge-unavailable{background:#e2e8f0;color:#475569;}",
+        ".badge-failed{background:#fee2e2;color:#991b1b;}",
+        ".bars{display:grid;gap:4px;margin:12px 0;}",
+        ".bar-row{display:grid;grid-template-columns:56px 1fr 48px;gap:8px;align-items:center;font-size:12px;}",
+        ".bar-track{background:#e2e8f0;height:10px;border-radius:4px;overflow:hidden;}",
+        ".bar-fill{background:#2563eb;height:100%;}",
+        ".bar-val{text-align:right;font-variant-numeric:tabular-nums;}",
+        "</style>",
+        "</head>",
+        "<body>",
+        f"<h1>{_esc(title)}</h1>",
+        f"<p class='muted'>Run <code>{_esc(payload['run_id'])}</code> | Snapshot <code>{_esc(payload['snapshot_id'])}</code> | Status <strong>{_esc(payload['run_status'])}</strong> | Timezone <code>{_esc(payload['timezone'])}</code> | Generated <code>{_esc(payload['generated_at'])}</code></p>",
+        '<section class="card warn">',
+        "<h2>Privacy &amp; Redaction Notice</h2>",
+        f"<p>Redacted: <strong>{_esc(export_meta['redacted'])}</strong> | Excluded: <code>{_esc(', '.join(export_meta['excluded_data']))}</code></p>",
+        f"<ul>{warning_items}</ul>",
+        "</section>",
+        '<section class="card">',
+        "<h2>Coverage &amp; Data Quality</h2>",
+        f"<p>Status: <strong>{_esc(cov['status'])}</strong> | Top-level messages: <strong>{_esc(cov['total_top_level'])}</strong> | Forward children: <strong>{_esc(cov['forward_child_count'])}</strong> | Media coverage: <strong>{_esc(_pct(cov['media_coverage_ratio']))}</strong></p>",
+        f"<p class='muted'>Media totals — eligible: {_esc(cov['media_totals']['eligible'])}, readable: {_esc(cov['media_totals']['readable'])}, missing: {_esc(cov['media_totals']['missing'])}, unsupported: {_esc(cov['media_totals']['unsupported'])}, failed: {_esc(cov['media_totals']['failed'])}, not_requested: {_esc(cov['media_totals']['not_requested'])}</p>",
+        "</section>",
+        '<section class="card">',
+        "<h2>Repetition &amp; Denominators</h2>",
+        f"<p>Overall confirmed duplicate rate (top-level union): <strong>{_esc(_pct(overall['duplicate_rate']))}</strong> "
+        f"({_esc(overall['confirmed_duplicate_messages'] if overall['confirmed_duplicate_messages'] is not None else 'N/A')} / "
+        f"{_esc(overall['analyzed_messages'] if overall['analyzed_messages'] is not None else 'N/A')}; "
+        f"coverage {_esc(_pct(overall['coverage_ratio']))})</p>",
+        f"<table><thead><tr><th>Type</th><th>Eligible</th><th>Analyzed</th><th>Unresolved</th><th>Coverage</th><th>Confirmed Dupes</th><th>Dupe Rate</th><th>Clusters</th></tr></thead><tbody>{''.join(type_rows)}</tbody></table>",
+        f"<p class='muted'>Separate non-duplicate counts — short phrases: {_esc(sep['short_phrase_duplicate_occurrences'])}, meme template clusters: {_esc(sep['meme_template_clusters'])}, near-duplicate media candidates: {_esc(sep['near_duplicate_candidates'])}, same-event updates: {_esc(sep['same_event_update_count'])}, contradictions: {_esc(sep['contradictory_count'])}, uncertain: {_esc(sep['uncertain_count'])}, review-required semantic dupes: {_esc(sep['review_required_duplicate_occurrences'])}</p>",
+        "</section>",
+        '<section class="card">',
+        "<h2>High-Frequency Memes &amp; Media Clusters</h2>",
+        f"<table><thead><tr><th>Cluster</th><th>Relation</th><th>Kinds</th><th>Reuse Freq</th><th>Confirmed Dupes</th><th>Senders</th><th>First Seen</th><th>Last Seen</th></tr></thead><tbody>{''.join(meme_rows)}</tbody></table>",
+        "</section>",
+        '<section class="card">',
+        "<h2>Duplicate Links &amp; Semantic Updates / Conflicts</h2>",
+        f"<table><thead><tr><th>Link Cluster</th><th>Canonical URL</th><th>Occurrences</th><th>Senders</th><th>Title Variants</th></tr></thead><tbody>{''.join(link_rows)}</tbody></table>",
+        f"<table><thead><tr><th>Older Evidence</th><th>Newer Evidence</th><th>Relation</th><th>Reason</th><th>Similarity</th></tr></thead><tbody>{''.join(update_rows)}</tbody></table>",
+        "</section>",
+        '<section class="card">',
+        "<h2>Activity Distribution</h2>",
+        activity_html,
+        "</section>",
+        '<section class="card">',
+        "<h2>Topics</h2>",
+        topics_html,
+        "</section>",
+        '<section class="card">',
+        "<h2>Objective &amp; Roast Summary</h2>",
+        narrative_html,
+        "</section>",
+        '<section class="card">',
+        "<h2>Stage Status &amp; Limitations</h2>",
+        f"<table><thead><tr><th>Section</th><th>Status</th><th>Reason</th><th>Error</th></tr></thead><tbody>{section_rows}</tbody></table>",
+        f"<h3>Limitations</h3><ul>{limitation_items}</ul>",
+        "</section>",
+        "</body>",
+        "</html>",
+    ])
+
+
+def preview_export(
+    report: AnalysisReport,
+    *,
+    format: str = "html",
+    options: ExportOptions | None = None,
+    destination: str = "local_file",
+) -> RedactionPreview:
+    """Build a redaction preview and byte-size estimate prior to saving/sharing."""
+    if format not in ("html", "json"):
+        raise ValueError("export format must be 'html' or 'json'")
+    if not isinstance(destination, str) or not destination.strip():
+        raise ValueError("destination must be a non-empty string")
+    selected = options or ExportOptions()
+    rendered = (
+        export_report_html(report, selected)
+        if format == "html"
+        else export_report_json(report, selected)
+    )
+    excluded, warnings = _export_policy(report, selected)
+    included = tuple(
+        name
+        for name, status in report.sections.items()
+        if status.status in ("available", "partial")
+    )
+    return RedactionPreview(
+        format=format,
+        destination=destination.strip(),
+        redact=selected.redact,
+        included_sections=included,
+        excluded_data=excluded,
+        warnings=warnings,
+        estimated_bytes=len(rendered.encode("utf-8")),
+    )
+
+
+def write_report_export(
+    report: AnalysisReport,
+    target_dir: Path | str,
+    filename: str,
+    *,
+    format: str = "html",
+    options: ExportOptions | None = None,
+) -> tuple[Path, RedactionPreview]:
+    """Write a sanitized report inside ``target_dir`` without allowing path traversal."""
+    root = Path(target_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    target = resolve_safe_path(root, filename)
+    if target is None:
+        raise ValueError("export filename escapes target directory")
+    selected = options or ExportOptions()
+    content = (
+        export_report_html(report, selected)
+        if format == "html"
+        else export_report_json(report, selected)
+    )
+    preview = preview_export(report, format=format, options=selected, destination="local_file")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return target, preview

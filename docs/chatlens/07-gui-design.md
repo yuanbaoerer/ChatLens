@@ -21,3 +21,15 @@ Acceptance: Windows desktop demo without terminal, authorized real group with on
 - `RunView` exposes weighted stage progress, current stage, stage statuses/diagnostics, terminal state and `can_cancel`; cancellation is cooperative through `AnalysisService`. No fake percentage is generated.
 - `WorkflowActions` is the host-independent dispatcher for `chatlens_groups`, `chatlens_preview`/`chatlens_coverage`, `chatlens_start`, `chatlens_status`, `chatlens_cancel` and `chatlens_runs`, returning JSON-safe mappings. Registering it in `core/service.py` and adding the React analytics page remain pending because `core/` and `frontend/` are protected upstream areas in this repository; the Windows desktop demo is a separate acceptance item.
 - Tests cover group sorting, coverage quality, consent, unavailable AI stages, background start/wait, preview cache/expiry, cancellation, dispatcher payloads, snapshot mismatch, unknown runs and configuration validation.
+
+## CL-12 report composition, export and AI stage wiring
+
+- `analytics/reporting/report.py` adds `ReportComposer`, `AnalysisReport`, `TypeRepetitionMetric`, `SectionStatus`, `EvidenceRecord`, and `lookup_evidence`.
+  - Computes per-type denominators (`media`, `text`, `link`, `semantic`) with `None` for zero denominators and an overall top-level eligible/analyzed union rate without double-counting multi-flag messages.
+  - Keeps `short_phrase_duplicate_occurrences`, `same_meme_template`, `near_duplicate` candidates, `same_event_with_update`, `contradictory`, `uncertain`, and `review_required` clusters separate from confirmed duplicate counts.
+  - Provides bounded read-only `lookup_evidence` across top-level messages and nested forward children with surrounding context and optional redaction.
+- `analytics/reporting/export.py` adds `ExportOptions`, `RedactionPreview`, `sanitize_report_for_export`, `preview_export`, `export_report_json`, `export_report_html`, and `write_report_export`.
+  - Default export redacts text/narratives, masks member pseudonyms (`member_#N`), strips raw image paths, masks canonical link URLs, and includes the `pseudonymization_is_not_anonymization_review_before_sharing` warning.
+  - HTML export uses strict `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'; img-src 'none';`), escapes all dynamic fields (`html.escape(..., quote=True)`), and contains no scripts or external assets.
+- `analytics/analyzers/ai_stages.py` wraps `SemanticDecisionAnalyzer`, `SummaryAnalyzer`, and `TopicAnalyzer` on top of `AnalysisService.submit(..., extra_analyzers=...)` and `AnalysisContext.stage_outputs`.
+- `WorkflowService` and `WorkflowActions` now expose `report`, `evidence`, `preview_export`, `export_report`, and `delete_run` (actions: `chatlens_report`, `chatlens_evidence`, `chatlens_export_preview`, `chatlens_export_report`, `chatlens_delete_run`), auto-forward `media_root` from `JsonlExportAdapter.approved_root` and `utc_offset_minutes`, and enable AI stages when configured providers are enabled (while preserving `WorkflowUnavailable` when unconfigured).

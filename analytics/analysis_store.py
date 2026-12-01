@@ -732,6 +732,26 @@ class RunStore:
             connection.commit()
             return len(rows)
 
+    def delete_run(self, run_id: str) -> bool:
+        """Delete a non-active run and its stages from the local run store."""
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return False
+            if row["status"] in (RunStatus.queued.value, RunStatus.running.value):
+                connection.rollback()
+                raise ValueError("cannot delete an active analysis run")
+            cursor = connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+            connection.commit()
+            return cursor.rowcount == 1
+
     def _run_record(self, run: sqlite3.Row, stage_rows: list[sqlite3.Row]) -> RunRecord:
         stages = tuple(self._stage_record(row) for row in stage_rows)
         return RunRecord(

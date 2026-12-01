@@ -15,18 +15,45 @@ import math
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from analytics.adapters.base import ChatSourceAdapter
 from analytics.analysis_service import AnalysisService
-from analytics.analysis_store import RunRecord, RunStatus, StageRecord, StageStatus
-from analytics.analyzer import AnalysisContext
-from analytics.models import GroupInfo, Snapshot, TimeRange, TypeCoverage
+from analytics.analysis_store import RunRecord, RunStatus, StageStatus
+from analytics.analyzer import AnalysisContext, Analyzer
+from analytics.analyzers.ai_stages import (
+    SemanticDecisionAnalyzer,
+    SummaryAnalyzer,
+    TopicAnalyzer,
+)
+from analytics.models import GroupInfo, Snapshot, TimeRange
+from analytics.providers.decision import DecisionPolicy, DecisionProvider
+from analytics.providers.generation import GenerationProvider
+from analytics.reporting.export import (
+    ExportOptions,
+    RedactionPreview,
+    export_report_html,
+    export_report_json,
+    preview_export as build_export_preview,
+    write_report_export,
+)
+from analytics.reporting.report import (
+    AnalysisReport,
+    EvidenceRecord,
+    ReportComposer,
+    lookup_evidence,
+)
 
 AI_STAGES = frozenset({"jev", "objective_roast", "topics"})
+_AI_STAGE_ANALYZER_IDS = {
+    "jev": "semantic.clustering",
+    "objective_roast": "narrative.summary",
+    "topics": "narrative.topics",
+}
 _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed", "not_requested")
 
 
@@ -445,6 +472,13 @@ class WorkflowService:
         preview_ttl_seconds: float = 300.0,
         max_previews: int = 2,
         clock: Callable[[], datetime] | None = None,
+        decision_provider: DecisionProvider | None = None,
+        generation_provider: GenerationProvider | None = None,
+        decision_policy: DecisionPolicy | None = None,
+        media_root: Path | str | None = None,
+        utc_offset_minutes: int | None = None,
+        redact_terms: Sequence[str] = (),
+        max_snapshot_cache: int = 4,
     ) -> None:
         for name in ("list_groups", "build_snapshot"):
             if not callable(getattr(source, name, None)):
@@ -459,13 +493,67 @@ class WorkflowService:
         ):
             raise ValueError("preview_ttl_seconds must be a positive finite number")
         max_previews = _bounded_int("max_previews", max_previews, 1, 32)
+        max_snapshot_cache = _bounded_int("max_snapshot_cache", max_snapshot_cache, 1, 64)
+        if decision_provider is not None and (
+            not callable(getattr(decision_provider, "capabilities", None))
+            or not callable(getattr(decision_provider, "evaluate", None))
+        ):
+            raise TypeError("decision_provider must implement capabilities() and evaluate()")
+        if generation_provider is not None and not callable(getattr(generation_provider, "generate", None)):
+            raise TypeError("generation_provider must implement generate()")
+        if decision_policy is not None and not isinstance(decision_policy, DecisionPolicy):
+            raise TypeError("decision_policy must be a DecisionPolicy or None")
+        resolved_media_root: Path | None = None
+        if media_root is not None:
+            if not isinstance(media_root, (str, Path)):
+                raise ValueError("media_root must be a path string, Path or None")
+            text = str(media_root).strip()
+            if not text:
+                raise ValueError("media_root must not be empty")
+            candidate = Path(text).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError("media_root must be an absolute path")
+            resolved_media_root = candidate.resolve()
+        else:
+            approved = getattr(source, "approved_root", None)
+            if isinstance(approved, Path) and approved.is_absolute():
+                resolved_media_root = approved.resolve()
+        if utc_offset_minutes is not None and (
+            isinstance(utc_offset_minutes, bool)
+            or not isinstance(utc_offset_minutes, int)
+            or not -720 <= utc_offset_minutes <= 840
+        ):
+            raise ValueError("utc_offset_minutes must be an integer between -720 and 840 or None")
+        if isinstance(redact_terms, str) or not isinstance(redact_terms, Sequence):
+            raise ValueError("redact_terms must be a sequence of strings")
+        cleaned_terms: list[str] = []
+        for term in redact_terms:
+            if not isinstance(term, str):
+                raise ValueError("redact_terms must contain strings")
+            stripped = term.strip()
+            if not 2 <= len(stripped) <= 64:
+                raise ValueError("redact_terms entries must be 2..64 characters")
+            if stripped not in cleaned_terms:
+                cleaned_terms.append(stripped)
+        if len(cleaned_terms) > 200:
+            raise ValueError("redact_terms must contain at most 200 entries")
+
         self.source = source
         self.analysis_service = analysis_service
         self.preview_ttl_seconds = float(preview_ttl_seconds)
         self.max_previews = max_previews
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._decision_provider = decision_provider
+        self._generation_provider = generation_provider
+        self._decision_policy = decision_policy
+        self._media_root = resolved_media_root
+        self._utc_offset_minutes = utc_offset_minutes
+        self._redact_terms = tuple(cleaned_terms)
+        self._max_snapshot_cache = max_snapshot_cache
         self._lock = threading.RLock()
         self._previews: dict[str, _PreviewEntry] = {}
+        self._run_snapshots: dict[str, Snapshot] = {}
+        self._run_ai_requests: dict[str, tuple[str, ...]] = {}
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -490,26 +578,86 @@ class WorkflowService:
             ))
         return tuple(sorted(groups, key=lambda item: (item.display_name.casefold(), item.group_id)))
 
-    def _consent_preview(self, options: WorkflowOptions) -> ConsentPreview:
+    def _available_ai_stages(self) -> tuple[str, ...]:
+        available: list[str] = []
+        if self._decision_provider is not None and getattr(self._decision_provider, "enabled", True) is True:
+            available.append("jev")
+        if self._generation_provider is not None and getattr(self._generation_provider, "enabled", True) is True:
+            available.extend(("objective_roast", "topics"))
+        return tuple(available)
+
+    def _consent_preview(self, snapshot: Snapshot, options: WorkflowOptions) -> ConsentPreview:
+        available = self._available_ai_stages()
+        available_set = set(available)
+        unavailable = [stage for stage in options.ai_stages if stage not in available_set]
+        active = [stage for stage in options.ai_stages if stage in available_set]
+
         warnings: list[str] = []
-        if options.ai_stages:
+        if unavailable:
             warnings.append("requested_ai_stages_unavailable")
+
+        data_categories = [
+            "message_text",
+            "sender_pseudonyms",
+            "timestamps",
+            "media_metadata",
+            "link_titles",
+        ]
+        providers: list[str] = []
+        remote_hosts: list[str] = []
+        estimated_calls = 0
+        estimated_tokens = 0
+        message_count = len(snapshot.messages)
+
+        if "jev" in active and self._decision_provider is not None:
+            caps = self._decision_provider.capabilities()
+            providers.append(f"{caps.provider_id}:{caps.model_id}")
+            host = getattr(self._decision_provider, "endpoint_host", None)
+            if isinstance(host, str) and host and host not in remote_hosts:
+                remote_hosts.append(host)
+            if "redacted_text_snippets" not in data_categories:
+                data_categories.append("redacted_text_snippets")
+            if message_count >= 2:
+                jev_calls = min(200, message_count)
+                estimated_calls += jev_calls
+                estimated_tokens += jev_calls * 300
+
+        if ("objective_roast" in active or "topics" in active) and self._generation_provider is not None:
+            gen_id = getattr(self._generation_provider, "provider_id", "generation")
+            gen_model = getattr(self._generation_provider, "model_id", "unknown")
+            providers.append(f"{gen_id}:{gen_model}")
+            host = getattr(self._generation_provider, "endpoint_host", None)
+            if isinstance(host, str) and host and host not in remote_hosts:
+                remote_hosts.append(host)
+            if "redacted_dialogue_chunks" not in data_categories:
+                data_categories.append("redacted_dialogue_chunks")
+            if "computed_metrics" not in data_categories:
+                data_categories.append("computed_metrics")
+            if message_count > 0:
+                if "objective_roast" in active:
+                    chunks = min(20, max(1, (message_count + 19) // 20))
+                    estimated_calls += chunks + 2
+                    estimated_tokens += chunks * 1200 + 2400
+                if "topics" in active:
+                    t_chunks = min(12, max(1, (message_count + 19) // 20))
+                    estimated_calls += t_chunks
+                    estimated_tokens += t_chunks * 1200
+
+        network_required = bool(remote_hosts)
+        if network_required:
+            warnings.append("pseudonymization_is_not_anonymization")
+        destination = ", ".join(remote_hosts) if remote_hosts else "local_device"
+
         return ConsentPreview(
             required=True,
-            destination="local_device",
-            network_required=False,
-            data_categories=(
-                "message_text",
-                "sender_pseudonyms",
-                "timestamps",
-                "media_metadata",
-                "link_titles",
-            ),
-            providers=(),
+            destination=destination,
+            network_required=network_required,
+            data_categories=tuple(data_categories),
+            providers=tuple(dict.fromkeys(providers)),
             requested_ai_stages=options.ai_stages,
-            available_ai_stages=(),
-            estimated_calls=0,
-            estimated_input_tokens=0,
+            available_ai_stages=available,
+            estimated_calls=estimated_calls,
+            estimated_input_tokens=estimated_tokens,
             warnings=tuple(warnings),
         )
 
@@ -543,7 +691,7 @@ class WorkflowService:
             time_range=snapshot.time_range,
             snapshot_id=snapshot.snapshot_id,
             coverage=_coverage_quality(snapshot),
-            consent=self._consent_preview(options),
+            consent=self._consent_preview(snapshot, options),
             created_at=_iso(now) or "",
             expires_at=_iso(expires_at) or "",
         )
@@ -588,16 +736,201 @@ class WorkflowService:
             raise TypeError("options must be WorkflowOptions or None")
         if not selected.consent:
             raise WorkflowConsentRequired("explicit consent is required before analysis")
-        if selected.ai_stages:
+        available = set(self._available_ai_stages())
+        unavailable = [stage for stage in selected.ai_stages if stage not in available]
+        if unavailable:
             raise WorkflowUnavailable("requested AI stages are not available in this build")
+
+        config: dict[str, Any] = {
+            "include_forward_children": selected.include_forward_children,
+        }
+        if self._media_root is not None:
+            config["media_root"] = str(self._media_root)
+        if self._utc_offset_minutes is not None:
+            config["utc_offset_minutes"] = self._utc_offset_minutes
+        if self._redact_terms:
+            config["redact_terms"] = list(self._redact_terms)
+
+        extra_analyzers: list[Analyzer] = []
+        providers_used: list[str] = []
+        models_used: list[str] = []
+        if "jev" in selected.ai_stages and self._decision_provider is not None:
+            extra_analyzers.append(
+                SemanticDecisionAnalyzer(
+                    self._decision_provider,
+                    policy=self._decision_policy,
+                )
+            )
+            caps = self._decision_provider.capabilities()
+            providers_used.append(caps.provider_id)
+            models_used.append(caps.model_id)
+        if "objective_roast" in selected.ai_stages and self._generation_provider is not None:
+            extra_analyzers.append(SummaryAnalyzer(self._generation_provider))
+            providers_used.append(getattr(self._generation_provider, "provider_id", "generation"))
+            models_used.append(getattr(self._generation_provider, "model_id", "unknown"))
+        if "topics" in selected.ai_stages and self._generation_provider is not None:
+            extra_analyzers.append(TopicAnalyzer(self._generation_provider))
+            providers_used.append(getattr(self._generation_provider, "provider_id", "generation"))
+            models_used.append(getattr(self._generation_provider, "model_id", "unknown"))
+
         context = AnalysisContext(
-            config_version="cl-11-gui-v1",
-            config={"include_forward_children": selected.include_forward_children},
+            config_version="cl-12-gui-v1",
+            config=config,
+            provider=", ".join(dict.fromkeys(providers_used)) or None,
+            model_id=", ".join(dict.fromkeys(models_used)) or None,
         )
-        run_id = self.analysis_service.submit(entry.snapshot, context)
+        run_id = self.analysis_service.submit(
+            entry.snapshot,
+            context,
+            extra_analyzers=extra_analyzers,
+        )
         with self._lock:
             self._previews.pop(preview_id, None)
+            self._cache_run_snapshot(run_id, entry.snapshot, selected.ai_stages)
         return run_id
+
+    def _cache_run_snapshot(
+        self,
+        run_id: str,
+        snapshot: Snapshot,
+        ai_stages: tuple[str, ...],
+    ) -> None:
+        self._run_snapshots.pop(run_id, None)
+        self._run_snapshots[run_id] = snapshot
+        self._run_ai_requests[run_id] = ai_stages
+        while len(self._run_snapshots) > self._max_snapshot_cache:
+            oldest = next(iter(self._run_snapshots))
+            self._run_snapshots.pop(oldest, None)
+
+    def _resolve_snapshot(self, record: RunRecord, *, rebuild: bool = False) -> Snapshot | None:
+        with self._lock:
+            cached = self._run_snapshots.get(record.run_id)
+        if cached is not None:
+            if cached.snapshot_id == record.snapshot_id:
+                return cached
+        if not rebuild:
+            return None
+        rebuilt = self.source.build_snapshot(record.group_id, record.time_range)
+        if not isinstance(rebuilt, Snapshot) or rebuilt.snapshot_id != record.snapshot_id:
+            raise WorkflowError("snapshot no longer matches the recorded run")
+        with self._lock:
+            self._cache_run_snapshot(
+                record.run_id,
+                rebuilt,
+                self._run_ai_requests.get(record.run_id, ()),
+            )
+        return rebuilt
+
+    def report(self, run_id: str) -> AnalysisReport:
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        snapshot = self._resolve_snapshot(record, rebuild=False)
+        group_name: str | None = None
+        try:
+            group = next((item for item in self.list_groups() if item.group_id == record.group_id), None)
+            if group is not None:
+                group_name = group.display_name
+        except WorkflowError:
+            group_name = None
+        present_stages = {stage.analyzer_id for stage in record.stages}
+        disabled_ai = tuple(
+            stage_name
+            for stage_name, analyzer_id in _AI_STAGE_ANALYZER_IDS.items()
+            if analyzer_id not in present_stages
+        )
+        return ReportComposer().compose(
+            record,
+            snapshot=snapshot,
+            group_name=group_name,
+            disabled_ai_stages=disabled_ai,
+        )
+
+    def evidence(
+        self,
+        run_id: str,
+        evidence_ids: Sequence[str],
+        *,
+        context_window: int = 2,
+        redact: bool = False,
+        max_items: int = 100,
+    ) -> tuple[EvidenceRecord, ...]:
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        snapshot = self._resolve_snapshot(record, rebuild=True)
+        assert snapshot is not None
+        return lookup_evidence(
+            snapshot,
+            evidence_ids,
+            context_window=context_window,
+            redact=redact,
+            redact_terms=self._redact_terms,
+            max_items=max_items,
+        )
+
+    def _effective_export_options(self, options: ExportOptions | None) -> ExportOptions:
+        selected = options or ExportOptions()
+        if not isinstance(selected, ExportOptions):
+            raise TypeError("options must be ExportOptions or None")
+        if selected.redact and not selected.redact_terms and self._redact_terms:
+            return replace(selected, redact_terms=self._redact_terms)
+        return selected
+
+    def preview_export(
+        self,
+        run_id: str,
+        *,
+        format: str = "html",
+        options: ExportOptions | None = None,
+    ) -> RedactionPreview:
+        report = self.report(run_id)
+        selected = self._effective_export_options(options)
+        return build_export_preview(report, format=format, options=selected, destination="local_file")
+
+    def export_report(
+        self,
+        run_id: str,
+        *,
+        format: str = "html",
+        options: ExportOptions | None = None,
+        save: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(save, bool):
+            raise ValueError("save must be a boolean")
+        report = self.report(run_id)
+        selected = self._effective_export_options(options)
+        preview = build_export_preview(report, format=format, options=selected, destination="local_file")
+        content = (
+            export_report_html(report, selected)
+            if format == "html"
+            else export_report_json(report, selected)
+        )
+        relative_path: str | None = None
+        if save:
+            run_dir = self.analysis_service.run_workspace(run_id)
+            filename = f"report.{format}"
+            write_report_export(report, run_dir, filename, format=format, options=selected)
+            relative_path = filename
+        return {
+            "run_id": run_id,
+            "format": format,
+            "redaction_preview": preview.to_dict(),
+            "content": content,
+            "relative_path": relative_path,
+        }
+
+    def delete_run(self, run_id: str) -> bool:
+        if self.analysis_service.get(run_id) is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        try:
+            deleted = self.analysis_service.delete_run(run_id)
+        except ValueError as error:
+            raise WorkflowError(str(error)) from error
+        with self._lock:
+            self._run_snapshots.pop(run_id, None)
+            self._run_ai_requests.pop(run_id, None)
+        return deleted
 
     def status(self, run_id: str) -> RunView:
         record = self.analysis_service.get(run_id)
@@ -617,6 +950,8 @@ class WorkflowService:
     def close(self) -> None:
         with self._lock:
             self._previews.clear()
+            self._run_snapshots.clear()
+            self._run_ai_requests.clear()
 
 
 class WorkflowActions:
@@ -656,7 +991,84 @@ class WorkflowActions:
         if action == "chatlens_runs":
             limit = payload.get("limit", 20)
             return {"runs": [run.to_dict() for run in self.workflow.list_runs(limit)]}
+        if action == "chatlens_report":
+            return self.workflow.report(_run_id(payload)).to_dict()
+        if action == "chatlens_evidence":
+            run_id = _run_id(payload)
+            evidence_ids = payload.get("evidence_ids")
+            if isinstance(evidence_ids, (str, bytes)) or not isinstance(evidence_ids, Sequence):
+                raise WorkflowError("evidence_ids must be a sequence of strings")
+            context_window = payload.get("context_window", 2)
+            redact = payload.get("redact", False)
+            max_items = payload.get("max_items", 100)
+            try:
+                records = self.workflow.evidence(
+                    run_id,
+                    evidence_ids,
+                    context_window=context_window,
+                    redact=redact,
+                    max_items=max_items,
+                )
+            except (TypeError, ValueError) as error:
+                raise WorkflowError(str(error)) from error
+            return {"run_id": run_id, "records": [record.to_dict() for record in records]}
+        if action == "chatlens_export_preview":
+            run_id = _run_id(payload)
+            fmt = payload.get("format", "html")
+            export_options = _parse_export_options(payload.get("options"))
+            try:
+                return self.workflow.preview_export(
+                    run_id,
+                    format=fmt,
+                    options=export_options,
+                ).to_dict()
+            except (TypeError, ValueError) as error:
+                raise WorkflowError(str(error)) from error
+        if action == "chatlens_export_report":
+            run_id = _run_id(payload)
+            fmt = payload.get("format", "html")
+            save = payload.get("save", False)
+            export_options = _parse_export_options(payload.get("options"))
+            try:
+                return self.workflow.export_report(
+                    run_id,
+                    format=fmt,
+                    options=export_options,
+                    save=save,
+                )
+            except (TypeError, ValueError) as error:
+                raise WorkflowError(str(error)) from error
+        if action == "chatlens_delete_run":
+            return {"deleted": self.workflow.delete_run(_run_id(payload))}
         raise WorkflowError("unsupported action")
+
+
+def _parse_export_options(value: Any) -> ExportOptions:
+    if value is None:
+        return ExportOptions()
+    if not isinstance(value, Mapping):
+        raise WorkflowError("export options must be a mapping")
+    allowed = {
+        "redact",
+        "include_member_pseudonyms",
+        "include_raw_images",
+        "include_canonical_urls",
+        "redact_terms",
+        "title",
+    }
+    if set(value) - allowed:
+        raise WorkflowError("export options contain unknown keys")
+    try:
+        return ExportOptions(
+            redact=value.get("redact", True),
+            include_member_pseudonyms=value.get("include_member_pseudonyms", False),
+            include_raw_images=value.get("include_raw_images", False),
+            include_canonical_urls=value.get("include_canonical_urls", False),
+            redact_terms=value.get("redact_terms", ()),
+            title=value.get("title"),
+        )
+    except (TypeError, ValueError) as error:
+        raise WorkflowError(str(error)) from error
 
 
 def _run_id(payload: Mapping[str, Any]) -> str:
