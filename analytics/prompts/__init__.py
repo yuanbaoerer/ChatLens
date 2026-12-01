@@ -15,6 +15,14 @@ from analytics.prompts.summary import (
     prompt_hashes,
     prompt_versions,
 )
+from analytics.prompts.topics import (
+    TOPIC_PROMPT_VERSION,
+    TOPIC_SCHEMA,
+    TOPIC_SYSTEM,
+    build_topic_messages,
+    prompt_hashes as topic_prompt_hashes,
+    prompt_versions as topic_prompt_versions,
+)
 
 __all__ = [
     "CHUNK_PROMPT_VERSION",
@@ -26,9 +34,15 @@ __all__ = [
     "STYLE_PROMPT_VERSION",
     "STYLE_SCHEMA",
     "STYLE_SYSTEM",
+    "TOPIC_PROMPT_VERSION",
+    "TOPIC_SCHEMA",
+    "TOPIC_SYSTEM",
     "build_chunk_messages",
     "build_fact_messages",
     "build_style_messages",
+    "build_topic_messages",
     "prompt_hashes",
     "prompt_versions",
+    "topic_prompt_hashes",
+    "topic_prompt_versions",
 ]

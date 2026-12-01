@@ -17,6 +17,7 @@ from analytics.analysis_store import (
     StageStatus,
 )
 from analytics.analyzers import (
+    ActivityAnalyzer,
     EmbeddingRetrievalAnalyzer,
     MediaDuplicateAnalyzer,
     TextLinkDuplicateAnalyzer,
@@ -99,6 +100,12 @@ from analytics.reporting import (
     SummaryGroundingError,
     SummaryInputError,
     SummaryResult,
+    TopicComposer,
+    TopicConfig,
+    TopicError,
+    TopicGroundingError,
+    TopicInputError,
+    TopicResult,
     build_facts,
 )
 from analytics.snapshot import SnapshotBuilder, make_stable_message_id
@@ -112,6 +119,7 @@ __all__ = [
     "AnalysisService",
     "AnalysisServiceClosed",
     "AnalysisWorkspaceBusy",
+    "ActivityAnalyzer",
     "Analyzer",
     "AnalyzerRegistry",
     "AnalyzerRegistryError",
@@ -187,6 +195,12 @@ __all__ = [
     "TextLinkDuplicateAnalyzer",
     "TimeRange",
     "TokenUsage",
+    "TopicComposer",
+    "TopicConfig",
+    "TopicError",
+    "TopicGroundingError",
+    "TopicInputError",
+    "TopicResult",
     "TypeCoverage",
     "TypeSafeJevProvider",
     "build_facts",
