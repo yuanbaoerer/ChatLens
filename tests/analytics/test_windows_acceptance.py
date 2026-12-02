@@ -113,6 +113,16 @@ class WindowsAcceptanceTests(unittest.TestCase):
         ))
         self.assertTrue(optional.complete)
 
+    def test_release_identity_is_fork_specific_and_updates_disabled(self):
+        checks = ACCEPTANCE.release_identity()
+        self.assertTrue(checks["fork_app_id"])
+        self.assertTrue(checks["fork_urls"])
+        self.assertTrue(checks["isolated_install_dir"])
+        self.assertTrue(checks["fork_assets"])
+        self.assertTrue(checks["updates_disabled"])
+        self.assertTrue(checks["fork_repository_default"])
+        self.assertTrue(all(checks.values()))
+
     def test_repository_license_files(self):
         checks = ACCEPTANCE.required_license_files()
         self.assertTrue(checks["license"])

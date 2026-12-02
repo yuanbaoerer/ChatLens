@@ -23,12 +23,12 @@ from core.version import VERSION  # noqa: E402
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('directory',type=Path)
-    parser.add_argument('--repository',default='mofan6/Moect')
+    parser.add_argument('--repository',default='yuanbaoerer/ChatLens')
     parser.add_argument('--checksums',type=Path,help='Optionally publish a checksum file for the two client products.')
     args=parser.parse_args()
     owner,name=args.repository.split('/')
-    paths=[args.directory/f'Moect-{VERSION}-Setup-x64.exe',
-        args.directory/f'Moect-{VERSION}-Windows-x64.zip']
+    paths=[args.directory/f'Moect-ChatLens-{VERSION}-Setup-x64.exe',
+        args.directory/f'Moect-ChatLens-{VERSION}-Windows-x64.zip']
     if not all(p.is_file() for p in paths):raise SystemExit('Missing prepared release assets.')
     if args.checksums:
         if args.checksums.name!='SHA256SUMS.txt':raise SystemExit('Checksum asset must be named SHA256SUMS.txt.')
@@ -45,7 +45,7 @@ def main():
     token=credential.get('password')
     if not token:raise SystemExit('No configured GitHub credential.')
     headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json',
-        'X-GitHub-Api-Version':'2022-11-28','User-Agent':'Moect-release'}
+        'X-GitHub-Api-Version':'2022-11-28','User-Agent':'Moect-ChatLens-release'}
     def api(method,path,data=None,binary=None,content_type=None):
         url=path if path.startswith('https://uploads.github.com/') else 'https://api.github.com'+path
         body=binary if binary is not None else json.dumps(data).encode() if data is not None else None
@@ -72,14 +72,14 @@ def main():
     except HTTPError as exc:
         if exc.code!=404:raise
         release=api('POST',f'/repos/{owner}/{name}/releases',{'tag_name':tag,'target_commitish':sha,
-            'name':'Moect '+VERSION,'body':(ROOT/f'docs/release-{VERSION}.md').read_text(encoding='utf-8'),
+            'name':'Moect ChatLens '+VERSION,'body':(ROOT/f'docs/release-{VERSION}.md').read_text(encoding='utf-8'),
             'draft':True,'prerelease':False})
     if not release['draft']:raise SystemExit('This release is already public; refusing to overwrite it.')
     if release['target_commitish'] not in (sha,'main'):raise SystemExit('Existing draft uses a different source commit.')
     if any(a['name'] not in {p.name for p in paths} for a in release.get('assets',[])):
         raise SystemExit('Draft has unrelated assets; refusing to publish them.')
     api('PATCH',f'/repos/{owner}/{name}/releases/{release["id"]}',{
-        'tag_name':tag,'target_commitish':sha,'name':'Moect '+VERSION,
+        'tag_name':tag,'target_commitish':sha,'name':'Moect ChatLens '+VERSION,
         'body':(ROOT/f'docs/release-{VERSION}.md').read_text(encoding='utf-8')})
     print('Draft release ready',flush=True)
     assets={a['name']:a for a in release.get('assets',[])}

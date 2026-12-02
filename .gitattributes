@@ -1,1 +1,3 @@
 .gitignore whitespace=cr-at-eol
+build.py whitespace=cr-at-eol
+ui/online-config.json whitespace=cr-at-eol

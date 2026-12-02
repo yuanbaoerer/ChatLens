@@ -295,6 +295,45 @@ def required_license_files(root: Path = ROOT) -> dict[str, bool]:
     }
 
 
+def release_identity(root: Path = ROOT) -> dict[str, bool]:
+    """Check fork-specific installer identity and disabled upstream channel."""
+    try:
+        installer = (root / "installer" / "Moect.iss").read_text(encoding="utf-8")
+        config = json.loads((root / "ui" / "online-config.json").read_text(encoding="utf-8"))
+        package_script = (root / "scripts" / "package_release.py").read_text(encoding="utf-8")
+        publish_script = (root / "scripts" / "publish_release.py").read_text(encoding="utf-8")
+    except (OSError, ValueError, TypeError):
+        return {
+            "fork_app_id": False,
+            "fork_urls": False,
+            "isolated_install_dir": False,
+            "fork_assets": False,
+            "updates_disabled": False,
+            "fork_repository_default": False,
+        }
+    return {
+        "fork_app_id": (
+            "4F2C9B7E-6A1D-4C3E-9B52-7D8E1A0F6C24" in installer
+            and "7BD858AA-F92D-42B1-8460-78BE91A66316" not in installer
+        ),
+        "fork_urls": (
+            "github.com/yuanbaoerer/ChatLens" in installer
+            and "mofan6/Moect" not in installer
+        ),
+        "isolated_install_dir": r"Programs\Moect-ChatLens" in installer,
+        "fork_assets": (
+            "Moect-ChatLens-{VERSION}-Setup-x64.exe" in package_script
+            and "Moect-ChatLens-{VERSION}-Setup-x64.exe" in publish_script
+        ),
+        "updates_disabled": (
+            not config.get("endpoint")
+            and not config.get("public_key")
+            and not config.get("hosts")
+        ),
+        "fork_repository_default": "default='yuanbaoerer/ChatLens'" in publish_script,
+    }
+
+
 def _platform_info() -> dict[str, Any]:
     return {
         "system": platform.system(),
@@ -400,6 +439,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report.steps.append(result)
 
     report.checks["license_files"] = all(required_license_files().values())
+    for name, passed in release_identity().items():
+        report.checks[f"release_identity_{name}"] = passed
     if "dist_files" not in report.checks:
         report.checks["dist_files"] = False
     if args.include_installer:
