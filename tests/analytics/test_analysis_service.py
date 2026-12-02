@@ -527,10 +527,14 @@ class AnalysisServiceTests(unittest.TestCase):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             run_columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
             stage_columns = {row[1] for row in connection.execute("PRAGMA table_info(run_stages)")}
-        self.assertEqual(version, 2)
+            cache_table = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='stage_cache'"
+            ).fetchone()
+        self.assertEqual(version, RunStore.SCHEMA_VERSION)
         self.assertIn("provider", run_columns)
         self.assertIn("prompt_hash", run_columns)
         self.assertIn("progress_message", stage_columns)
+        self.assertIsNotNone(cache_table)
 
     def test_submit_copies_nested_config(self):
         started = threading.Event()

@@ -121,6 +121,20 @@ class StageSpec:
 
 
 @dataclass(frozen=True)
+class CachedStage:
+    cache_key: str
+    analyzer_id: str
+    analyzer_version: str
+    config_version: str
+    snapshot_fingerprint: str
+    prerequisite_digest: str
+    result: AnalysisResult
+    created_at: str
+    last_used_at: str
+    hit_count: int
+
+
+@dataclass(frozen=True)
 class RunManifest:
     run_id: str
     snapshot_id: str
@@ -332,8 +346,22 @@ CREATE TABLE IF NOT EXISTS run_stages (
     FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS stage_cache (
+    cache_key TEXT PRIMARY KEY,
+    analyzer_id TEXT NOT NULL,
+    analyzer_version TEXT NOT NULL,
+    config_version TEXT NOT NULL,
+    snapshot_fingerprint TEXT NOT NULL,
+    prerequisite_digest TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_stages_run ON run_stages (run_id, stage_index);
+CREATE INDEX IF NOT EXISTS idx_stage_cache_used ON stage_cache (last_used_at DESC, cache_key);
 """
 
 
@@ -345,7 +373,7 @@ class RunStore:
     identifiers or raw snapshot payloads.
     """
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
     DB_FILENAME = "analysis-runs.db"
 
     def __init__(self, workspace: Path | str) -> None:
@@ -378,7 +406,7 @@ class RunStore:
         with self._connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, self.SCHEMA_VERSION):
+            if version not in (0, 1, 2, self.SCHEMA_VERSION):
                 raise ValueError(f"unsupported analysis store schema version: {version}")
             connection.executescript(_SCHEMA)
             if version < self.SCHEMA_VERSION:
@@ -754,6 +782,139 @@ class RunStore:
             cursor = connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
             connection.commit()
             return cursor.rowcount == 1
+
+    def get_stage_cache(
+        self,
+        cache_key: str,
+        *,
+        now: datetime | None = None,
+    ) -> CachedStage | None:
+        """Return a cached stage result and record a hit; corrupt rows are dropped."""
+        if not isinstance(cache_key, str) or not cache_key:
+            raise ValueError("cache_key must be a non-empty string")
+        moment = now or datetime.now(timezone.utc)
+        _ensure_aware(moment, "now")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM stage_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                result = AnalysisResult.from_dict(_loads(row["result_json"], None))
+            except (KeyError, TypeError, ValueError):
+                connection.execute("DELETE FROM stage_cache WHERE cache_key = ?", (cache_key,))
+                return None
+            connection.execute(
+                "UPDATE stage_cache SET last_used_at = ?, hit_count = hit_count + 1 WHERE cache_key = ?",
+                (_iso(moment), cache_key),
+            )
+            return CachedStage(
+                cache_key=row["cache_key"],
+                analyzer_id=row["analyzer_id"],
+                analyzer_version=row["analyzer_version"],
+                config_version=row["config_version"],
+                snapshot_fingerprint=row["snapshot_fingerprint"],
+                prerequisite_digest=row["prerequisite_digest"],
+                result=result,
+                created_at=row["created_at"],
+                last_used_at=_iso(moment) or "",
+                hit_count=int(row["hit_count"]) + 1,
+            )
+
+    def put_stage_cache(
+        self,
+        cache_key: str,
+        *,
+        analyzer_id: str,
+        analyzer_version: str,
+        config_version: str,
+        snapshot_fingerprint: str,
+        prerequisite_digest: str,
+        result: AnalysisResult,
+        now: datetime | None = None,
+    ) -> None:
+        """Idempotently store a deterministic stage result under one key."""
+        for name, value in (
+            ("cache_key", cache_key),
+            ("analyzer_id", analyzer_id),
+            ("analyzer_version", analyzer_version),
+            ("config_version", config_version),
+            ("snapshot_fingerprint", snapshot_fingerprint),
+            ("prerequisite_digest", prerequisite_digest),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(result, AnalysisResult):
+            raise TypeError("result must be an AnalysisResult")
+        moment = now or datetime.now(timezone.utc)
+        _ensure_aware(moment, "now")
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO stage_cache (
+                    cache_key, analyzer_id, analyzer_version, config_version,
+                    snapshot_fingerprint, prerequisite_digest, result_json,
+                    created_at, last_used_at, hit_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    analyzer_id = excluded.analyzer_id,
+                    analyzer_version = excluded.analyzer_version,
+                    config_version = excluded.config_version,
+                    snapshot_fingerprint = excluded.snapshot_fingerprint,
+                    prerequisite_digest = excluded.prerequisite_digest,
+                    result_json = excluded.result_json,
+                    last_used_at = excluded.last_used_at
+                """,
+                (
+                    cache_key,
+                    analyzer_id,
+                    analyzer_version,
+                    config_version,
+                    snapshot_fingerprint,
+                    prerequisite_digest,
+                    _json(result.to_dict()),
+                    _iso(moment),
+                    _iso(moment),
+                ),
+            )
+
+    def delete_stage_cache(self, cache_key: str) -> bool:
+        if not isinstance(cache_key, str) or not cache_key:
+            raise ValueError("cache_key must be a non-empty string")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM stage_cache WHERE cache_key = ?",
+                (cache_key,),
+            )
+            return cursor.rowcount == 1
+
+    def prune_stage_cache(self, max_entries: int = 1000) -> int:
+        """Delete least-recently-used entries beyond ``max_entries``."""
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= 100_000:
+            raise ValueError("max_entries must be an integer between 1 and 100000")
+        with self._connect() as connection:
+            keys = [
+                row["cache_key"]
+                for row in connection.execute(
+                    "SELECT cache_key FROM stage_cache ORDER BY last_used_at DESC, cache_key DESC"
+                ).fetchall()
+            ]
+            excess = keys[max_entries:]
+            if excess:
+                connection.executemany(
+                    "DELETE FROM stage_cache WHERE cache_key = ?",
+                    [(key,) for key in excess],
+                )
+            return len(excess)
+
+    def cache_stats(self) -> dict[str, int]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS entries, COALESCE(SUM(hit_count), 0) AS hits FROM stage_cache"
+            ).fetchone()
+        return {"entries": int(row["entries"]), "hits": int(row["hits"])}
 
     def _run_record(self, run: sqlite3.Row, stage_rows: list[sqlite3.Row]) -> RunRecord:
         stages = tuple(self._stage_record(row) for row in stage_rows)

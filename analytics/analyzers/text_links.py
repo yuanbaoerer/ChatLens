@@ -265,6 +265,7 @@ class TextLinkDuplicateAnalyzer(Analyzer):
     version = "1"
     supported_message_types = frozenset()
     estimated_workload = 2
+    cacheable = True
 
     def run(
         self,

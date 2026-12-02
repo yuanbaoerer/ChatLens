@@ -33,6 +33,11 @@ from analytics.analysis_store import (
     StageSpec,
     StageStatus,
 )
+from analytics.cache import (
+    analyzer_cache_key,
+    prerequisite_digest,
+    snapshot_fingerprint,
+)
 from analytics.models import Snapshot
 from analytics.privacy import ensure_private_directory
 
@@ -184,11 +189,21 @@ class AnalysisService:
         queue_capacity: int = 8,
         store: RunStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        cache_enabled: bool = True,
+        max_cache_entries: int = 500,
     ) -> None:
         if not isinstance(registry, AnalyzerRegistry):
             raise TypeError("registry must be an AnalyzerRegistry")
         if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int) or queue_capacity < 1:
             raise ValueError("queue_capacity must be a positive integer")
+        if not isinstance(cache_enabled, bool):
+            raise TypeError("cache_enabled must be a boolean")
+        if (
+            isinstance(max_cache_entries, bool)
+            or not isinstance(max_cache_entries, int)
+            or not 1 <= max_cache_entries <= 100_000
+        ):
+            raise ValueError("max_cache_entries must be an integer between 1 and 100000")
         self.workspace = Path(workspace).resolve()
         if self.workspace.exists() and not self.workspace.is_dir():
             raise ValueError("analysis workspace must be a directory")
@@ -207,6 +222,8 @@ class AnalysisService:
             self.registry = registry
             self.store = store
             self.queue_capacity = queue_capacity
+            self.cache_enabled = cache_enabled
+            self.max_cache_entries = max_cache_entries
             self._clock = clock or (lambda: datetime.now(timezone.utc))
 
             self._queue = _BoundedJobQueue(queue_capacity)
@@ -560,14 +577,57 @@ class AnalysisService:
                 self._progress_callback(request.run_id, stage.analyzer_id)
             )
             stage_context = replace(request.context, stage_outputs=dict(completed_outputs))
+            cache_key: str | None = None
+            cache_prerequisite_digest: str | None = None
+            cache_hit = False
+            result: AnalysisResult | None = None
+            if self.cache_enabled and getattr(analyzer, "cacheable", False):
+                try:
+                    cache_prerequisite_digest = prerequisite_digest(analyzer, stage_context)
+                    cache_key = analyzer_cache_key(
+                        analyzer,
+                        stage_context,
+                        request.snapshot,
+                    )
+                    cached = self.store.get_stage_cache(cache_key)
+                except Exception as error:
+                    LOG.warning(
+                        "analysis cache lookup failed run_id=%s analyzer=%s error=%s",
+                        request.run_id,
+                        stage.analyzer_id,
+                        type(error).__name__,
+                    )
+                    cached = None
+                if cached is not None:
+                    try:
+                        self._validate_result(cached.result, request.snapshot, stage_context)
+                    except Exception as error:
+                        LOG.warning(
+                            "analysis cache entry rejected run_id=%s analyzer=%s error=%s",
+                            request.run_id,
+                            stage.analyzer_id,
+                            type(error).__name__,
+                        )
+                        try:
+                            self.store.delete_stage_cache(cache_key)  # type: ignore[arg-type]
+                        except Exception:
+                            pass
+                    else:
+                        result = replace(
+                            cached.result,
+                            diagnostics=tuple(cached.result.diagnostics) + ("cache_hit",),
+                        )
+                        cache_hit = True
+                        progress(1.0, "cache hit")
             try:
-                result = analyzer.run(
-                    request.snapshot,
-                    stage_context,
-                    request.cancellation,
-                    progress,
-                )
-                self._validate_result(result, request.snapshot, request.context)
+                if result is None:
+                    result = analyzer.run(
+                        request.snapshot,
+                        stage_context,
+                        request.cancellation,
+                        progress,
+                    )
+                self._validate_result(result, request.snapshot, stage_context)
                 if request.cancellation.is_cancelled:
                     raise AnalysisCancelled("analysis cancelled")
                 with self._state_lock:
@@ -582,6 +642,31 @@ class AnalysisService:
                     return
                 completed_outputs[stage.analyzer_id] = dict(result.output)
                 succeeded.add(stage.analyzer_id)
+                if (
+                    cache_key is not None
+                    and cache_prerequisite_digest is not None
+                    and not cache_hit
+                    and not result.artifacts
+                ):
+                    try:
+                        self.store.put_stage_cache(
+                            cache_key,
+                            analyzer_id=analyzer.analyzer_id,
+                            analyzer_version=analyzer.version,
+                            config_version=stage_context.config_version,
+                            snapshot_fingerprint=snapshot_fingerprint(request.snapshot),
+                            prerequisite_digest=cache_prerequisite_digest,
+                            result=result,
+                            now=self._now(),
+                        )
+                        self.store.prune_stage_cache(self.max_cache_entries)
+                    except Exception as error:
+                        LOG.warning(
+                            "analysis cache write failed run_id=%s analyzer=%s error=%s",
+                            request.run_id,
+                            stage.analyzer_id,
+                            type(error).__name__,
+                        )
             except Exception as error:
                 error_type = type(error).__name__
                 with self._state_lock:

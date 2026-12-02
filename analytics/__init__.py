@@ -8,6 +8,7 @@ from analytics.analysis_service import (
     AnalysisWorkspaceBusy,
 )
 from analytics.analysis_store import (
+    CachedStage,
     RunManifest,
     RunRecord,
     RunStatus,
@@ -15,6 +16,11 @@ from analytics.analysis_store import (
     StageRecord,
     StageSpec,
     StageStatus,
+)
+from analytics.cache import (
+    analyzer_cache_key,
+    prerequisite_digest,
+    snapshot_fingerprint,
 )
 from analytics.analyzers import (
     ActivityAnalyzer,
@@ -202,6 +208,7 @@ __all__ = [
     "AnalyzerRegistry",
     "AnalyzerRegistryError",
     "ArtifactRef",
+    "CachedStage",
     "Cancellation",
     "ChatSourceAdapter",
     "ConsentPreview",
@@ -332,6 +339,7 @@ __all__ = [
     "WorkflowRunNotFound",
     "WorkflowService",
     "WorkflowUnavailable",
+    "analyzer_cache_key",
     "build_facts",
     "cluster_purity",
     "cluster_quality",
@@ -352,10 +360,12 @@ __all__ = [
     "lookup_evidence",
     "make_stable_message_id",
     "predict_pair",
+    "prerequisite_digest",
     "preview_export",
     "resolve_safe_path",
     "run_evaluation",
     "sanitize_report_for_export",
     "select_source_quotes",
+    "snapshot_fingerprint",
     "write_report_export",
 ]
