@@ -31,6 +31,13 @@ from analytics.analyzers.ai_stages import (
     TopicAnalyzer,
 )
 from analytics.models import GroupInfo, Snapshot, TimeRange
+from analytics.periods import (
+    PeriodError,
+    PeriodKind,
+    ReportPeriod,
+    list_periods,
+    period_for,
+)
 from analytics.providers.decision import DecisionPolicy, DecisionProvider
 from analytics.providers.generation import GenerationProvider
 from analytics.reporting.export import (
@@ -282,6 +289,26 @@ class WorkflowPreview:
             "consent": self.consent.to_dict(),
             "created_at": self.created_at,
             "expires_at": self.expires_at,
+        }
+
+
+@dataclass(frozen=True)
+class PeriodPreview:
+    """A selected historical period plus the normal consent preview."""
+
+    period: ReportPeriod
+    preview: WorkflowPreview
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.period, ReportPeriod):
+            raise TypeError("period must be a ReportPeriod")
+        if not isinstance(self.preview, WorkflowPreview):
+            raise TypeError("preview must be a WorkflowPreview")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "period": self.period.to_dict(),
+            "preview": self.preview.to_dict(),
         }
 
 
@@ -724,6 +751,18 @@ class WorkflowService:
                 raise WorkflowPreviewExpired("preview is missing or expired")
             return entry
 
+    def preview_period(
+        self,
+        group_id: str,
+        period: ReportPeriod,
+        options: WorkflowOptions | None = None,
+    ) -> PeriodPreview:
+        """Preview an explicitly selected historical period; no scheduler runs."""
+        if not isinstance(period, ReportPeriod):
+            raise TypeError("period must be a ReportPeriod")
+        preview = self.preview(group_id, period.time_range(), options)
+        return PeriodPreview(period, preview)
+
     def start(
         self,
         preview_id: str,
@@ -985,6 +1024,35 @@ class WorkflowActions:
             options = _parse_options(payload.get("options"))
             preview = self.workflow.preview(group_id, time_range, options)
             return preview.to_dict()
+        if action == "chatlens_periods":
+            try:
+                kind = _parse_period_kind(payload.get("kind", "week"))
+                start = _parse_anchor(payload.get("start"), "start")
+                end = _parse_anchor(payload.get("end"), "end")
+                timezone_name = payload.get("timezone_name", "Asia/Shanghai")
+                offset = payload.get("utc_offset_minutes")
+                limit = payload.get("limit")
+                kwargs = {"timezone_name": timezone_name, "utc_offset_minutes": offset}
+                if limit is not None:
+                    kwargs["limit"] = limit
+                periods = list_periods(kind, start, end, **kwargs)
+            except PeriodError as error:
+                raise WorkflowError(str(error)) from error
+            return {"periods": [period.to_dict() for period in periods]}
+        if action == "chatlens_period_preview":
+            group_id = payload.get("group_id")
+            if not isinstance(group_id, str) or not group_id:
+                raise WorkflowError("group_id must be a non-empty string")
+            try:
+                period = _parse_period(payload)
+            except PeriodError as error:
+                raise WorkflowError(str(error)) from error
+            preview = self.workflow.preview_period(
+                group_id,
+                period,
+                _parse_options(payload.get("options")),
+            )
+            return preview.to_dict()
         if action == "chatlens_start":
             preview_id = payload.get("preview_id")
             if not isinstance(preview_id, str) or not preview_id:
@@ -1101,6 +1169,36 @@ def _parse_options(value: Any) -> WorkflowOptions:
         )
     except (TypeError, ValueError) as error:
         raise WorkflowError(str(error)) from error
+
+
+def _parse_period_kind(value: Any) -> PeriodKind:
+    if not isinstance(value, str):
+        raise PeriodError("kind must be 'week' or 'month'")
+    try:
+        return PeriodKind(value)
+    except ValueError as error:
+        raise PeriodError("kind must be 'week' or 'month'") from error
+
+
+def _parse_anchor(value: Any, name: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise PeriodError(f"{name} must be an ISO timestamp string")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as error:
+        raise PeriodError(f"{name} must be an ISO timestamp string") from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise PeriodError(f"{name} must be timezone-aware")
+    return parsed
+
+
+def _parse_period(payload: Mapping[str, Any]) -> ReportPeriod:
+    return period_for(
+        _parse_period_kind(payload.get("kind", "week")),
+        _parse_anchor(payload.get("anchor"), "anchor"),
+        timezone_name=payload.get("timezone_name", "Asia/Shanghai"),
+        utc_offset_minutes=payload.get("utc_offset_minutes"),
+    )
 
 
 def _parse_time_range(start: Any, end: Any) -> TimeRange | None:

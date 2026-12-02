@@ -33,3 +33,13 @@ Acceptance: Windows desktop demo without terminal, authorized real group with on
   - HTML export uses strict `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'; img-src 'none';`), escapes all dynamic fields (`html.escape(..., quote=True)`), and contains no scripts or external assets.
 - `analytics/analyzers/ai_stages.py` wraps `SemanticDecisionAnalyzer`, `SummaryAnalyzer`, and `TopicAnalyzer` on top of `AnalysisService.submit(..., extra_analyzers=...)` and `AnalysisContext.stage_outputs`.
 - `WorkflowService` and `WorkflowActions` now expose `report`, `evidence`, `preview_export`, `export_report`, and `delete_run` (actions: `chatlens_report`, `chatlens_evidence`, `chatlens_export_preview`, `chatlens_export_report`, `chatlens_delete_run`), auto-forward `media_root` from `JsonlExportAdapter.approved_root` and `utc_offset_minutes`, and enable AI stages when configured providers are enabled (while preserving `WorkflowUnavailable` when unconfigured).
+
+## CL-18 on-demand historical period reports
+
+- `analytics/periods.py` adds `PeriodKind.week`/`month`, `week_period`, `month_period`, `period_for`, `previous_period`, `next_period`, and bounded `list_periods`.
+- Periods use local wall-clock boundaries: weeks run Monday 00:00 to next Monday 00:00; months run first day 00:00 to the first day of the next month. `ReportPeriod.time_range()` exposes the half-open UTC range used by analyzers.
+- Each period carries a stable `key` (kind, local dates, timezone and explicit offset marker), a display `label` (`2026-W01` / `2026-01`), and local plus UTC ISO timestamps in `to_dict()`.
+- `WorkflowService.preview_period(group_id, period, options)` calls the normal preview/consent/snapshot path with the period's exact range and returns `PeriodPreview`. Starting and reporting still use the existing `start`/`report` flow; there is no scheduler, watcher, background monitoring or automatic delivery.
+- Bridge actions `chatlens_periods` (kind/start/end/timezone/offset/limit) and `chatlens_period_preview` (group/kind/anchor/timezone/offset/options) list or select periods. `list_periods` raises on a range exceeding its limit instead of silently truncating.
+- Hosts without IANA tzdata (some Windows deployments) must pass `utc_offset_minutes`; otherwise the period API fails closed with `PeriodError`. The GUI period picker, calendar controls and any scheduled delivery remain pending.
+- Tests cover ISO week/month boundaries, year rollover, previous/next contiguity, bounded listing, exact preview/run ranges, dispatcher payloads and explicit consent-to-start.
