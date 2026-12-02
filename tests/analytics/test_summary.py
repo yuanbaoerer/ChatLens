@@ -292,7 +292,7 @@ class SummaryTests(unittest.TestCase):
             SummaryConfig(redact_terms=("Alice",)),
         ).compose(snapshot)
 
-        self.assertEqual(result.coverage["redaction"], "regex-v5")
+        self.assertEqual(result.coverage["redaction"], "regex-v6")
         prompt = recorder.requests[0].messages[1].content
         for secret in (
             "a@example.com",

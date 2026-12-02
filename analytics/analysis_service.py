@@ -34,6 +34,7 @@ from analytics.analysis_store import (
     StageStatus,
 )
 from analytics.models import Snapshot
+from analytics.privacy import ensure_private_directory
 
 LOG = logging.getLogger(__name__)
 
@@ -191,7 +192,7 @@ class AnalysisService:
         self.workspace = Path(workspace).resolve()
         if self.workspace.exists() and not self.workspace.is_dir():
             raise ValueError("analysis workspace must be a directory")
-        self.workspace.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(self.workspace)
         self._lock_guard = threading.Lock()
         self._lock_fd: int | None = None
         self._lock_fd = _acquire_workspace_lock(self.workspace)
@@ -309,7 +310,7 @@ class AnalysisService:
             with self._state_lock:
                 if self._closed:
                     raise AnalysisServiceClosed("analysis service is closed")
-                run_dir.mkdir(parents=True, exist_ok=False)
+                ensure_private_directory(run_dir, exist_ok=False)
                 try:
                     self.store.create_run(manifest)
                 except BaseException:
