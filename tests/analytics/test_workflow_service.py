@@ -570,6 +570,7 @@ class WorkflowServiceTests(unittest.TestCase):
             self.analysis,
             decision_provider=jev,
             generation_provider=gen,
+            utc_offset_minutes=480,
         )
         options = WorkflowOptions(consent=True, ai_stages=("jev", "topics"))
         preview = workflow.preview("g-oc", options=options)
@@ -599,6 +600,7 @@ class WorkflowServiceTests(unittest.TestCase):
             adapter,
             self.analysis,
             generation_provider=MockGenerationProvider(responder=failing_gen),
+            utc_offset_minutes=480,
         )
         partial_opts = WorkflowOptions(consent=True, ai_stages=("topics",))
         p_preview = partial_workflow.preview("g-oc", options=partial_opts)

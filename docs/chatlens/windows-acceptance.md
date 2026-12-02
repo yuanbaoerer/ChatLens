@@ -1,0 +1,66 @@
+# Windows acceptance runner
+
+CL-15 requires native Windows execution. WSL results are not Windows acceptance
+evidence. This page documents the automatable subset added by
+`scripts/windows_acceptance.py` and the remaining manual checks.
+
+## Run locally on Windows
+
+Use a native Windows clone and its own `.venv-win` / `frontend/node_modules`:
+
+```powershell
+py -3.11 -m venv .venv-win
+.\.venv-win\Scripts\Activate.ps1
+pip install -r requirements.txt
+npm ci --prefix frontend
+
+python scripts/windows_acceptance.py --output windows-acceptance.json
+```
+
+Optional flags:
+
+- `--skip-tests`, `--skip-frontend`, `--skip-build`: omit stages while iterating.
+- `--include-installer`: run `installer/build.ps1` when Inno Setup 6.5+ is installed; otherwise the step is skipped.
+- `--dry-run`: print the exact planned commands without touching the host. This is the only mode accepted on non-Windows hosts.
+
+The runner does not install dependencies, read chat data, call providers, or
+upload anything. It writes `windows-acceptance.json` plus the two self-check
+JSON files. Exit code is non-zero when any executed check fails.
+
+## Automated stages
+
+| Stage | Evidence |
+|---|---|
+| `analytics-tests` | Analytics regression suite |
+| `moect-baseline-tests` | cross-platform Moect baseline tests |
+| `frontend-build` | `npm run build --prefix frontend`, including `tsc --noEmit` |
+| `host-self-check` | `edge_app.py --self-check` -> `windows-selfcheck.json` with `ok: true` |
+| `package-build` | `python build.py`; verifies `Moect.exe`, `MoectUpdater.exe`, `program-files.json` |
+| `packaged-self-check` | frozen `dist\Moect\Moect.exe --self-check` -> `dist-selfcheck.json` |
+| `installer-build` | optional Inno Setup output and WebView2 bootstrap signature check |
+| `license-files` | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES/`, upstream source URL |
+
+`ok` means every executed check passed. `complete` additionally requires that no
+required stage was skipped; it does not replace the manual checks below.
+
+## Manual checks (must not be marked passed automatically)
+
+1. `python edge_app.py --demo`: frameless WebView2 window opens, synthetic group browses, demo archive exports, clean exit.
+2. Authorized local WeChat 4.x group/date: read-only snapshot, missing-media coverage, no source DB/media modification, no network provider call unless opted in.
+3. Desktop ChatLens workflow: group/date selection, consent preview, run/cancel, report drill-down, redacted HTML/JSON export, run deletion.
+4. Installer: install over the previous fork build, launch packaged app, uninstall, verify fork identity does not collide with upstream Moect.
+5. If a live provider is explicitly opted in: destination preview, redaction, token/call budget, partial failure display and key storage via Windows credential facilities.
+
+## CI
+
+`.github/workflows/windows-acceptance.yml` runs the automated stages on
+`windows-latest` for pull requests to `main` and manual dispatches. It uploads
+the JSON reports and `dist/Moect/program-files.json` as artifacts. CI does not
+prove interactive WebView2/WeChat behavior and does not replace the manual
+checks above.
+
+## Evidence log
+
+| Date | Environment | Result | Notes |
+|---|---|---|---|
+| 2026-12-01 | GitHub Actions `windows-latest` (Windows Server 2025 `10.0.26100`, AMD64, Python 3.11.9) | Automated pass | [Run 46652913486](https://github.com/yuanbaoerer/ChatLens/actions/runs/46652913486): 300 Analytics tests, 8 Moect baseline tests, frontend build, source-host self-check, `python build.py`, and frozen `Moect.exe --self-check` all passed. Self-check covered .NET, DPAPI, AES ZIP, Excel, Silk/WAV, favorites export, fonts and game emojis. Interactive WebView2, real WeChat, installer and authorized media checks remain manual. |

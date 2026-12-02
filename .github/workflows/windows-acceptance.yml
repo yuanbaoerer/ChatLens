@@ -1,0 +1,52 @@
+name: Windows acceptance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix frontend
+
+      - name: Run Windows acceptance
+        run: python scripts/windows_acceptance.py --output windows-acceptance.json
+
+      - name: Windows test diagnostics
+        if: failure()
+        run: python -m unittest discover -s tests/analytics -p "test_*.py" -v
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-acceptance
+          path: |
+            windows-acceptance.json
+            windows-selfcheck.json
+            dist-selfcheck.json
+            dist/Moect/program-files.json
+          if-no-files-found: warn

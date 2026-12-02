@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -440,6 +441,7 @@ class AnalysisServiceTests(unittest.TestCase):
         self.assertEqual(record.stages[0].error_type, "RuntimeError")
         self.assertNotIn(secret, "\n".join(captured.output))
         self.assertNotIn(secret, repr(record.to_dict()))
+        service.close()
         for path in (self.root / "workspace").rglob("*"):
             if path.is_file():
                 self.assertNotIn(secret.encode(), path.read_bytes(), msg=str(path))
@@ -459,6 +461,7 @@ class AnalysisServiceTests(unittest.TestCase):
         run_id = service.submit(snapshot)
         record = service.wait(run_id, timeout=5)
         self.assertEqual(record.status, RunStatus.succeeded)
+        service.close()
         for path in (self.root / "workspace").rglob("*"):
             if path.is_file():
                 self.assertNotIn(secret.encode(), path.read_bytes(), msg=str(path))
@@ -496,7 +499,7 @@ class AnalysisServiceTests(unittest.TestCase):
         workspace = self.root / "v1-workspace"
         workspace.mkdir()
         database = workspace / "analysis-runs.db"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.executescript(
                 """
                 CREATE TABLE runs (
@@ -520,7 +523,7 @@ class AnalysisServiceTests(unittest.TestCase):
                 """
             )
         RunStore(workspace)
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             run_columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
             stage_columns = {row[1] for row in connection.execute("PRAGMA table_info(run_stages)")}

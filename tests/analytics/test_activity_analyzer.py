@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from analytics.analyzer import AnalysisCancelled, AnalysisContext, Cancellation, ProgressReporter
 from analytics.analyzers.activity import ActivityAnalyzer
@@ -18,6 +19,15 @@ from analytics.models import (
 from analytics.snapshot import SnapshotBuilder
 
 STAMP = datetime(2026, 1, 1, 16, 30, tzinfo=timezone.utc)
+
+
+def _windows_timezone_config() -> dict:
+    """Windows may ship without IANA tzdata; use the explicit offset there."""
+    try:
+        ZoneInfo("Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError):
+        return {"utc_offset_minutes": 480}
+    return {}
 
 
 class ActivityAnalyzerTests(unittest.TestCase):
@@ -113,7 +123,7 @@ class ActivityAnalyzerTests(unittest.TestCase):
 
     def test_exact_local_time_activity(self):
         self.populate()
-        activity = self.run_analyzer().output["activity"]
+        activity = self.run_analyzer(config=_windows_timezone_config()).output["activity"]
 
         self.assertEqual(activity["messages_analyzed"], 5)
         self.assertEqual(activity["top_level_messages"], 5)
@@ -147,9 +157,9 @@ class ActivityAnalyzerTests(unittest.TestCase):
 
     def test_forward_children_can_be_included(self):
         self.populate()
-        default = self.run_analyzer().output["activity"]
+        default = self.run_analyzer(config=_windows_timezone_config()).output["activity"]
         included = self.run_analyzer(
-            config={"include_forward_children": True}
+            config={**_windows_timezone_config(), "include_forward_children": True}
         ).output["activity"]
         self.assertEqual(default["messages_analyzed"], 5)
         self.assertEqual(included["messages_analyzed"], 7)
@@ -160,6 +170,7 @@ class ActivityAnalyzerTests(unittest.TestCase):
     def test_bounds_and_diagnostics(self):
         self.populate()
         result = self.run_analyzer(config={
+            **_windows_timezone_config(),
             "max_dates": 1,
             "max_senders": 1,
             "max_evidence_ids": 1,
