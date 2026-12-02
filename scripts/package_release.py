@@ -23,22 +23,22 @@ def main():
     if not (runtime/'Moect.exe').is_file():raise SystemExit('Build the runtime first.')
     if not (runtime/'_internal/THIRD_PARTY_LICENSES/Moect-NOTICES.txt').is_file():
         raise SystemExit('Rebuild the runtime with the consolidated license notices first.')
-    installer=output/f'Moect-{VERSION}-Setup-x64.exe'
-    if not installer.is_file():raise SystemExit('Build the installer first.')
-    portable=output/f'Moect-{VERSION}-Windows-x64.zip'
+    installer=output/f'Moect-ChatLens-{VERSION}-Setup-x64.exe'
+    if not installer.is_file():raise SystemExit('Build the fork installer first.')
+    portable=output/f'Moect-ChatLens-{VERSION}-Windows-x64.zip'
     with ZipFile(portable,'w',ZIP_DEFLATED,compresslevel=6) as archive:
         for path in sorted(runtime.rglob('*')):
             if path.is_file() and path.name not in PORTABLE_EXCLUDED:
-                archive.write(path,'Moect/'+path.relative_to(runtime).as_posix())
-        archive.write(ROOT/'LICENSE','Moect/LICENSE')
+                archive.write(path,'Moect-ChatLens/'+path.relative_to(runtime).as_posix())
+        archive.write(ROOT/'LICENSE','Moect-ChatLens/LICENSE')
     packages=[installer,portable]
     if not args.no_source:
-        source=output/f'Moect-{VERSION}-Source.zip'
+        source=output/f'Moect-ChatLens-{VERSION}-Source.zip'
         files=subprocess.check_output(['git','ls-files','-z'],cwd=ROOT).decode('utf-8').split('\0')
         with ZipFile(source,'w',ZIP_DEFLATED,compresslevel=6) as archive:
             for filename in sorted(filter(None,files)):
                 path=ROOT/filename
-                if path.is_file():archive.write(path,'Moect-Source/'+filename)
+                if path.is_file():archive.write(path,'Moect-ChatLens-Source/'+filename)
         packages.append(source)
     checksums=[]
     for path in packages:

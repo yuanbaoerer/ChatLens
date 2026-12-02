@@ -48,7 +48,7 @@ required stage was skipped; it does not replace the manual checks below.
 1. `python edge_app.py --demo`: frameless WebView2 window opens, synthetic group browses, demo archive exports, clean exit.
 2. Authorized local WeChat 4.x group/date: read-only snapshot, missing-media coverage, no source DB/media modification, no network provider call unless opted in.
 3. Desktop ChatLens workflow: group/date selection, consent preview, run/cancel, report drill-down, redacted HTML/JSON export, run deletion.
-4. Installer: install over the previous fork build, launch packaged app, uninstall, verify fork identity does not collide with upstream Moect.
+4. Installer: install/side-grade from the previous fork build, launch the packaged app, uninstall, and verify the fork `AppId`, `%LOCALAPPDATA%\Programs\Moect-ChatLens` directory, shortcuts and disabled upstream update channel. Confirm an upstream Moect installation is neither upgraded nor removed. App data is still shared at `%LOCALAPPDATA%\Moect` by protected upstream code; verify config compatibility before calling this passed.
 5. If a live provider is explicitly opted in: destination preview, redaction, token/call budget, partial failure display and key storage via Windows credential facilities.
 
 ## CI

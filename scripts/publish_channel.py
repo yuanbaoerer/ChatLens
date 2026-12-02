@@ -25,7 +25,7 @@ ROOT=author_root()
 IMAGE=re.compile(r'!\[([^\]]*)\]\(([^\n)]+)\)')
 
 
-def initialize(domain='motanseat.asia'):
+def initialize(domain):
     if not re.fullmatch(r'[a-z0-9.-]+',domain) or '.' not in domain:raise ValueError('域名格式无效')
     prepare_author_root(ROOT,SOURCE/'ui/online-config.json')
     ROOT.mkdir(parents=True,exist_ok=True);key_path=ROOT/'signing-key.pem'
@@ -83,7 +83,10 @@ def prepare_announcement(draft,title,body_file,uid=None,days=90):
 
 def prepare_release(draft,release_version,installer=None,portable=None,notes=''):
     if IMAGE.search(notes):raise ValueError('更新说明请使用文字与链接；需要配图时可另发公告。')
-    version(release_version);config=json.loads((SOURCE/'ui/online-config.json').read_text());base=config['endpoint'].rsplit('/channel/',1)[0]
+    version(release_version);config=json.loads((SOURCE/'ui/online-config.json').read_text())
+    if not config.get('endpoint') or not config.get('public_key') or not config.get('hosts'):
+        raise ValueError('Fork update channel is disabled; run publish_channel init --domain first.')
+    base=config['endpoint'].rsplit('/channel/',1)[0]
     if draft.get('release') and version(release_version)<=version(draft['release']['version']):raise ValueError('发布版本必须高于已发布版本')
     packages={};uploads=[]
     for mode,path in (('installer',installer),('portable',portable)):
@@ -93,7 +96,7 @@ def prepare_release(draft,release_version,installer=None,portable=None,notes='')
         if not 0<path.stat().st_size<=2*1024*1024*1024:raise ValueError('软件包为空或超过当前2 GiB上限。')
         if mode=='portable':
             with zipfile.ZipFile(path) as archive:
-                manifests=[n for n in archive.namelist() if n in ('program-files.json','Moect/program-files.json')]
+                manifests=[n for n in archive.namelist() if n in ('program-files.json','Moect/program-files.json','Moect-ChatLens/program-files.json')]
                 if len(manifests)!=1 or json.loads(archive.read(manifests[0])).get('version')!=release_version:raise ValueError('便携包的真实版本与填写的版本不一致，或缺少程序清单。')
                 prefix=manifests[0][:-len('program-files.json')]
                 if prefix+'MoectUpdater.exe' not in archive.namelist():raise ValueError('便携包缺少更新组件')
@@ -112,7 +115,7 @@ def prepare_release(draft,release_version,installer=None,portable=None,notes='')
             if not api.GetFileVersionInfoW(str(path),0,size,buffer) or not api.VerQueryValueW(buffer,'\\',ctypes.byref(pointer),ctypes.byref(length)):raise ValueError('无法读取安装包版本')
             numbers=(wt.DWORD*13).from_address(pointer.value);ms,ls=numbers[2],numbers[3]
             if (ms>>16,ms&0xffff,ls>>16)!=version(release_version):raise ValueError('安装包的真实版本与填写版本不一致')
-        sha=file_hash(path);key=f'packages/{release_version}/Moect-{release_version}-{mode}-{sha[:12]}{extension}'
+        sha=file_hash(path);key=f'packages/{release_version}/Moect-ChatLens-{release_version}-{mode}-{sha[:12]}{extension}'
         package={'size':path.stat().st_size,'sha256':sha}
         if path.stat().st_size>20*1024*1024:
             import hashlib
@@ -207,12 +210,12 @@ def _publish(draft,uploads=(),dry_run=False,progress=None):
             if source.stat().st_size>20*1024*1024:raise ValueError('静态资源超过分片上限')
             destination.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,destination)
         channel=public/'channel';channel.mkdir(exist_ok=True);shutil.copy2(signed,channel/'stable.json')
-        (public/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Moect</title><p>Moect 公告与更新服务</p><a href="https://github.com/mofan6/Moect">项目主页</a>',encoding='utf-8')
+        (public/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Moect ChatLens</title><p>Moect ChatLens 公告与更新服务</p><a href="https://github.com/yuanbaoerer/ChatLens">项目主页</a>',encoding='utf-8')
         (public/'_headers').write_text('/channel/stable.json\n  Cache-Control: no-store, max-age=0\n/*\n  X-Content-Type-Options: nosniff\n',encoding='utf-8')
         host=urlsplit(config['endpoint']).hostname
         wrangler=ROOT/'wrangler.json'
         if cloud.get('control_backend')=='pages':
-            project=cloud.get('pages_project','moect-motanseat')
+            project=cloud.get('pages_project','chatlens')
             wrangler.write_text(json.dumps({'name':project,'compatibility_date':'2026-11-01','pages_build_output_dir':str(public)}),encoding='utf-8')
             command=[executable,'--yes','wrangler@4.156.0','pages','deploy',str(public),'--project-name',project,'--branch','main','--commit-dirty=true']
         else:
@@ -227,7 +230,7 @@ def _publish(draft,uploads=(),dry_run=False,progress=None):
 
 def main():
     parser=argparse.ArgumentParser();commands=parser.add_subparsers(dest='action',required=True)
-    init=commands.add_parser('init');init.add_argument('--domain',default='motanseat.asia')
+    init=commands.add_parser('init');init.add_argument('--domain',required=True)
     announce=commands.add_parser('announce');announce.add_argument('--title',required=True);announce.add_argument('--file',required=True);announce.add_argument('--id');announce.add_argument('--days',type=int,default=90);announce.add_argument('--dry-run',action='store_true')
     remove=commands.add_parser('withdraw');remove.add_argument('--id',required=True);remove.add_argument('--dry-run',action='store_true')
     release=commands.add_parser('release');release.add_argument('--version',required=True);release.add_argument('--installer');release.add_argument('--portable');release.add_argument('--notes');release.add_argument('--dry-run',action='store_true')
