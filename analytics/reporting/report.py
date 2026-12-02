@@ -932,6 +932,7 @@ class ReportComposer:
                 "topics": list(summary_out.get("topics", ())),
                 "claims": list(summary_out.get("claims", ())),
                 "facts": list(summary_out.get("facts", ())),
+                "quotes": list(summary_out.get("quotes", ())),
                 "evidence_ids": list(summary_out.get("evidence_ids", ())),
                 "coverage": dict(summary_out.get("coverage", {})),
                 "usage": dict(summary_out.get("usage", {})),
