@@ -8,6 +8,7 @@ from analytics.reporting.export import (
     sanitize_report_for_export,
     write_report_export,
 )
+from analytics.reporting.quotes import SourceQuote, select_source_quotes
 from analytics.reporting.report import (
     REPORT_VERSION,
     AnalysisReport,
@@ -42,6 +43,7 @@ __all__ = [
     "RedactionPreview",
     "ReportComposer",
     "SectionStatus",
+    "SourceQuote",
     "SummaryComposer",
     "SummaryConfig",
     "SummaryGroundingError",
@@ -60,5 +62,6 @@ __all__ = [
     "lookup_evidence",
     "preview_export",
     "sanitize_report_for_export",
+    "select_source_quotes",
     "write_report_export",
 ]

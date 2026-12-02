@@ -146,6 +146,7 @@ from analytics.reporting import (
     RedactionPreview,
     ReportComposer,
     SectionStatus,
+    SourceQuote,
     SummaryComposer,
     SummaryConfig,
     SummaryGroundingError,
@@ -287,6 +288,7 @@ __all__ = [
     "RunStore",
     "RunView",
     "SectionStatus",
+    "SourceQuote",
     "SemanticCluster",
     "SemanticClusteringConfig",
     "SemanticClusteringInputError",
@@ -354,5 +356,6 @@ __all__ = [
     "resolve_safe_path",
     "run_evaluation",
     "sanitize_report_for_export",
+    "select_source_quotes",
     "write_report_export",
 ]

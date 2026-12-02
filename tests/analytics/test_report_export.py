@@ -90,6 +90,14 @@ class ReportExportTests(unittest.TestCase):
                 "roast": "Check 13800138000 for updates <script>bad()</script>.",
                 "topics": [{"label": '"><script>evil()</script>', "summary": "ok", "evidence_ids": ["m-1"]}],
                 "claims": [{"text": "Links were repeated.", "fact_ids": ["F1"], "evidence_ids": ["m-1"]}],
+                "quotes": [{
+                    "evidence_id": "m-1",
+                    "text": "<script>quote</script> alice@example.com",
+                    "sender_pseudonym": "u_alice_secret",
+                    "sent_at": STAMP.isoformat(),
+                    "kind": "text",
+                    "truncated": False,
+                }],
                 "facts": [],
                 "evidence_ids": ["m-1"],
                 "coverage": {},
@@ -128,8 +136,11 @@ class ReportExportTests(unittest.TestCase):
         self.assertNotIn("secret.example.org", exported_json)
         self.assertNotIn("alice@example.com", exported_json)
         self.assertNotIn("13800138000", exported_json)
+        self.assertNotIn("u_alice_secret", exported_json)
         self.assertIn("member_#1", exported_json)
         self.assertIn("[链接]", exported_json)
+        self.assertIn("[邮箱]", exported_json)
+        self.assertIn("text_redacted", exported_json)
 
         exported_html = export_report_html(report)
         self.assertIn("Content-Security-Policy", exported_html)
@@ -153,6 +164,15 @@ class ReportExportTests(unittest.TestCase):
         self.assertIn("u_alice_secret", exported_json)
         self.assertIn("assets/private_meme.png", exported_json)
         self.assertIn("https://secret.example.org/private?token=abc", exported_json)
+        self.assertIn("<script>quote</script> [邮箱]", exported_json)
+        self.assertIn("text_redacted", exported_json)
+
+        exact_json = export_report_json(
+            report,
+            ExportOptions(redact=False, include_member_pseudonyms=True),
+        )
+        self.assertIn("<script>quote</script> alice@example.com", exact_json)
+        self.assertNotIn("text_redacted", exact_json)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -28,6 +28,7 @@ from analytics.providers.generation import (
     TokenUsage,
 )
 from analytics.reporting.context import chunk_report_items, collect_report_items
+from analytics.reporting.quotes import select_source_quotes
 
 _ARABIC_NUMBER_RE = re.compile(
     r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
@@ -224,6 +225,9 @@ class SummaryConfig:
     overlap_messages: int = 1
     max_output_tokens: int = 800
     style_max_output_tokens: int = 500
+    quote_limit: int = 5
+    quote_max_chars: int = 160
+    quote_min_chars: int = 2
     temperature: float = 0.2
     redact_terms: tuple[str, ...] = ()
 
@@ -236,6 +240,9 @@ class SummaryConfig:
             ("overlap_messages", self.overlap_messages, 0, 10),
             ("max_output_tokens", self.max_output_tokens, 1, 100_000),
             ("style_max_output_tokens", self.style_max_output_tokens, 1, 100_000),
+            ("quote_limit", self.quote_limit, 0, 50),
+            ("quote_max_chars", self.quote_max_chars, 1, 2000),
+            ("quote_min_chars", self.quote_min_chars, 1, 2000),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
                 raise SummaryInputError(f"{name} must be between {minimum} and {maximum}")
@@ -247,6 +254,8 @@ class SummaryConfig:
             raise SummaryInputError("temperature must be between 0 and 2")
         if self.overlap_messages >= self.max_messages_per_chunk:
             raise SummaryInputError("overlap_messages must be smaller than max_messages_per_chunk")
+        if self.quote_min_chars > self.quote_max_chars:
+            raise SummaryInputError("quote_min_chars must not exceed quote_max_chars")
         if isinstance(self.redact_terms, str) or not isinstance(self.redact_terms, Sequence):
             raise SummaryInputError("redact_terms must be a sequence of strings")
         cleaned_terms: list[str] = []
@@ -278,9 +287,11 @@ class SummaryResult:
     prompt_versions: Mapping[str, str]
     prompt_hashes: Mapping[str, str] = field(default_factory=dict)
     model_ids: tuple[str, ...] = ()
+    quotes: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "topics", tuple(MappingProxyType(dict(item)) for item in self.topics))
+        object.__setattr__(self, "quotes", tuple(MappingProxyType(dict(item)) for item in self.quotes))
         object.__setattr__(self, "claims", tuple(MappingProxyType(dict(item)) for item in self.claims))
         object.__setattr__(self, "facts", tuple(MappingProxyType(dict(item)) for item in self.facts))
         object.__setattr__(
@@ -311,6 +322,7 @@ class SummaryResult:
             "prompt_versions": dict(self.prompt_versions),
             "prompt_hashes": dict(self.prompt_hashes),
             "model_ids": list(self.model_ids),
+            "quotes": [dict(item) for item in self.quotes],
         }
 
 
@@ -814,11 +826,15 @@ class SummaryComposer:
                     "analyzer_outputs": sorted(analyzer_outputs or {}),
                     "prompt_versions": prompt_versions(),
                     "provider_calls": 0,
+                    "quotes_available": 0,
+                    "quotes_selected": 0,
+                    "quotes_truncated": 0,
                 },
                 usage=TokenUsage(),
                 diagnostics=tuple(diagnostics),
                 prompt_versions=prompt_versions(),
                 prompt_hashes=prompt_hashes(),
+                quotes=(),
             )
 
         chunks, chunk_coverage = self._chunk_items(items)
@@ -865,6 +881,20 @@ class SummaryComposer:
         model_ids.append(fact_response.model_id)
         fact_sheet = dict(fact_response.output)
         self._validate_fact_sheet(fact_sheet, summarized_evidence, facts)
+        quote_ids: list[str] = []
+        for item in fact_sheet.get("topics", ()):
+            quote_ids.extend(item.get("evidence_ids", ()))
+        for item in fact_sheet.get("claims", ()):
+            quote_ids.extend(item.get("evidence_ids", ()))
+        quotes = select_source_quotes(
+            snapshot,
+            quote_ids,
+            max_quotes=self.config.quote_limit,
+            max_chars=self.config.quote_max_chars,
+            min_chars=self.config.quote_min_chars,
+        )
+        quotes_available = len(set(quote_ids))
+        quotes_truncated = max(0, quotes_available - len(quotes))
 
         roast = ""
         if include_style:
@@ -894,6 +924,8 @@ class SummaryComposer:
         )
         if fact_truncated:
             diagnostics.append(f"facts_truncated:{fact_truncated}")
+        if quotes_truncated:
+            diagnostics.append(f"quotes_truncated:{quotes_truncated}")
         if not include_style:
             diagnostics.append("style_skipped")
         evidence_ids = sorted({
@@ -913,6 +945,9 @@ class SummaryComposer:
             "analyzer_outputs": sorted(analyzer_outputs or {}),
             "prompt_versions": prompt_versions(),
             "provider_calls": len(chunks) + 1 + (1 if include_style else 0),
+            "quotes_available": quotes_available,
+            "quotes_selected": len(quotes),
+            "quotes_truncated": quotes_truncated,
         }
         return SummaryResult(
             objective=fact_sheet["objective"],
@@ -928,7 +963,24 @@ class SummaryComposer:
             prompt_versions=prompt_versions(),
             prompt_hashes=prompt_hashes(),
             model_ids=tuple(dict.fromkeys(model_ids)),
+            quotes=tuple(quote.to_dict() for quote in quotes),
         )
+
+    def regenerate_roast(
+        self,
+        result: SummaryResult,
+        *,
+        cancellation: Cancellation | None = None,
+    ) -> tuple[str, TokenUsage, str]:
+        """Regenerate style from a stored summary without rerunning detectors."""
+        if not isinstance(result, SummaryResult):
+            raise SummaryInputError("result must be a SummaryResult")
+        fact_sheet = {
+            "objective": result.objective,
+            "topics": [dict(item) for item in result.topics],
+            "claims": [dict(item) for item in result.claims],
+        }
+        return self.render_roast(result.facts, fact_sheet, cancellation=cancellation)
 
     def render_roast(
         self,

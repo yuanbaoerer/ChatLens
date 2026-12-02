@@ -51,3 +51,33 @@ Prompts versioned under analytics/prompts; separate facts and style. Example roa
 
 - `analytics.providers.generation` adds `create_generation_provider(profile=..., model=...)` and `GENERATION_PROVIDER_PROFILES` supporting `openai-compatible`, `opencode-go` (`https://opencode.ai/inference/go/v1/chat/completions`, `OPENCODE_API_KEY`), and `opencode-zen` (`https://opencode.ai/zen/v1/chat/completions`, `OPENCODE_API_KEY`).
 - `OpenAICompatibleGenerationProvider` supports `session_id` (`x-opencode-session`), validated `extra_headers` (cannot override reserved auth/host headers), `endpoint_host` for safe consent preview, and opt-in retries (`max_retries`, `retry_backoff`) on `429`/`529`/transient `5xx` with `Retry-After` and cooperative cancellation.
+
+## CL-16 exact quotes and style regeneration
+
+`analytics.reporting.quotes.select_source_quotes()` copies contiguous excerpts
+from the immutable snapshot; it never asks a model to write or paraphrase a
+quote. Selection is deterministic over the evidence IDs cited by the grounded
+topics/claims, skips non-text messages, placeholders, duplicate excerpts and
+unknown IDs, and stops at a sentence boundary within the character bound. Every
+returned `text` is checked by construction against the source message and can
+be audited with its evidence ID, pseudonymous sender, timestamp, kind and
+`truncated` flag.
+
+`SummaryConfig` adds `quote_limit` (0–50, default 5), `quote_max_chars`
+(default 160) and `quote_min_chars` (default 2). `SummaryResult.quotes` carries
+the selected records; coverage reports `quotes_available`, `quotes_selected`
+and `quotes_truncated`, with a `quotes_truncated:N` diagnostic when the limit
+cuts candidates. `build_facts` and the chunk/fact prompts are unchanged, so
+quotes cannot introduce new evidence or numbers.
+
+`SummaryComposer.regenerate_roast(result)` rebuilds the style request from the
+stored objective, topics, claims and facts only. It does not rerun detection,
+chunking, Jev or fact extraction, and it keeps the existing number/date/quote
+grounding checks.
+
+`ReportComposer` adds `quotes` to the narrative section; JSON export includes
+them and HTML renders escaped `blockquote` entries. Default export redacts quote
+text, marks it `text_redacted: true` and removes sender pseudonyms unless
+explicitly included. `redact=False` keeps the verbatim source text; this is an
+explicit user choice and is warned in export metadata. CL-16 does not add a GUI
+quote picker or model-authored quotations.

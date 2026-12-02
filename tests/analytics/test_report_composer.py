@@ -309,6 +309,15 @@ class ReportComposerTests(unittest.TestCase):
             self.assertEqual(report.sections["jev"].status, "available")
             self.assertEqual(report.sections["objective_roast"].status, "available")
             self.assertEqual(report.sections["topics"].status, "available")
+            self.assertTrue(report.narrative["quotes"])
+            self.assertIn(
+                report.narrative["quotes"][0]["text"],
+                next(
+                    message.text
+                    for message in snapshot.messages
+                    if message.message_id == report.narrative["quotes"][0]["evidence_id"]
+                ),
+            )
 
             rep = report.repetition
             # Confirmed top-level dupes: m-text-2, m-link-2, m-img-2, m-sem-2 = 4.

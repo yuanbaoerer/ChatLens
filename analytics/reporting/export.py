@@ -203,6 +203,19 @@ def sanitize_report_for_export(
                                 max_chars=500,
                                 terms=selected.redact_terms,
                             )
+            for quote in narrative.get("quotes", ()):
+                if isinstance(quote, dict) and isinstance(quote.get("text"), str):
+                    original = quote["text"]
+                    quote["text"] = redact_text(
+                        original,
+                        max_chars=2000,
+                        terms=selected.redact_terms,
+                    )
+                    quote["text_redacted"] = quote["text"] != original
+        if isinstance(narrative, dict) and not selected.include_member_pseudonyms:
+            for quote in narrative.get("quotes", ()):
+                if isinstance(quote, dict):
+                    quote.pop("sender_pseudonym", None)
         topics = payload.get("topics")
         if isinstance(topics, dict):
             for topic in topics.get("topics", ()):
@@ -376,10 +389,17 @@ def export_report_html(
             f"evidence: {_esc(', '.join(item.get('evidence_ids', ())))})</span></li>"
             for item in nar.get("claims", ())
         )
+        quotes_html = "".join(
+            f"<blockquote><p>{_esc(item.get('text'))}</p>"
+            f"<footer>{_esc(item.get('sent_at'))}"
+            f"{' (redacted)' if item.get('text_redacted') else ''}</footer></blockquote>"
+            for item in nar.get("quotes", ())
+        )
         narrative_html = (
             f"<h3>Objective Summary</h3><p>{_esc(nar.get('objective'))}</p>"
             f"<h3>Roast Summary</h3><p>{_esc(nar.get('roast') or 'Style summary omitted.')}</p>"
             f"<h3>Grounded Claims</h3><ul>{claims_html or '<li>None</li>'}</ul>"
+            f"<h3>Source Quotes</h3>{quotes_html or '<p>No quotes selected.</p>'}"
         )
 
     section_rows = "".join(
