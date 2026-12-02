@@ -170,6 +170,32 @@ class AnalysisResult:
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
         }
 
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "AnalysisResult":
+        if not isinstance(value, Mapping):
+            raise TypeError("analysis result value must be a mapping")
+        output = value.get("output", {})
+        evidence_ids = value.get("evidence_ids", ())
+        diagnostics = value.get("diagnostics", ())
+        artifacts = value.get("artifacts", ())
+        if not isinstance(output, Mapping):
+            raise TypeError("analysis result output must be a mapping")
+        if isinstance(evidence_ids, (str, bytes)) or not isinstance(evidence_ids, (list, tuple)):
+            raise TypeError("analysis result evidence_ids must be a list")
+        if isinstance(diagnostics, (str, bytes)) or not isinstance(diagnostics, (list, tuple)):
+            raise TypeError("analysis result diagnostics must be a list")
+        if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, (list, tuple)):
+            raise TypeError("analysis result artifacts must be a list")
+        return cls(
+            output=dict(output),
+            evidence_ids=tuple(str(item) for item in evidence_ids),
+            diagnostics=tuple(str(item) for item in diagnostics),
+            artifacts=tuple(
+                item if isinstance(item, ArtifactRef) else ArtifactRef.from_dict(item)
+                for item in artifacts
+            ),
+        )
+
 
 class ProgressReporter:
     """Bounds-checked, monotonic progress callback supplied to analyzers."""
@@ -211,6 +237,7 @@ class Analyzer(ABC):
     prerequisites: ClassVar[tuple[str, ...]] = ()
     supported_message_types: ClassVar[frozenset[str]] = frozenset()
     estimated_workload: ClassVar[int] = 1
+    cacheable: ClassVar[bool] = False
 
     @abstractmethod
     def run(

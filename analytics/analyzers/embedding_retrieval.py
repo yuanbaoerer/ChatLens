@@ -185,6 +185,9 @@ class EmbeddingRetrievalAnalyzer(Analyzer):
         if provider is not None:
             _validate_provider(provider)
         self._provider = provider
+        # The default local hashing provider is deterministic; an injected
+        # provider may be remote or model-backed, so do not cache it.
+        self.cacheable = provider is None
 
     def run(
         self,

@@ -107,6 +107,7 @@ class ActivityAnalyzer(Analyzer):
     prerequisites = ()
     supported_message_types = frozenset()
     estimated_workload = 1
+    cacheable = True
 
     def run(
         self,
