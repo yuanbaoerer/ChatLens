@@ -1,4 +1,13 @@
 """Versioned prompt builders for ChatLens generation tasks."""
+from analytics.prompts.judge import (
+    JUDGE_PROMPT_VERSION,
+    JUDGE_RELATIONS,
+    JUDGE_SCHEMA,
+    JUDGE_SYSTEM,
+    build_judge_messages,
+    prompt_hashes as judge_prompt_hashes,
+    prompt_versions as judge_prompt_versions,
+)
 from analytics.prompts.summary import (
     CHUNK_PROMPT_VERSION,
     CHUNK_SCHEMA,
@@ -31,6 +40,10 @@ __all__ = [
     "FACT_PROMPT_VERSION",
     "FACT_SCHEMA",
     "FACT_SYSTEM",
+    "JUDGE_PROMPT_VERSION",
+    "JUDGE_RELATIONS",
+    "JUDGE_SCHEMA",
+    "JUDGE_SYSTEM",
     "STYLE_PROMPT_VERSION",
     "STYLE_SCHEMA",
     "STYLE_SYSTEM",
@@ -39,8 +52,11 @@ __all__ = [
     "TOPIC_SYSTEM",
     "build_chunk_messages",
     "build_fact_messages",
+    "build_judge_messages",
     "build_style_messages",
     "build_topic_messages",
+    "judge_prompt_hashes",
+    "judge_prompt_versions",
     "prompt_hashes",
     "prompt_versions",
     "topic_prompt_hashes",

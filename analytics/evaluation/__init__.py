@@ -1,4 +1,71 @@
-"""Evaluation helpers for candidate retrieval and labeled holdout pairs."""
+"""Evaluation helpers for candidate retrieval and frozen-pair adjudication."""
+from analytics.evaluation.baselines import (
+    DecisionPairBaseline,
+    DeterministicPairBaseline,
+    EmbeddingPairBaseline,
+    LLMJudgePairBaseline,
+    PairBaseline,
+    PairPrediction,
+    PairPredictionStatus,
+    predict_pair,
+)
+from analytics.evaluation.harness import (
+    BaselineEvaluation,
+    EvaluationReport,
+    TokenPricing,
+    export_evaluation_report,
+    run_evaluation,
+)
+from analytics.evaluation.metrics import (
+    ClusterPurityMetrics,
+    LatencyMetrics,
+    PairMetrics,
+    cluster_purity,
+    cluster_quality,
+    duplicate_components,
+    evaluate_pair_predictions,
+    latency_metrics,
+)
+from analytics.evaluation.pairs import (
+    EvaluationDataset,
+    EvaluationDatasetError,
+    EvaluationSplit,
+    LabeledPair,
+    PairLabel,
+    load_evaluation_dataset,
+    load_evaluation_dataset_file,
+)
 from analytics.evaluation.retrieval import RetrievalMetrics, evaluate_retrieval
 
-__all__ = ["RetrievalMetrics", "evaluate_retrieval"]
+__all__ = [
+    "BaselineEvaluation",
+    "ClusterPurityMetrics",
+    "DecisionPairBaseline",
+    "DeterministicPairBaseline",
+    "EmbeddingPairBaseline",
+    "EvaluationDataset",
+    "EvaluationDatasetError",
+    "EvaluationReport",
+    "EvaluationSplit",
+    "LLMJudgePairBaseline",
+    "LabeledPair",
+    "LatencyMetrics",
+    "PairBaseline",
+    "PairLabel",
+    "PairMetrics",
+    "PairPrediction",
+    "PairPredictionStatus",
+    "RetrievalMetrics",
+    "TokenPricing",
+    "cluster_purity",
+    "cluster_quality",
+    "duplicate_components",
+    "evaluate_pair_predictions",
+    "evaluate_retrieval",
+    "export_evaluation_report",
+    "latency_metrics",
+    "load_evaluation_dataset",
+    "load_evaluation_dataset_file",
+    "predict_pair",
+    "run_evaluation",
+]
