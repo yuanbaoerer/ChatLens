@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -40,6 +40,7 @@ from analytics.cache import (
 )
 from analytics.models import Snapshot
 from analytics.privacy import ensure_private_directory
+from analytics.retention import RetentionPolicy, RetentionPurgeResult
 
 LOG = logging.getLogger(__name__)
 
@@ -191,6 +192,7 @@ class AnalysisService:
         clock: Callable[[], datetime] | None = None,
         cache_enabled: bool = True,
         max_cache_entries: int = 500,
+        retention_policy: RetentionPolicy | None = None,
     ) -> None:
         if not isinstance(registry, AnalyzerRegistry):
             raise TypeError("registry must be an AnalyzerRegistry")
@@ -204,6 +206,8 @@ class AnalysisService:
             or not 1 <= max_cache_entries <= 100_000
         ):
             raise ValueError("max_cache_entries must be an integer between 1 and 100000")
+        if retention_policy is not None and not isinstance(retention_policy, RetentionPolicy):
+            raise TypeError("retention_policy must be a RetentionPolicy or None")
         self.workspace = Path(workspace).resolve()
         if self.workspace.exists() and not self.workspace.is_dir():
             raise ValueError("analysis workspace must be a directory")
@@ -224,6 +228,7 @@ class AnalysisService:
             self.queue_capacity = queue_capacity
             self.cache_enabled = cache_enabled
             self.max_cache_entries = max_cache_entries
+            self.retention_policy = retention_policy
             self._clock = clock or (lambda: datetime.now(timezone.utc))
 
             self._queue = _BoundedJobQueue(queue_capacity)
@@ -242,6 +247,7 @@ class AnalysisService:
                 daemon=True,
             )
             self._worker.start()
+            self._apply_retention()
         except BaseException:
             self._release_lock()
             raise
@@ -369,6 +375,73 @@ class AnalysisService:
             if resolved_dir != runs_root and resolved_dir.is_relative_to(runs_root) and resolved_dir.exists():
                 shutil.rmtree(resolved_dir, ignore_errors=True)
             return True
+
+    def purge_retention(
+        self,
+        policy: RetentionPolicy | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> RetentionPurgeResult:
+        """Delete terminal runs beyond an age/count policy; active runs are kept."""
+        selected = self.retention_policy if policy is None else policy
+        if selected is None:
+            return RetentionPurgeResult((), 0, 0, 0, 0)
+        if not isinstance(selected, RetentionPolicy):
+            raise TypeError("policy must be a RetentionPolicy or None")
+        moment = now or self._now()
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        cutoff = (
+            moment - timedelta(days=selected.max_age_days)
+            if selected.max_age_days is not None
+            else None
+        )
+        deleted: list[str] = []
+        kept = skipped_active = skipped_invalid = failed = 0
+        for index, (run_id, created_at, status) in enumerate(self.store.list_run_refs()):
+            if not status.is_terminal:
+                skipped_active += 1
+                continue
+            try:
+                created = datetime.fromisoformat(created_at)
+            except (TypeError, ValueError):
+                skipped_invalid += 1
+                continue
+            if created.tzinfo is None or created.utcoffset() is None:
+                skipped_invalid += 1
+                continue
+            age_expired = cutoff is not None and created < cutoff
+            count_expired = selected.max_runs is not None and index >= selected.max_runs
+            if not age_expired and not count_expired:
+                kept += 1
+                continue
+            try:
+                if self.delete_run(run_id):
+                    deleted.append(run_id)
+                else:
+                    failed += 1
+            except ValueError:
+                skipped_active += 1
+            except OSError:
+                failed += 1
+        return RetentionPurgeResult(
+            tuple(deleted),
+            kept,
+            skipped_active,
+            skipped_invalid,
+            failed,
+        )
+
+    def _apply_retention(self) -> None:
+        if self.retention_policy is None:
+            return
+        try:
+            self.purge_retention()
+        except Exception as error:
+            LOG.warning(
+                "analysis retention purge failed error=%s",
+                type(error).__name__,
+            )
 
     def run_workspace(self, run_id: str) -> Path:
         """Return the per-run directory used for artifacts and analyzer files."""
@@ -720,6 +793,7 @@ class AnalysisService:
         if not finished:
             self._signal(request.run_id)
             return
+        self._apply_retention()
         self._signal(request.run_id)
         LOG.info(
             "analysis run finished run_id=%s status=%s",

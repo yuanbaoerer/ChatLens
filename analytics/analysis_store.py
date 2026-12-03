@@ -514,6 +514,23 @@ class RunStore:
                 records.append(self._run_record(row, stages))
         return tuple(records)
 
+    def list_run_refs(
+        self,
+        limit: int = 100_000,
+    ) -> tuple[tuple[str, str, RunStatus], ...]:
+        """Return lightweight run metadata for retention without loading stages."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100_000:
+            raise ValueError("limit must be an integer between 1 and 100000")
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT run_id, created_at, status FROM runs ORDER BY created_at DESC, run_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return tuple(
+            (row["run_id"], row["created_at"], RunStatus(row["status"]))
+            for row in rows
+        )
+
     def mark_running(self, run_id: str, started_at: datetime) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
