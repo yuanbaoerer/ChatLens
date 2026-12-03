@@ -18,8 +18,11 @@ Implemented on branch `feat/cl-14-privacy-security`:
 
 Evidence: `tests/analytics/test_privacy_security.py` covers secret shapes, redaction version, POSIX modes, traversal, artifact deletion, consent-scope changes and disabled-provider opt-in. Full WSL results are recorded in `09-roadmap.md`.
 
+### Retention settings
+
+`RetentionPolicy(max_age_days, max_runs)` configures local run retention; at least one bound is required. `AnalysisService(..., retention_policy=...)` applies it on startup and after each terminal run, and `purge_retention(policy=None, now=None)` supports explicit purges. Only terminal runs beyond the age/count bounds are deleted; queued/running runs are skipped. Deletion removes the run row and its per-run workspace/artifacts. Source chat data, external exports outside the run workspace, and the shared stage cache are not touched. With no policy, no automatic deletion occurs.
+
 Not yet verified or implemented:
 - Windows ACL/DPAPI credential storage and Windows-native log destinations; POSIX modes are not Windows ACLs.
-- Retention-period settings and automatic age/count purge (explicit deletion exists).
 - Real provider payload/log inspection with authorized data, live endpoint calls, and Windows native checks.
-- The branch is stacked on CL-13 (`feat/cl-13-evaluation`) until PR #20 merges.
+- GUI retention controls and scheduled retention policy editing.

@@ -144,6 +144,7 @@ from analytics.providers import (
     create_jev_provider,
     evaluate_decision,
 )
+from analytics.retention import RetentionPolicy, RetentionPurgeResult
 from analytics.reporting import (
     REPORT_VERSION,
     AnalysisReport,
@@ -298,6 +299,8 @@ __all__ = [
     "PeriodPreview",
     "ProgressReporter",
     "ReportPeriod",
+    "RetentionPolicy",
+    "RetentionPurgeResult",
     "Pseudonymizer",
     "QuoteRef",
     "REPORT_VERSION",
