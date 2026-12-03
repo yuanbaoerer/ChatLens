@@ -9,12 +9,20 @@ function numberValue(value:string){
   return Number.isInteger(parsed)&&parsed>0?parsed:null
 }
 
+function timeText(value:string|null){
+  if(!value)return '—'
+  const date=new Date(value)
+  return Number.isNaN(date.getTime())?'—':date.toLocaleString('zh-CN',{hour12:false})
+}
+
 export function RetentionSettings(){
   const [status,setStatus]=useState<ChatlensRetentionStatus|null>(null)
   const [useAge,setUseAge]=useState(false)
   const [age,setAge]=useState('90')
   const [useRuns,setUseRuns]=useState(false)
   const [maxRuns,setMaxRuns]=useState('50')
+  const [useSchedule,setUseSchedule]=useState(false)
+  const [scheduleHours,setScheduleHours]=useState('24')
   const [busy,setBusy]=useState(false)
   const [message,setMessage]=useState('')
   const [error,setError]=useState('')
@@ -26,6 +34,8 @@ export function RetentionSettings(){
     setAge(String(next.policy?.max_age_days??90))
     setUseRuns(next.policy?.max_runs!=null)
     setMaxRuns(String(next.policy?.max_runs??50))
+    setUseSchedule(next.schedule_hours!=null)
+    setScheduleHours(String(next.schedule_hours??24))
   }
 
   useEffect(()=>{
@@ -37,13 +47,16 @@ export function RetentionSettings(){
   const save=async()=>{
     const maxAge=useAge?numberValue(age):null
     const runLimit=useRuns?numberValue(maxRuns):null
+    const hours=useSchedule?numberValue(scheduleHours):null
     if(useAge&&maxAge===null){setError('保留天数必须是正整数');return}
     if(useRuns&&runLimit===null){setError('保留运行数必须是正整数');return}
+    if(useSchedule&&(hours===null||hours>168)){setError('定时间隔必须是 1 到 168 小时');return}
+    if(maxAge===null&&runLimit===null&&useSchedule){setError('启用定时清理前请至少设置一个保留条件');return}
     setBusy(true);setError('');setMessage('');setConfirmPurge(false)
     try{
-      const data=await call('chatlens_retention_set',{max_age_days:maxAge,max_runs:runLimit})
+      const data=await call('chatlens_retention_set',{max_age_days:maxAge,max_runs:runLimit,schedule_hours:hours})
       apply(data)
-      setMessage(maxAge===null&&runLimit===null?'已关闭自动清理。':'策略已保存，将在下次启动或分析完成后生效。')
+      setMessage(maxAge===null&&runLimit===null?'已关闭自动清理。':'策略已保存，将在下次启动、分析完成或定时清理时生效。')
     }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
 
@@ -64,8 +77,10 @@ export function RetentionSettings(){
     <div className="space-y-2 text-sm">
       <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useAge} onChange={event=>{setUseAge(event.target.checked);setConfirmPurge(false)}}/>保留最近<input type="number" min="1" max="3650" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={age} disabled={!useAge} onChange={event=>setAge(event.target.value)}/>天</label>
       <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useRuns} onChange={event=>{setUseRuns(event.target.checked);setConfirmPurge(false)}}/>保留最近<input type="number" min="1" max="10000" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={maxRuns} disabled={!useRuns} onChange={event=>setMaxRuns(event.target.value)}/>次运行</label>
+      <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useSchedule} onChange={event=>{setUseSchedule(event.target.checked);setConfirmPurge(false)}}/>每<input type="number" min="1" max="168" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={scheduleHours} disabled={!useSchedule} onChange={event=>setScheduleHours(event.target.value)}/>小时自动清理一次</label>
     </div>
     <p className="text-xs text-muted-foreground">{status?`当前 ${status.runs} 次运行，${status.active_runs} 个进行中。`:'正在读取保留状态…'}</p>
+    {status&&<p className="text-xs text-muted-foreground">{status.schedule_hours?`下次自动清理：${timeText(status.next_purge_at)}`:'定时清理未启用'}{status.last_purge_at?` · 上次清理：${timeText(status.last_purge_at)}`:''}</p>}
     <div className="flex flex-wrap gap-2">
       <Button size="sm" className="rounded-full" disabled={busy} onClick={()=>void save()}>{busy?<Loader size={14}/>:null}保存策略</Button>
       <Button size="sm" variant={confirmPurge?'destructive':'outline'} className="rounded-full" disabled={busy||!status} onClick={()=>void purge()}><Trash2 className="size-3.5"/>{confirmPurge?'确认清理':'立即清理'}</Button>
