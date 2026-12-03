@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react'
-import {AlertTriangle,ChartColumn,Clock,ListChecks,Play,Quote,ShieldCheck,Square,XCircle} from 'lucide-react'
+import {AlertTriangle,ChartColumn,Clock,Download,ListChecks,Play,Quote,ShieldCheck,Square,XCircle} from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {DateRangePicker} from '@/components/ui/date-range-picker'
@@ -11,6 +11,7 @@ import type {
   ChatlensPeriodPreview,ChatlensPreview,ChatlensQuote,ChatlensReport,ChatlensRun,
 } from '@/types/chatlens'
 import {call} from './native'
+import {ExportReportDialog} from './ExportReportDialog'
 
 const card='rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.03] p-4 space-y-3'
 const runLabels:Record<string,string>={queued:'排队中',running:'分析中',succeeded:'已完成',partial:'部分完成',failed:'失败',cancelled:'已取消',interrupted:'已中断'}
@@ -127,14 +128,14 @@ function RunView({run,onCancel,busy}:{run:ChatlensRun;onCancel:()=>void;busy:boo
   </section>
 }
 
-function ReportView({report,onEvidence,onQuotes}:{report:ChatlensReport;onEvidence:(ids:string[])=>void;onQuotes:()=>void}){
+function ReportView({report,onEvidence,onQuotes,onExport}:{report:ChatlensReport;onEvidence:(ids:string[])=>void;onQuotes:()=>void;onExport:()=>void}){
   const repetition=report.repetition
   const activity=report.activity
   return <div className="space-y-4">
     <section className={card}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h3 className="text-sm font-medium">{report.group_name||report.group_id}</h3><p className="text-xs text-muted-foreground mt-1">{timeText(report.time_range.start)} 至 {timeText(report.time_range.end)} · 生成于 {timeText(report.generated_at)}</p></div>
-        <Badge variant={runVariant(report.run_status)}>{runLabels[report.run_status]||report.run_status}</Badge>
+        <div className="flex items-center gap-2"><Badge variant={runVariant(report.run_status)}>{runLabels[report.run_status]||report.run_status}</Badge><Button size="sm" variant="outline" className="rounded-full" onClick={onExport}><Download className="size-3.5"/>导出</Button></div>
       </div>
       <CoverageView coverage={report.coverage}/>
     </section>
@@ -201,7 +202,7 @@ function ReportView({report,onEvidence,onQuotes}:{report:ChatlensReport;onEviden
   </div>
 }
 
-export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnect:()=>void;onImport:()=>void}){
+export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library:any;onConnect:()=>void;onImport:()=>void;onOpenOutput?:()=>void}){
   const [groups,setGroups]=useState<ChatlensGroup[]>([])
   const [group,setGroup]=useState('')
   const [range,setRange]=useState(initialRange)
@@ -219,6 +220,7 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
   const [periodKey,setPeriodKey]=useState('')
   const [scopeLabel,setScopeLabel]=useState('')
   const [quoteOpen,setQuoteOpen]=useState(false)
+  const [exportOpen,setExportOpen]=useState(false)
   const [quoteCandidates,setQuoteCandidates]=useState<ChatlensQuote[]>([])
   const [quoteSelection,setQuoteSelection]=useState<Set<string>>(new Set())
   const [quoteBusy,setQuoteBusy]=useState(false)
@@ -327,7 +329,7 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
     try{await call('chatlens_cancel',{run_id:run.run_id})}catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
   const openRun=(item:ChatlensRun)=>{
-    setRun(item);setReport(null);setPreview(null);setConsent(false);setError('');setQuoteOpen(false)
+    setRun(item);setReport(null);setPreview(null);setConsent(false);setError('');setQuoteOpen(false);setExportOpen(false)
   }
   const openQuotes=async()=>{
     if(!run)return
@@ -391,7 +393,7 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
       <div className="space-y-4 min-w-0">
         {preview&&<PreviewView preview={preview} consent={consent} scopeLabel={scopeLabel} onConsent={setConsent} onStart={()=>void start()} busy={busy}/>}
         {run&&<RunView run={run} onCancel={()=>void cancel()} busy={busy}/>}
-        {report&&<ReportView report={report} onEvidence={ids=>void openEvidence(ids)} onQuotes={()=>void openQuotes()}/>}
+        {report&&<ReportView report={report} onEvidence={ids=>void openEvidence(ids)} onQuotes={()=>void openQuotes()} onExport={()=>setExportOpen(true)}/>}
         {!preview&&!run&&!report&&<section className={card}><h3 className="text-sm font-medium">选择群聊和日期范围</h3><p className="text-sm text-muted-foreground">预览会显示消息与媒体覆盖、数据类别和本机去向；确认后才开始分析。结果包含分母、部分覆盖和证据回溯。</p></section>}
         {!run&&!report&&!preview&&groups.length===0&&<section className={card}><div className="flex items-center gap-2 text-sm"><XCircle className="size-4 text-amber-500"/><span>当前归档没有可分析的群聊。</span></div></section>}
       </div>
@@ -428,5 +430,6 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
         </div>
       </DialogContent>
     </Dialog>
+    <ExportReportDialog open={exportOpen} onOpenChange={setExportOpen} runId={report?.run_id||run?.run_id||''} onOpenOutput={onOpenOutput}/>
   </div>
 }
