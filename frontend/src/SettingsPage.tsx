@@ -2,6 +2,7 @@ import type {MouseEvent} from 'react'
 import {Check,FolderOpen,Palette,HelpCircle,Link2} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {StoragePage} from './StoragePage'
+import {RetentionSettings} from './RetentionSettings'
 import {ThemeToggleIcon} from './ThemeToggleIcon'
 
 type Props={state:any;changingAppearance:boolean;onTheme:(event:MouseEvent<HTMLButtonElement>)=>void;
@@ -37,6 +38,7 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
           <span className="accent-swatch" style={{backgroundColor:item.color}}>{state.accent===item.id&&<Check className="w-3.5 h-3.5"/>}</span><span>{item.name}</span>
         </button>)}</div>
       </section>
+      <RetentionSettings/>
       <StoragePage state={state} onChanged={onStorageChanged} onError={onError}/>
       <section className="settings-card settings-help">
         <header className="settings-card-heading"><h3><HelpCircle/>使用帮助</h3></header>

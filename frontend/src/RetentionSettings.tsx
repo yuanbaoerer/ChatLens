@@ -1,0 +1,76 @@
+import {useEffect,useState} from 'react'
+import {Database,Loader,Trash2} from 'lucide-react'
+import {Button} from '@/components/ui/button'
+import type {ChatlensRetentionStatus} from '@/types/chatlens'
+import {call} from './native'
+
+function numberValue(value:string){
+  const parsed=Number(value)
+  return Number.isInteger(parsed)&&parsed>0?parsed:null
+}
+
+export function RetentionSettings(){
+  const [status,setStatus]=useState<ChatlensRetentionStatus|null>(null)
+  const [useAge,setUseAge]=useState(false)
+  const [age,setAge]=useState('90')
+  const [useRuns,setUseRuns]=useState(false)
+  const [maxRuns,setMaxRuns]=useState('50')
+  const [busy,setBusy]=useState(false)
+  const [message,setMessage]=useState('')
+  const [error,setError]=useState('')
+  const [confirmPurge,setConfirmPurge]=useState(false)
+
+  const apply=(next:ChatlensRetentionStatus)=>{
+    setStatus(next)
+    setUseAge(next.policy?.max_age_days!=null)
+    setAge(String(next.policy?.max_age_days??90))
+    setUseRuns(next.policy?.max_runs!=null)
+    setMaxRuns(String(next.policy?.max_runs??50))
+  }
+
+  useEffect(()=>{
+    let cancelled=false
+    void call('chatlens_retention_status').then(data=>{if(!cancelled)apply(data)}).catch(reason=>{if(!cancelled)setError((reason as Error).message)})
+    return()=>{cancelled=true}
+  },[])
+
+  const save=async()=>{
+    const maxAge=useAge?numberValue(age):null
+    const runLimit=useRuns?numberValue(maxRuns):null
+    if(useAge&&maxAge===null){setError('保留天数必须是正整数');return}
+    if(useRuns&&runLimit===null){setError('保留运行数必须是正整数');return}
+    setBusy(true);setError('');setMessage('');setConfirmPurge(false)
+    try{
+      const data=await call('chatlens_retention_set',{max_age_days:maxAge,max_runs:runLimit})
+      apply(data)
+      setMessage(maxAge===null&&runLimit===null?'已关闭自动清理。':'策略已保存，将在下次启动或分析完成后生效。')
+    }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
+  }
+
+  const purge=async()=>{
+    if(!confirmPurge){setConfirmPurge(true);return}
+    setBusy(true);setError('');setMessage('');setConfirmPurge(false)
+    try{
+      const data=await call('chatlens_retention_purge')
+      apply(data.status)
+      const result=data.result
+      setMessage(result.deleted>0?`已删除 ${result.deleted} 次历史运行，保留 ${result.kept} 次。`:'没有超出当前策略的运行需要删除。')
+    }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
+  }
+
+  return <section className="settings-card">
+    <header className="settings-card-heading"><h3><Database/>分析数据保留</h3></header>
+    <p className="text-sm text-muted-foreground">只删除分析工作区中的历史运行及其产物，不会修改微信原始消息或导出到其他位置的文件。未设置策略时不自动删除。</p>
+    <div className="space-y-2 text-sm">
+      <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useAge} onChange={event=>{setUseAge(event.target.checked);setConfirmPurge(false)}}/>保留最近<input type="number" min="1" max="3650" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={age} disabled={!useAge} onChange={event=>setAge(event.target.value)}/>天</label>
+      <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useRuns} onChange={event=>{setUseRuns(event.target.checked);setConfirmPurge(false)}}/>保留最近<input type="number" min="1" max="10000" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={maxRuns} disabled={!useRuns} onChange={event=>setMaxRuns(event.target.value)}/>次运行</label>
+    </div>
+    <p className="text-xs text-muted-foreground">{status?`当前 ${status.runs} 次运行，${status.active_runs} 个进行中。`:'正在读取保留状态…'}</p>
+    <div className="flex flex-wrap gap-2">
+      <Button size="sm" className="rounded-full" disabled={busy} onClick={()=>void save()}>{busy?<Loader size={14}/>:null}保存策略</Button>
+      <Button size="sm" variant={confirmPurge?'destructive':'outline'} className="rounded-full" disabled={busy||!status} onClick={()=>void purge()}><Trash2 className="size-3.5"/>{confirmPurge?'确认清理':'立即清理'}</Button>
+    </div>
+    {message&&<p className="text-xs text-muted-foreground">{message}</p>}
+    {error&&<p className="text-xs text-red-600 dark:text-red-300">{error}</p>}
+  </section>
+}

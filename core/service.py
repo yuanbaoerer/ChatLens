@@ -1479,11 +1479,19 @@ class Service:
                 return None
             return dict(self.library) if isinstance(self.library, dict) else None
 
+    def _chatlens_export_dir(self):
+        with self.lock:
+            return self.config.get('export_dir')
+
     def _chatlens(self):
         with self._chatlens_lock:
             if self._chatlens_bridge is None:
                 from analytics.bridge import AnalyticsBridge
-                self._chatlens_bridge = AnalyticsBridge(self._chatlens_library, self.root/'chatlens')
+                self._chatlens_bridge = AnalyticsBridge(
+                    self._chatlens_library,
+                    self.root/'chatlens',
+                    export_dir_provider=self._chatlens_export_dir,
+                )
             return self._chatlens_bridge
 
     def chatlens(self, action, payload):

@@ -25,4 +25,4 @@ Evidence: `tests/analytics/test_privacy_security.py` covers secret shapes, redac
 Not yet verified or implemented:
 - Windows ACL/DPAPI credential storage and Windows-native log destinations; POSIX modes are not Windows ACLs.
 - Real provider payload/log inspection with authorized data, live endpoint calls, and Windows native checks.
-- GUI retention controls and scheduled retention policy editing.
+- GUI retention controls and explicit purge are implemented in PR #30; scheduled retention policy editing remains pending.

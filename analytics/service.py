@@ -115,6 +115,19 @@ def _text_evidence_ids(snapshot: Snapshot, limit: int) -> Iterator[str]:
             stack.append((child.child_id, child.kind, child.text, child.forward_children))
 
 
+def _unique_export_path(target: Path, report: AnalysisReport, format: str) -> Path:
+    name = report.group_name or report.group_id or "report"
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
+    safe = safe.strip("._-")[:60] or "report"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    for index in range(1, 1001):
+        suffix = "" if index == 1 else f"-{index}"
+        candidate = target / f"ChatLens-{safe}-{stamp}{suffix}.{format}"
+        if not candidate.exists():
+            return candidate
+    raise WorkflowError("could not choose a unique export filename")
+
+
 @dataclass(frozen=True)
 class WorkflowOptions:
     """User-selected workflow options; consent is explicitly opt-in."""
@@ -1080,6 +1093,47 @@ class WorkflowService:
             "relative_path": relative_path,
         }
 
+    def export_report_to(
+        self,
+        run_id: str,
+        directory: Path | str,
+        *,
+        format: str = "html",
+        options: ExportOptions | None = None,
+    ) -> dict[str, Any]:
+        if format not in ("html", "json"):
+            raise ValueError("format must be 'html' or 'json'")
+        target = Path(directory).expanduser()
+        if not target.is_absolute():
+            raise ValueError("export directory must be absolute")
+        target = target.resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        if not target.is_dir():
+            raise ValueError("export directory must be a directory")
+        report = self.report(run_id)
+        selected = self._effective_export_options(options)
+        preview = build_export_preview(
+            report,
+            format=format,
+            options=selected,
+            destination="local_file",
+        )
+        content = (
+            export_report_html(report, selected)
+            if format == "html"
+            else export_report_json(report, selected)
+        )
+        path = _unique_export_path(target, report, format)
+        path.write_text(content, encoding="utf-8")
+        return {
+            "run_id": run_id,
+            "format": format,
+            "redaction_preview": preview.to_dict(),
+            "path": str(path),
+            "filename": path.name,
+            "bytes": len(content.encode("utf-8")),
+        }
+
     def delete_run(self, run_id: str) -> bool:
         if self.analysis_service.get(run_id) is None:
             raise WorkflowRunNotFound("unknown analysis run")
@@ -1256,6 +1310,24 @@ class WorkflowActions:
         if action == "chatlens_delete_run":
             return {"deleted": self.workflow.delete_run(_run_id(payload))}
         raise WorkflowError("unsupported action")
+
+    def export_report_to(
+        self,
+        directory: Path | str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        run_id = _run_id(payload)
+        fmt = payload.get("format", "html")
+        export_options = _parse_export_options(payload.get("options"))
+        try:
+            return self.workflow.export_report_to(
+                run_id,
+                directory,
+                format=fmt,
+                options=export_options,
+            )
+        except (TypeError, ValueError) as error:
+            raise WorkflowError(str(error)) from error
 
 
 def _parse_export_options(value: Any) -> ExportOptions:

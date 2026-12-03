@@ -213,3 +213,42 @@ export interface ChatlensEvidenceRecord{
   context_after:ChatlensEvidenceContext[]
   redacted:boolean
 }
+
+export interface ChatlensExportPreview{
+  format:string
+  destination:string
+  redact:boolean
+  included_sections:string[]
+  excluded_data:string[]
+  warnings:string[]
+  estimated_bytes:number
+}
+
+export interface ChatlensExportResult{
+  run_id:string
+  format:string
+  redaction_preview:ChatlensExportPreview
+  path:string
+  filename:string
+  bytes:number
+}
+
+export interface ChatlensRetentionPolicy{
+  max_age_days:number|null
+  max_runs:number|null
+}
+
+export interface ChatlensRetentionStatus{
+  policy:ChatlensRetentionPolicy|null
+  runs:number
+  active_runs:number
+}
+
+export interface ChatlensRetentionPurge{
+  deleted:number
+  deleted_run_ids:string[]
+  kept:number
+  skipped_active:number
+  skipped_invalid:number
+  failed:number
+}

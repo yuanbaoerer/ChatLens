@@ -20,13 +20,19 @@ class AnalyticsBridgeTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.library = sqlite_fixture(self.root / "archive")
-        self.bridge = AnalyticsBridge(lambda: self.library, self.root / "workspace")
+        self.exports = self.root / "exports"
+        self.bridge = AnalyticsBridge(
+            lambda: self.library,
+            self.root / "workspace",
+            export_dir_provider=lambda: self.exports,
+        )
         self.addCleanup(self.bridge.close)
 
-    def wait_for_run(self, run_id, timeout=10):
+    def wait_for_run(self, run_id, timeout=10, bridge=None):
+        target = bridge or self.bridge
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            view = self.bridge.dispatch("chatlens_status", {"run_id": run_id})
+            view = target.dispatch("chatlens_status", {"run_id": run_id})
             if view["status"] in ("succeeded", "partial", "failed", "cancelled", "interrupted"):
                 return view
             time.sleep(0.02)
@@ -208,6 +214,83 @@ class AnalyticsBridgeTests(unittest.TestCase):
         self.assertEqual(preview["period"]["key"], period["key"])
         self.assertTrue(preview["preview"]["preview_id"])
         self.assertGreater(preview["preview"]["coverage"]["total_top_level"], 0)
+
+    def test_export_save_writes_authorized_directory(self):
+        _, run_id = self.start_run()
+        self.assertEqual(self.wait_for_run(run_id)["status"], "succeeded")
+
+        first = self.bridge.dispatch(
+            "chatlens_export_save",
+            {"run_id": run_id, "format": "json"},
+        )
+        path = Path(first["path"])
+        self.assertEqual(path.parent, self.exports.resolve())
+        self.assertTrue(path.name.startswith("ChatLens-Synthetic_group-"))
+        self.assertTrue(path.name.endswith(".json"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["run_id"], run_id)
+
+        second = self.bridge.dispatch(
+            "chatlens_export_save",
+            {"run_id": run_id, "format": "html"},
+        )
+        self.assertNotEqual(first["path"], second["path"])
+        self.assertIn("ChatLens Report", Path(second["path"]).read_text(encoding="utf-8"))
+
+    def test_export_save_requires_configured_directory(self):
+        bridge = AnalyticsBridge(lambda: self.library, self.root / "workspace-no-export")
+        self.addCleanup(bridge.close)
+        preview = bridge.dispatch(
+            "chatlens_preview",
+            {"group_id": GROUP, "start": iso(), "end": iso(10)},
+        )
+        run_id = bridge.dispatch(
+            "chatlens_start",
+            {"preview_id": preview["preview_id"], "options": {"consent": True}},
+        )["run_id"]
+        self.wait_for_run(run_id, bridge=bridge)
+        with self.assertRaisesRegex(WorkflowError, "导出位置"):
+            bridge.dispatch("chatlens_export_save", {"run_id": run_id, "format": "json"})
+
+    def test_retention_settings_persist_and_purge(self):
+        status = self.bridge.dispatch("chatlens_retention_status")
+        self.assertIsNone(status["policy"])
+        self.assertEqual(status["runs"], 0)
+
+        saved = self.bridge.dispatch(
+            "chatlens_retention_set",
+            {"max_age_days": 30, "max_runs": 50},
+        )
+        self.assertEqual(saved["policy"], {"max_age_days": 30, "max_runs": 50})
+
+        _, first_run = self.start_run()
+        self.assertEqual(self.wait_for_run(first_run)["status"], "succeeded")
+        _, second_run = self.start_run()
+        self.assertEqual(self.wait_for_run(second_run)["status"], "succeeded")
+        self.assertEqual(
+            self.bridge.dispatch("chatlens_retention_status")["runs"],
+            2,
+        )
+
+        self.bridge.dispatch("chatlens_retention_set", {"max_runs": 1})
+        purged = self.bridge.dispatch("chatlens_retention_purge")
+        self.assertEqual(purged["result"]["deleted"], 1)
+        self.assertEqual(purged["status"]["runs"], 1)
+        self.assertEqual(purged["status"]["policy"], {"max_age_days": None, "max_runs": 1})
+
+        self.bridge.analysis_service.close()
+        self.bridge.close()
+        reopened = AnalyticsBridge(lambda: None, self.root / "workspace")
+        self.addCleanup(reopened.close)
+        reopened_status = reopened.dispatch("chatlens_retention_status")
+        self.assertEqual(reopened_status["policy"], {"max_age_days": None, "max_runs": 1})
+        self.assertEqual(reopened_status["runs"], 1)
+
+        disabled = reopened.dispatch(
+            "chatlens_retention_set",
+            {"max_age_days": None, "max_runs": None},
+        )
+        self.assertIsNone(disabled["policy"])
 
     def test_demo_and_missing_library_fail_closed(self):
         bridge = AnalyticsBridge(lambda: {"demo": True}, self.root / "demo-workspace")

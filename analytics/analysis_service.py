@@ -376,6 +376,20 @@ class AnalysisService:
                 shutil.rmtree(resolved_dir, ignore_errors=True)
             return True
 
+    def set_retention_policy(self, policy: RetentionPolicy | None) -> None:
+        if policy is not None and not isinstance(policy, RetentionPolicy):
+            raise TypeError("policy must be a RetentionPolicy or None")
+        self.retention_policy = policy
+
+    def retention_status(self) -> dict[str, Any]:
+        refs = self.store.list_run_refs()
+        active = sum(1 for _run_id, _created_at, status in refs if not status.is_terminal)
+        return {
+            "policy": self.retention_policy.to_dict() if self.retention_policy else None,
+            "runs": len(refs),
+            "active_runs": active,
+        }
+
     def purge_retention(
         self,
         policy: RetentionPolicy | None = None,
