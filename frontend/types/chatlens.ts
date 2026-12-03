@@ -240,6 +240,9 @@ export interface ChatlensRetentionPolicy{
 
 export interface ChatlensRetentionStatus{
   policy:ChatlensRetentionPolicy|null
+  schedule_hours:number|null
+  last_purge_at:string|null
+  next_purge_at:string|null
   runs:number
   active_runs:number
 }

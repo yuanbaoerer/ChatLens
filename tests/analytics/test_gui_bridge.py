@@ -255,6 +255,8 @@ class AnalyticsBridgeTests(unittest.TestCase):
     def test_retention_settings_persist_and_purge(self):
         status = self.bridge.dispatch("chatlens_retention_status")
         self.assertIsNone(status["policy"])
+        self.assertIsNone(status["schedule_hours"])
+        self.assertIsNone(status["next_purge_at"])
         self.assertEqual(status["runs"], 0)
 
         saved = self.bridge.dispatch(
@@ -262,6 +264,7 @@ class AnalyticsBridgeTests(unittest.TestCase):
             {"max_age_days": 30, "max_runs": 50},
         )
         self.assertEqual(saved["policy"], {"max_age_days": 30, "max_runs": 50})
+        self.assertIsNone(saved["schedule_hours"])
 
         _, first_run = self.start_run()
         self.assertEqual(self.wait_for_run(first_run)["status"], "succeeded")
@@ -272,11 +275,19 @@ class AnalyticsBridgeTests(unittest.TestCase):
             2,
         )
 
-        self.bridge.dispatch("chatlens_retention_set", {"max_runs": 1})
+        scheduled = self.bridge.dispatch(
+            "chatlens_retention_set",
+            {"max_runs": 1, "schedule_hours": 24},
+        )
+        self.assertEqual(scheduled["schedule_hours"], 24)
+        self.assertIsNotNone(scheduled["next_purge_at"])
         purged = self.bridge.dispatch("chatlens_retention_purge")
         self.assertEqual(purged["result"]["deleted"], 1)
         self.assertEqual(purged["status"]["runs"], 1)
         self.assertEqual(purged["status"]["policy"], {"max_age_days": None, "max_runs": 1})
+        self.assertEqual(purged["status"]["schedule_hours"], 24)
+        self.assertIsNotNone(purged["status"]["last_purge_at"])
+        self.assertIsNotNone(purged["status"]["next_purge_at"])
 
         self.bridge.analysis_service.close()
         self.bridge.close()
@@ -284,13 +295,28 @@ class AnalyticsBridgeTests(unittest.TestCase):
         self.addCleanup(reopened.close)
         reopened_status = reopened.dispatch("chatlens_retention_status")
         self.assertEqual(reopened_status["policy"], {"max_age_days": None, "max_runs": 1})
+        self.assertEqual(reopened_status["schedule_hours"], 24)
         self.assertEqual(reopened_status["runs"], 1)
+        self.assertEqual(reopened_status["last_purge_at"], purged["status"]["last_purge_at"])
+
+        later = datetime.now(timezone.utc) + timedelta(hours=1)
+        scheduled_purge = reopened.run_scheduled_retention(now=later)
+        self.assertIsNotNone(scheduled_purge)
+        self.assertEqual(scheduled_purge["status"]["last_purge_at"], later.isoformat())
+
+        with self.assertRaisesRegex(WorkflowError, "schedule_hours"):
+            reopened.dispatch(
+                "chatlens_retention_set",
+                {"max_runs": 1, "schedule_hours": 0},
+            )
 
         disabled = reopened.dispatch(
             "chatlens_retention_set",
-            {"max_age_days": None, "max_runs": None},
+            {"max_age_days": None, "max_runs": None, "schedule_hours": 24},
         )
         self.assertIsNone(disabled["policy"])
+        self.assertIsNone(disabled["schedule_hours"])
+        self.assertIsNone(disabled["next_purge_at"])
 
     def test_demo_and_missing_library_fail_closed(self):
         bridge = AnalyticsBridge(lambda: {"demo": True}, self.root / "demo-workspace")

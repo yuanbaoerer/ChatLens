@@ -13,6 +13,7 @@ import json
 import os
 import threading
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ AnalysisFactory = Callable[..., AnalysisService]
 
 _ACTION_PREFIX = "chatlens_"
 _RETENTION_FILE = "retention-policy.json"
+_RETENTION_MIN_HOURS = 1
+_RETENTION_MAX_HOURS = 168
 _CONNECT_REQUIRED = "请先连接微信或打开已有备份，再运行群聊分析"
 
 
@@ -74,6 +77,9 @@ class AnalyticsBridge:
         self._registry_factory = registry_factory
         self._analysis_factory = analysis_factory
         self._retention_policy = retention_policy
+        self._retention_schedule_hours: int | None = None
+        self._last_retention_purge: datetime | None = None
+        self._retention_timer: threading.Timer | None = None
         self._preview_ttl_seconds = preview_ttl_seconds
         self._export_dir_provider = export_dir_provider
         self._lock = threading.RLock()
@@ -122,6 +128,7 @@ class AnalyticsBridge:
             if self._closed:
                 return
             self._closed = True
+            self._cancel_retention_timer()
             self._close_workflow()
             analysis, self._analysis = self._analysis, None
         if analysis is not None:
@@ -154,43 +161,82 @@ class AnalyticsBridge:
 
     def _ensure_analysis(self) -> AnalysisService:
         if self._analysis is None:
+            policy, schedule, last_purge = self._load_retention_config()
+            self._retention_schedule_hours = schedule
+            self._last_retention_purge = last_purge
             self._analysis = self._analysis_factory(
                 self._registry_factory(),
                 self._workspace,
-                retention_policy=self._load_retention(),
+                retention_policy=policy,
             )
+            self._schedule_retention_timer()
         return self._analysis
 
-    def _load_retention(self) -> RetentionPolicy | None:
+    @staticmethod
+    def _parse_timestamp(value: Any) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+
+    def _load_retention_config(
+        self,
+    ) -> tuple[RetentionPolicy | None, int | None, datetime | None]:
+        fallback = (self._retention_policy, None, None)
         path = self._workspace / _RETENTION_FILE
         if not path.exists():
-            return self._retention_policy
+            return fallback
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return self._retention_policy
-        policy = payload.get("policy") if isinstance(payload, dict) else None
-        if policy is None:
-            return None
-        if not isinstance(policy, Mapping):
-            return self._retention_policy
-        try:
-            return RetentionPolicy(
-                max_age_days=policy.get("max_age_days"),
-                max_runs=policy.get("max_runs"),
-            )
-        except (TypeError, ValueError):
-            return self._retention_policy
+            return fallback
+        if not isinstance(payload, dict):
+            return fallback
+        value = payload.get("policy")
+        if value is None:
+            policy = None
+        elif isinstance(value, Mapping):
+            try:
+                policy = RetentionPolicy(
+                    max_age_days=value.get("max_age_days"),
+                    max_runs=value.get("max_runs"),
+                )
+            except (TypeError, ValueError):
+                return fallback
+        else:
+            return fallback
+        schedule = payload.get("schedule_hours")
+        if (
+            isinstance(schedule, bool)
+            or not isinstance(schedule, int)
+            or not _RETENTION_MIN_HOURS <= schedule <= _RETENTION_MAX_HOURS
+            or policy is None
+        ):
+            schedule = None
+        last_purge = self._parse_timestamp(payload.get("last_purge_at"))
+        return policy, schedule, last_purge
 
-    def _write_retention(self, policy: RetentionPolicy | None) -> None:
+    def _write_retention_config(
+        self,
+        policy: RetentionPolicy | None,
+        schedule_hours: int | None,
+        last_purge: datetime | None,
+    ) -> None:
         path = self._workspace / _RETENTION_FILE
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
                     "policy": policy.to_dict() if policy is not None else None,
+                    "schedule_hours": schedule_hours if policy is not None else None,
+                    "last_purge_at": last_purge.isoformat() if last_purge is not None else None,
                 },
                 ensure_ascii=False,
             ),
@@ -200,6 +246,83 @@ class AnalyticsBridge:
         os.replace(temporary, path)
         ensure_private_file(path)
 
+    def _next_retention_purge(self, analysis: AnalysisService) -> datetime | None:
+        if analysis.retention_policy is None or self._retention_schedule_hours is None:
+            return None
+        now = datetime.now(timezone.utc)
+        base = self._last_retention_purge or now
+        due = base + timedelta(hours=self._retention_schedule_hours)
+        return now + timedelta(seconds=1) if due <= now else due
+
+    def _retention_status(self, analysis: AnalysisService) -> dict[str, Any]:
+        status = analysis.retention_status()
+        next_purge = self._next_retention_purge(analysis)
+        status.update(
+            {
+                "schedule_hours": self._retention_schedule_hours,
+                "last_purge_at": (
+                    self._last_retention_purge.isoformat()
+                    if self._last_retention_purge is not None
+                    else None
+                ),
+                "next_purge_at": next_purge.isoformat() if next_purge is not None else None,
+            }
+        )
+        return status
+
+    def _cancel_retention_timer(self) -> None:
+        timer, self._retention_timer = self._retention_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_retention_timer(self) -> None:
+        self._cancel_retention_timer()
+        analysis = self._analysis
+        if self._closed or analysis is None or analysis.retention_policy is None:
+            return
+        if self._retention_schedule_hours is None:
+            return
+        next_purge = self._next_retention_purge(analysis)
+        if next_purge is None:
+            return
+        delay = max(1.0, (next_purge - datetime.now(timezone.utc)).total_seconds())
+        timer = threading.Timer(delay, self._retention_timer_fired)
+        timer.daemon = True
+        self._retention_timer = timer
+        timer.start()
+
+    def _retention_timer_fired(self) -> None:
+        try:
+            self.run_scheduled_retention()
+        except Exception:
+            with self._lock:
+                if not self._closed:
+                    self._schedule_retention_timer()
+
+    def run_scheduled_retention(
+        self,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            analysis = self._analysis
+            if (
+                self._closed
+                or analysis is None
+                or analysis.retention_policy is None
+                or self._retention_schedule_hours is None
+            ):
+                return None
+            moment = now or datetime.now(timezone.utc)
+            result = analysis.purge_retention(now=moment)
+            self._last_retention_purge = moment
+            self._write_retention_config(
+                analysis.retention_policy,
+                self._retention_schedule_hours,
+                moment,
+            )
+            self._schedule_retention_timer()
+            return {"result": result.to_dict(), "status": self._retention_status(analysis)}
+
     def _dispatch_retention(
         self,
         action: str,
@@ -207,7 +330,7 @@ class AnalyticsBridge:
     ) -> dict[str, Any]:
         analysis = self._ensure_analysis()
         if action == "chatlens_retention_status":
-            return analysis.retention_status()
+            return self._retention_status(analysis)
         values = self._payload(payload)
         if action == "chatlens_retention_set":
             max_age = values.get("max_age_days")
@@ -219,12 +342,39 @@ class AnalyticsBridge:
                     policy = RetentionPolicy(max_age_days=max_age, max_runs=max_runs)
                 except (TypeError, ValueError) as error:
                     raise WorkflowError(str(error)) from error
-            self._write_retention(policy)
+            schedule = (
+                values.get("schedule_hours")
+                if "schedule_hours" in values
+                else self._retention_schedule_hours
+            )
+            if policy is None:
+                schedule = None
+            elif schedule is None:
+                schedule = None
+            elif (
+                isinstance(schedule, bool)
+                or not isinstance(schedule, int)
+                or not _RETENTION_MIN_HOURS <= schedule <= _RETENTION_MAX_HOURS
+            ):
+                raise WorkflowError(
+                    f"schedule_hours must be between {_RETENTION_MIN_HOURS} "
+                    f"and {_RETENTION_MAX_HOURS} or null"
+                )
+            self._write_retention_config(policy, schedule, self._last_retention_purge)
             analysis.set_retention_policy(policy)
-            return analysis.retention_status()
+            self._retention_schedule_hours = schedule
+            self._schedule_retention_timer()
+            return self._retention_status(analysis)
         if action == "chatlens_retention_purge":
             result = analysis.purge_retention()
-            return {"result": result.to_dict(), "status": analysis.retention_status()}
+            self._last_retention_purge = datetime.now(timezone.utc)
+            self._write_retention_config(
+                analysis.retention_policy,
+                self._retention_schedule_hours,
+                self._last_retention_purge,
+            )
+            self._schedule_retention_timer()
+            return {"result": result.to_dict(), "status": self._retention_status(analysis)}
         raise WorkflowError("unsupported action")
 
     def _ensure_workflow(self) -> None:
