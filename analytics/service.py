@@ -12,9 +12,11 @@ phases; the preview says so and start refuses rather than pretending to run them
 from __future__ import annotations
 
 import math
+import json
+import os
 import threading
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +40,7 @@ from analytics.periods import (
     list_periods,
     period_for,
 )
+from analytics.privacy import ensure_private_file
 from analytics.providers.decision import DecisionPolicy, DecisionProvider
 from analytics.providers.generation import GenerationProvider
 from analytics.reporting.export import (
@@ -54,6 +57,7 @@ from analytics.reporting.report import (
     ReportComposer,
     lookup_evidence,
 )
+from analytics.reporting.quotes import SourceQuote, select_source_quotes
 
 AI_STAGES = frozenset({"jev", "objective_roast", "topics"})
 _AI_STAGE_ANALYZER_IDS = {
@@ -62,6 +66,7 @@ _AI_STAGE_ANALYZER_IDS = {
     "topics": "narrative.topics",
 }
 _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed", "not_requested")
+_QUOTE_SELECTION_FILE = "selected-quotes.json"
 
 
 class WorkflowError(RuntimeError):
@@ -92,6 +97,22 @@ def _bounded_int(name: str, value: Any, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
     return value
+
+
+def _text_evidence_ids(snapshot: Snapshot, limit: int) -> Iterator[str]:
+    """Yield at most ``limit`` text evidence IDs in snapshot order."""
+    emitted = 0
+    stack = [
+        (message.message_id, message.kind, message.text, message.forward_children)
+        for message in reversed(snapshot.messages)
+    ]
+    while stack and emitted < limit:
+        evidence_id, kind, text, children = stack.pop()
+        if kind == "text" and isinstance(text, str) and text.strip():
+            yield evidence_id
+            emitted += 1
+        for child in reversed(children):
+            stack.append((child.child_id, child.kind, child.text, child.forward_children))
 
 
 @dataclass(frozen=True)
@@ -867,6 +888,92 @@ class WorkflowService:
             )
         return rebuilt
 
+    def _quote_selection_path(self, run_id: str) -> Path:
+        return self.analysis_service.run_workspace(run_id) / _QUOTE_SELECTION_FILE
+
+    def _read_quote_selection(self, run_id: str) -> tuple[SourceQuote, ...]:
+        try:
+            payload = json.loads(self._quote_selection_path(run_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ()
+        items = payload.get("quotes") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return ()
+        quotes: list[SourceQuote] = []
+        for item in items[:50]:
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                quotes.append(SourceQuote(**dict(item)))
+            except (TypeError, ValueError):
+                continue
+        return tuple(quotes)
+
+    def _write_quote_selection(self, run_id: str, quotes: Sequence[SourceQuote]) -> None:
+        path = self._quote_selection_path(run_id)
+        if not quotes:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(
+            json.dumps(
+                {"version": 1, "quotes": [quote.to_dict() for quote in quotes]},
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+        ensure_private_file(temporary)
+        os.replace(temporary, path)
+        ensure_private_file(path)
+
+    def quote_candidates(self, run_id: str, limit: int = 30) -> tuple[SourceQuote, ...]:
+        limit = _bounded_int("limit", limit, 1, 50)
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        snapshot = self._resolve_snapshot(record, rebuild=True)
+        if snapshot is None:
+            raise WorkflowError("snapshot no longer matches the recorded run")
+        return select_source_quotes(
+            snapshot,
+            _text_evidence_ids(snapshot, min(200, max(limit * 4, 40))),
+            max_quotes=limit,
+        )
+
+    def selected_quotes(self, run_id: str) -> tuple[SourceQuote, ...]:
+        if self.analysis_service.get(run_id) is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        return self._read_quote_selection(run_id)
+
+    def save_quotes(self, run_id: str, evidence_ids: Sequence[str]) -> tuple[SourceQuote, ...]:
+        if isinstance(evidence_ids, (str, bytes)) or not isinstance(evidence_ids, Sequence):
+            raise WorkflowError("evidence_ids must be a sequence of strings")
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for evidence_id in evidence_ids:
+            if not isinstance(evidence_id, str) or not evidence_id:
+                raise WorkflowError("evidence_ids must contain non-empty strings")
+            if evidence_id not in seen:
+                seen.add(evidence_id)
+                ordered.append(evidence_id)
+        if len(ordered) > 50:
+            raise WorkflowError("at most 50 quotes can be selected")
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        snapshot = self._resolve_snapshot(record, rebuild=True)
+        if snapshot is None:
+            raise WorkflowError("snapshot no longer matches the recorded run")
+        quotes = select_source_quotes(snapshot, ordered, max_quotes=len(ordered))
+        if len(quotes) != len(ordered):
+            raise WorkflowError(
+                "selected quotes must be unique, non-placeholder text evidence"
+            )
+        self._write_quote_selection(run_id, quotes)
+        return quotes
+
     def report(self, run_id: str) -> AnalysisReport:
         record = self.analysis_service.get(run_id)
         if record is None:
@@ -885,12 +992,19 @@ class WorkflowService:
             for stage_name, analyzer_id in _AI_STAGE_ANALYZER_IDS.items()
             if analyzer_id not in present_stages
         )
-        return ReportComposer().compose(
+        report = ReportComposer().compose(
             record,
             snapshot=snapshot,
             group_name=group_name,
             disabled_ai_stages=disabled_ai,
         )
+        selected = self._read_quote_selection(run_id)
+        if selected:
+            report = replace(
+                report,
+                selected_quotes=tuple(quote.to_dict() for quote in selected),
+            )
+        return report
 
     def evidence(
         self,
@@ -1087,6 +1201,32 @@ class WorkflowActions:
             except (TypeError, ValueError) as error:
                 raise WorkflowError(str(error)) from error
             return {"run_id": run_id, "records": [record.to_dict() for record in records]}
+        if action == "chatlens_quote_candidates":
+            run_id = _run_id(payload)
+            limit = payload.get("limit", 30)
+            try:
+                candidates = self.workflow.quote_candidates(run_id, limit)
+            except (TypeError, ValueError) as error:
+                raise WorkflowError(str(error)) from error
+            selected = self.workflow.selected_quotes(run_id)
+            return {
+                "quotes": [quote.to_dict() for quote in candidates],
+                "selected_quotes": [quote.to_dict() for quote in selected],
+                "selected_evidence_ids": [quote.evidence_id for quote in selected],
+            }
+        if action == "chatlens_quote_selection":
+            quotes = self.workflow.selected_quotes(_run_id(payload))
+            return {"quotes": [quote.to_dict() for quote in quotes]}
+        if action == "chatlens_quote_save":
+            run_id = _run_id(payload)
+            evidence_ids = payload.get("evidence_ids")
+            if evidence_ids is None:
+                raise WorkflowError("evidence_ids must be a sequence of strings")
+            quotes = self.workflow.save_quotes(run_id, evidence_ids)
+            return {
+                "quotes": [quote.to_dict() for quote in quotes],
+                "evidence_ids": [quote.evidence_id for quote in quotes],
+            }
         if action == "chatlens_export_preview":
             run_id = _run_id(payload)
             fmt = payload.get("format", "html")

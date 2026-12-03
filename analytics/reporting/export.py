@@ -41,6 +41,23 @@ def _pct(value: float | None) -> str:
     return f"{value * 100:.1f}%"
 
 
+def _redact_quotes(quotes: Any, selected: ExportOptions) -> None:
+    if not isinstance(quotes, (list, tuple)):
+        return
+    for quote in quotes:
+        if not isinstance(quote, dict) or not isinstance(quote.get("text"), str):
+            continue
+        original = quote["text"]
+        quote["text"] = redact_text(
+            original,
+            max_chars=2000,
+            terms=selected.redact_terms,
+        )
+        quote["text_redacted"] = quote["text"] != original
+        if not selected.include_member_pseudonyms:
+            quote.pop("sender_pseudonym", None)
+
+
 @dataclass(frozen=True)
 class ExportOptions:
     """Explicit privacy and formatting controls for report export."""
@@ -203,19 +220,8 @@ def sanitize_report_for_export(
                                 max_chars=500,
                                 terms=selected.redact_terms,
                             )
-            for quote in narrative.get("quotes", ()):
-                if isinstance(quote, dict) and isinstance(quote.get("text"), str):
-                    original = quote["text"]
-                    quote["text"] = redact_text(
-                        original,
-                        max_chars=2000,
-                        terms=selected.redact_terms,
-                    )
-                    quote["text_redacted"] = quote["text"] != original
-        if isinstance(narrative, dict) and not selected.include_member_pseudonyms:
-            for quote in narrative.get("quotes", ()):
-                if isinstance(quote, dict):
-                    quote.pop("sender_pseudonym", None)
+            _redact_quotes(narrative.get("quotes"), selected)
+        _redact_quotes(payload.get("selected_quotes"), selected)
         topics = payload.get("topics")
         if isinstance(topics, dict):
             for topic in topics.get("topics", ()):
@@ -401,6 +407,17 @@ def export_report_html(
             f"<h3>Grounded Claims</h3><ul>{claims_html or '<li>None</li>'}</ul>"
             f"<h3>Source Quotes</h3>{quotes_html or '<p>No quotes selected.</p>'}"
         )
+
+    selected_quotes = payload.get("selected_quotes") or ()
+    if selected_quotes:
+        selected_quotes_html = "".join(
+            f"<blockquote><p>{_esc(item.get('text'))}</p>"
+            f"<footer>{_esc(item.get('sent_at'))}"
+            f"{' (redacted)' if item.get('text_redacted') else ''}</footer></blockquote>"
+            for item in selected_quotes
+            if isinstance(item, dict)
+        )
+        narrative_html += f"<h3>Selected Source Quotes</h3>{selected_quotes_html}"
 
     section_rows = "".join(
         "<tr>"

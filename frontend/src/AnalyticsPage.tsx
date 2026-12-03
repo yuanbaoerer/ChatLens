@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react'
-import {AlertTriangle,ChartColumn,Clock,ListChecks,Play,ShieldCheck,Square,XCircle} from 'lucide-react'
+import {AlertTriangle,ChartColumn,Clock,ListChecks,Play,Quote,ShieldCheck,Square,XCircle} from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {DateRangePicker} from '@/components/ui/date-range-picker'
@@ -7,8 +7,8 @@ import {Dialog,DialogContent,DialogDescription,DialogTitle} from '@/components/u
 import {Loader} from '@/components/ui/loader'
 import {Progress} from '@/components/ui/progress'
 import type {
-  ChatlensCoverage,ChatlensEvidenceRecord,ChatlensGroup,ChatlensPreview,
-  ChatlensReport,ChatlensRun,
+  ChatlensCoverage,ChatlensEvidenceRecord,ChatlensGroup,ChatlensPeriod,
+  ChatlensPeriodPreview,ChatlensPreview,ChatlensQuote,ChatlensReport,ChatlensRun,
 } from '@/types/chatlens'
 import {call} from './native'
 
@@ -85,10 +85,11 @@ function CoverageView({coverage}:{coverage:ChatlensCoverage}){
   </div>
 }
 
-function PreviewView({preview,consent,onConsent,onStart,busy}:{preview:ChatlensPreview;consent:boolean;onConsent:(value:boolean)=>void;onStart:()=>void;busy:boolean}){
+function PreviewView({preview,consent,scopeLabel,onConsent,onStart,busy}:{preview:ChatlensPreview;consent:boolean;scopeLabel:string;onConsent:(value:boolean)=>void;onStart:()=>void;busy:boolean}){
   const info=preview.consent
   return <section className={card}>
-    <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-medium">覆盖预览</h3><span className="text-xs text-muted-foreground">{preview.group.display_name}</span></div>
+    <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-medium">覆盖预览</h3><span className="text-xs text-muted-foreground">{scopeLabel||preview.group.display_name}</span></div>
+    <p className="text-xs text-muted-foreground">请求范围：{timeText(preview.time_range.start)} 至 {timeText(preview.time_range.end)}</p>
     <CoverageView coverage={preview.coverage}/>
     <div className="border-t border-black/[0.06] dark:border-white/[0.08] pt-3 space-y-2 text-sm">
       <div className="flex items-center gap-2"><ShieldCheck className="size-4 text-primary"/><span>数据去向：仅本机 · 网络：{info.network_required?'需要':'不需要'}</span></div>
@@ -126,7 +127,7 @@ function RunView({run,onCancel,busy}:{run:ChatlensRun;onCancel:()=>void;busy:boo
   </section>
 }
 
-function ReportView({report,onEvidence}:{report:ChatlensReport;onEvidence:(ids:string[])=>void}){
+function ReportView({report,onEvidence,onQuotes}:{report:ChatlensReport;onEvidence:(ids:string[])=>void;onQuotes:()=>void}){
   const repetition=report.repetition
   const activity=report.activity
   return <div className="space-y-4">
@@ -136,6 +137,19 @@ function ReportView({report,onEvidence}:{report:ChatlensReport;onEvidence:(ids:s
         <Badge variant={runVariant(report.run_status)}>{runLabels[report.run_status]||report.run_status}</Badge>
       </div>
       <CoverageView coverage={report.coverage}/>
+    </section>
+
+    <section className={card}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div><h3 className="text-sm font-medium">引用摘录</h3><p className="text-xs text-muted-foreground mt-1">从本地快照复制的连续原文，不由模型改写；分享导出时按脱敏策略处理。</p></div>
+        <Button size="sm" variant="outline" className="rounded-full" onClick={onQuotes}><Quote className="size-3.5"/>选择引用</Button>
+      </div>
+      {report.selected_quotes.length===0?<p className="text-sm text-muted-foreground">尚未选择引用摘录。可从文本消息中挑选原文，保存后会出现在报告和导出中。</p>:<div className="space-y-2">
+        {report.selected_quotes.map(quote=><blockquote key={quote.evidence_id} className="rounded-lg border-l-2 border-primary/50 bg-black/[0.02] dark:bg-white/[0.03] px-3 py-2 space-y-1">
+          <p className="text-sm whitespace-pre-wrap">{quote.text}</p>
+          <footer className="text-xs text-muted-foreground">{quote.sender_pseudonym} · {timeText(quote.sent_at)}{quote.truncated?' · 已截断':''}</footer>
+        </blockquote>)}
+      </div>}
     </section>
 
     <section className={card}>
@@ -200,6 +214,15 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
   const [evidence,setEvidence]=useState<ChatlensEvidenceRecord[]|null>(null)
+  const [scopeMode,setScopeMode]=useState<'range'|'week'|'month'>('range')
+  const [periods,setPeriods]=useState<ChatlensPeriod[]>([])
+  const [periodKey,setPeriodKey]=useState('')
+  const [scopeLabel,setScopeLabel]=useState('')
+  const [quoteOpen,setQuoteOpen]=useState(false)
+  const [quoteCandidates,setQuoteCandidates]=useState<ChatlensQuote[]>([])
+  const [quoteSelection,setQuoteSelection]=useState<Set<string>>(new Set())
+  const [quoteBusy,setQuoteBusy]=useState(false)
+  const [quoteError,setQuoteError]=useState('')
 
   useEffect(()=>{
     let cancelled=false
@@ -215,6 +238,22 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
     })()
     return()=>{cancelled=true}
   },[library?.root,library?.wxid,library?.demo])
+
+  useEffect(()=>{
+    if(scopeMode==='range'||!library||library.demo){setPeriods([]);setPeriodKey('');return}
+    let cancelled=false
+    const end=new Date(Date.now()+86400000),start=new Date(end.getTime()-180*86400000)
+    const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Shanghai'
+    void call('chatlens_periods',{
+      kind:scopeMode,start:start.toISOString(),end:end.toISOString(),
+      timezone_name:timezone,utc_offset_minutes:-new Date().getTimezoneOffset(),limit:40,
+    }).then(data=>{
+      if(cancelled)return
+      const list:ChatlensPeriod[]=[...(data.periods||[])].reverse()
+      setPeriods(list);setPeriodKey(list[0]?.key||'')
+    }).catch(reason=>{if(!cancelled)setError((reason as Error).message)})
+    return()=>{cancelled=true}
+  },[scopeMode,library?.root,library?.demo])
 
   useEffect(()=>{
     if(!run||isTerminal(run.status))return
@@ -247,14 +286,27 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
 
   const resetPreview=()=>{setPreview(null);setConsent(false)}
   const requestPreview=async()=>{
-    if(!group||!range.start||!range.end)return
+    if(!group)return
+    if(scopeMode==='range'&&(!range.start||!range.end))return
+    if(scopeMode!=='range'&&!periodKey)return
     setBusy(true);setError('');resetPreview();setRun(null);setReport(null)
     try{
-      const data:ChatlensPreview=await call('chatlens_preview',{
-        group_id:group,start:toIso(range.start),end:toIso(range.end,true),
-        options:{consent:false,include_forward_children:forward,ai_stages:[]},
-      })
-      setPreview(data)
+      const options={consent:false,include_forward_children:forward,ai_stages:[]}
+      if(scopeMode==='range'){
+        const data:ChatlensPreview=await call('chatlens_preview',{
+          group_id:group,start:toIso(range.start),end:toIso(range.end,true),options,
+        })
+        setPreview(data);setScopeLabel('')
+      }else{
+        const period=periods.find(item=>item.key===periodKey)
+        if(!period)throw new Error('请选择报告周期')
+        const data:ChatlensPeriodPreview=await call('chatlens_period_preview',{
+          group_id:group,kind:scopeMode,anchor:period.start,
+          timezone_name:period.timezone,utc_offset_minutes:period.utc_offset_minutes,options,
+        })
+        setPreview(data.preview)
+        setScopeLabel(`${data.period.label} · ${timeText(data.period.start)} 至 ${timeText(data.period.end)}`)
+      }
     }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
   const start=async()=>{
@@ -275,8 +327,31 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
     try{await call('chatlens_cancel',{run_id:run.run_id})}catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
   const openRun=(item:ChatlensRun)=>{
-    setRun(item);setReport(null);setPreview(null);setConsent(false);setError('')
+    setRun(item);setReport(null);setPreview(null);setConsent(false);setError('');setQuoteOpen(false)
   }
+  const openQuotes=async()=>{
+    if(!run)return
+    setQuoteBusy(true);setQuoteError('')
+    try{
+      const data=await call('chatlens_quote_candidates',{run_id:run.run_id,limit:50})
+      const merged:ChatlensQuote[]=[...(data.selected_quotes||[]),...(data.quotes||[])]
+      setQuoteCandidates(merged.filter((item,index,list)=>list.findIndex(entry=>entry.evidence_id===item.evidence_id)===index))
+      setQuoteSelection(new Set(data.selected_evidence_ids||[]))
+      setQuoteOpen(true)
+    }catch(reason){setError((reason as Error).message)}finally{setQuoteBusy(false)}
+  }
+  const saveQuotes=async(evidenceIds:string[])=>{
+    if(!run)return
+    setQuoteBusy(true);setQuoteError('')
+    try{
+      const data=await call('chatlens_quote_save',{run_id:run.run_id,evidence_ids:evidenceIds})
+      setReport(previous=>previous?{...previous,selected_quotes:data.quotes||[]}:previous)
+      setQuoteOpen(false)
+    }catch(reason){setQuoteError((reason as Error).message)}finally{setQuoteBusy(false)}
+  }
+  const toggleQuote=(evidenceId:string)=>setQuoteSelection(previous=>{
+    const next=new Set(previous);next.has(evidenceId)?next.delete(evidenceId):next.add(evidenceId);return next
+  })
   const openEvidence=async(ids:string[])=>{
     if(!run)return
     try{
@@ -295,10 +370,14 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
       <div className="space-y-4">
         <section className={card}>
           <div className="flex items-center gap-2"><ChartColumn className="size-4 text-primary"/><h3 className="text-sm font-medium">分析范围</h3></div>
-          <label className="block space-y-1 text-xs text-muted-foreground"><span>群聊</span><select className="h-9 w-full rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm text-foreground" value={group} onChange={event=>{setGroup(event.target.value);resetPreview()}}>{groups.length===0&&<option value="">暂无可分析群聊</option>}{groups.map(item=><option key={item.group_id} value={item.group_id}>{item.display_name}</option>)}</select></label>
-          <div className="space-y-1 text-xs text-muted-foreground"><span>日期范围</span><DateRangePicker startTime={range.start} endTime={range.end} onChange={(start,end)=>{setRange({start,end});resetPreview()}}/></div>
+          <label className="block space-y-1 text-xs text-muted-foreground"><span>群聊</span><select className="h-9 w-full rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm text-foreground" value={group} onChange={event=>{setGroup(event.target.value);resetPreview();setScopeLabel('')}}>{groups.length===0&&<option value="">暂无可分析群聊</option>}{groups.map(item=><option key={item.group_id} value={item.group_id}>{item.display_name}</option>)}</select></label>
+          <div className="space-y-1">
+            <span className="text-xs text-muted-foreground">时间范围</span>
+            <div className="grid grid-cols-3 gap-1">{([['range','自定义'],['week','按周'],['month','按月']] as const).map(([id,label])=><Button key={id} size="sm" variant={scopeMode===id?'default':'ghost'} className="rounded-full px-1 text-xs" onClick={()=>{setScopeMode(id);resetPreview();setScopeLabel('')}}>{label}</Button>)}</div>
+          </div>
+          {scopeMode==='range'?<div className="space-y-1 text-xs text-muted-foreground"><span>日期范围</span><DateRangePicker startTime={range.start} endTime={range.end} onChange={(start,end)=>{setRange({start,end});resetPreview();setScopeLabel('')}}/></div>:<label className="block space-y-1 text-xs text-muted-foreground"><span>报告周期</span><select className="h-9 w-full rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm text-foreground" value={periodKey} onChange={event=>{setPeriodKey(event.target.value);resetPreview();setScopeLabel('')}}>{periods.length===0&&<option value="">加载周期…</option>}{periods.map(item=><option key={item.key} value={item.key}>{item.label}（{timeText(item.start)} 至 {timeText(item.end)}）</option>)}</select></label>}
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4" checked={forward} onChange={event=>{setForward(event.target.checked);resetPreview()}}/>包含转发子消息</label>
-          <Button className="rounded-full w-full" disabled={busy||!group||!range.start||!range.end} onClick={()=>void requestPreview()}>{busy?<Loader size={14}/>:<ListChecks className="size-4"/>}预览覆盖范围</Button>
+          <Button className="rounded-full w-full" disabled={busy||!group||(scopeMode==='range'?!range.start||!range.end:!periodKey)} onClick={()=>void requestPreview()}>{busy?<Loader size={14}/>:<ListChecks className="size-4"/>}预览覆盖范围</Button>
           <p className="text-xs text-muted-foreground">媒体缺失或未请求会显式计入覆盖，不会被当作不重复。</p>
         </section>
         <section className={card}>
@@ -310,9 +389,9 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
         </section>
       </div>
       <div className="space-y-4 min-w-0">
-        {preview&&<PreviewView preview={preview} consent={consent} onConsent={setConsent} onStart={()=>void start()} busy={busy}/>}
+        {preview&&<PreviewView preview={preview} consent={consent} scopeLabel={scopeLabel} onConsent={setConsent} onStart={()=>void start()} busy={busy}/>}
         {run&&<RunView run={run} onCancel={()=>void cancel()} busy={busy}/>}
-        {report&&<ReportView report={report} onEvidence={ids=>void openEvidence(ids)}/>}
+        {report&&<ReportView report={report} onEvidence={ids=>void openEvidence(ids)} onQuotes={()=>void openQuotes()}/>}
         {!preview&&!run&&!report&&<section className={card}><h3 className="text-sm font-medium">选择群聊和日期范围</h3><p className="text-sm text-muted-foreground">预览会显示消息与媒体覆盖、数据类别和本机去向；确认后才开始分析。结果包含分母、部分覆盖和证据回溯。</p></section>}
         {!run&&!report&&!preview&&groups.length===0&&<section className={card}><div className="flex items-center gap-2 text-sm"><XCircle className="size-4 text-amber-500"/><span>当前归档没有可分析的群聊。</span></div></section>}
       </div>
@@ -329,6 +408,23 @@ export function AnalyticsPage({library,onConnect,onImport}:{library:any;onConnec
             {record.context_after.map(item=><p key={item.evidence_id} className="text-xs text-muted-foreground">{item.sender_pseudonym||'—'}：{item.text||'[无文本]'}</p>)}
             {record.media_refs.length>0&&<p className="text-xs text-muted-foreground">媒体：{record.media_refs.map(ref=>String(ref.status||ref.kind||'')).join('、')}</p>}
           </div>)}
+        </div>
+      </DialogContent>
+    </Dialog>
+    <Dialog open={quoteOpen} onOpenChange={open=>{if(!open)setQuoteOpen(false)}}>
+      <DialogContent className="max-w-2xl">
+        <DialogTitle>选择原文引用</DialogTitle>
+        <DialogDescription>仅从本地快照复制连续原文，不由模型改写；最多 50 条，导出默认脱敏。</DialogDescription>
+        {quoteError&&<p className="mt-3 text-sm text-red-600 dark:text-red-300">{quoteError}</p>}
+        <div className="mt-4 max-h-[55vh] space-y-2 overflow-auto">
+          {quoteCandidates.length===0?<p className="text-sm text-muted-foreground">当前分析没有可用的文本引用。</p>:quoteCandidates.map(quote=><label key={quote.evidence_id} className="flex items-start gap-2 rounded-lg border border-black/[0.06] dark:border-white/[0.08] p-2.5 cursor-pointer">
+            <input type="checkbox" className="mt-1 size-4" checked={quoteSelection.has(quote.evidence_id)} onChange={()=>toggleQuote(quote.evidence_id)}/>
+            <span className="block min-w-0 space-y-1"><span className="block text-sm whitespace-pre-wrap">{quote.text}</span><span className="block text-xs text-muted-foreground">{quote.sender_pseudonym} · {timeText(quote.sent_at)}{quote.truncated?' · 已截断':''}</span></span>
+          </label>)}
+        </div>
+        <div className="mt-4 flex items-center justify-between gap-2">
+          <Button variant="ghost" className="rounded-full" disabled={quoteBusy} onClick={()=>void saveQuotes([])}>清空</Button>
+          <div className="flex gap-2"><Button variant="outline" className="rounded-full" onClick={()=>setQuoteOpen(false)}>取消</Button><Button className="rounded-full" disabled={quoteBusy} onClick={()=>void saveQuotes([...quoteSelection])}>{quoteBusy&&<Loader size={14}/>}保存 {quoteSelection.size} 条</Button></div>
         </div>
       </DialogContent>
     </Dialog>
