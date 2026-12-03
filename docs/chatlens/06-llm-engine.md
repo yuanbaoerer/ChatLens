@@ -79,5 +79,7 @@ grounding checks.
 them and HTML renders escaped `blockquote` entries. Default export redacts quote
 text, marks it `text_redacted: true` and removes sender pseudonyms unless
 explicitly included. `redact=False` keeps the verbatim source text; this is an
-explicit user choice and is warned in export metadata. CL-16 does not add a GUI
-quote picker or model-authored quotations.
+explicit user choice and is warned in export metadata. CL-16 itself did not add
+a GUI quote picker or model-authored quotations; the desktop picker added later
+uses `chatlens_quote_candidates`/`chatlens_quote_save`, persists exact selections
+per run, and includes them as `selected_quotes` in reports and both exports.
