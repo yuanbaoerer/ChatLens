@@ -1,0 +1,189 @@
+export type ChatlensRunStatus='queued'|'running'|'succeeded'|'partial'|'failed'|'cancelled'|'interrupted'
+export type ChatlensStageStatus='pending'|'running'|'succeeded'|'failed'|'skipped'|'cancelled'|'interrupted'
+
+export interface ChatlensGroup{
+  source_id:string
+  account_scope:string
+  group_id:string
+  display_name:string
+  message_count_hint:number
+}
+
+export interface ChatlensMediaTotals{
+  eligible:number
+  readable:number
+  missing:number
+  unsupported:number
+  failed:number
+  not_requested:number
+}
+
+export interface ChatlensCoverage{
+  status:'good'|'partial'|'empty'
+  total_top_level:number
+  forward_child_count:number
+  timezone:string
+  earliest_at:string|null
+  latest_at:string|null
+  by_kind:Record<string,number>
+  media_by_kind:Record<string,Partial<ChatlensMediaTotals>>
+  media_totals:Partial<ChatlensMediaTotals>
+  media_coverage_ratio:number|null
+  flags:string[]
+  snapshot_diagnostics:string[]
+}
+
+export interface ChatlensConsent{
+  required:boolean
+  destination:string
+  network_required:boolean
+  data_categories:string[]
+  providers:string[]
+  requested_ai_stages:string[]
+  available_ai_stages:string[]
+  estimated_calls:number
+  estimated_input_tokens:number
+  warnings:string[]
+}
+
+export interface ChatlensPreview{
+  preview_id:string
+  group:ChatlensGroup
+  time_range:{start:string|null;end:string|null}
+  snapshot_id:string
+  coverage:ChatlensCoverage
+  consent:ChatlensConsent
+  created_at:string
+  expires_at:string
+}
+
+export interface ChatlensStage{
+  index:number
+  analyzer_id:string
+  version:string
+  status:ChatlensStageStatus
+  progress:number
+  progress_message:string|null
+  error_type:string|null
+  diagnostics:string[]
+}
+
+export interface ChatlensRun{
+  run_id:string
+  snapshot_id:string
+  group_id:string
+  status:ChatlensRunStatus
+  progress:number
+  current_stage:string|null
+  can_cancel:boolean
+  stages:ChatlensStage[]
+  coverage:Record<string,unknown>
+  diagnostics:string[]
+  created_at:string|null
+  started_at:string|null
+  finished_at:string|null
+}
+
+export interface ChatlensRepetitionOverall{
+  eligible_messages:number|null
+  analyzed_messages:number|null
+  coverage_ratio:number|null
+  confirmed_duplicate_messages:number|null
+  duplicate_rate:number|null
+  denominator_note:string
+}
+
+export interface ChatlensTypeMetric{
+  kind:string
+  eligible:number
+  analyzed:number
+  unresolved:number
+  coverage_ratio:number|null
+  confirmed_duplicate_occurrences:number
+  duplicate_rate:number|null
+  clusters:number
+}
+
+export interface ChatlensRepetition{
+  overall:ChatlensRepetitionOverall
+  by_type:Record<string,ChatlensTypeMetric>
+  separate_counts:Record<string,number>
+}
+
+export interface ChatlensActivity{
+  active_days:number
+  busiest_date:{date:string;count:number}|null
+  busiest_hour:{hour:number;count:number}|null
+  busiest_weekday:{weekday:number;count:number}|null
+  top_level_messages:number
+  messages_analyzed:number
+  media_messages:number
+  link_messages:number
+  reply_messages:number
+  forward_messages:number
+  forward_child_messages:number
+  first_message_at:string|null
+  last_message_at:string|null
+  timezone:string
+  top_senders:{sender:string;count:number}[]
+}
+
+export interface ChatlensSection{
+  name:string
+  status:'available'|'partial'|'unavailable'|'disabled'|'failed'
+  reason:string|null
+  error_type:string|null
+  diagnostics:string[]
+}
+
+export interface ChatlensReport{
+  report_version:string
+  run_id:string
+  snapshot_id:string
+  group_id:string
+  group_name:string|null
+  time_range:{start:string|null;end:string|null}
+  timezone:string
+  generated_at:string
+  run_status:ChatlensRunStatus
+  coverage:ChatlensCoverage
+  repetition:ChatlensRepetition
+  memes:Record<string,unknown>[]
+  media_near_candidates:Record<string,unknown>[]
+  duplicate_clusters:Record<string,Record<string,unknown>[]>
+  semantic_updates:Record<string,unknown>[]
+  semantic_conflicts:Record<string,unknown>[]
+  uncertain_items:Record<string,Record<string,unknown>[]>
+  activity:ChatlensActivity|null
+  topics:Record<string,unknown>|null
+  narrative:Record<string,unknown>|null
+  sections:Record<string,ChatlensSection>
+  diagnostics:string[]
+  limitations:string[]
+}
+
+export interface ChatlensEvidenceContext{
+  evidence_id:string
+  sent_at:string|null
+  sender_pseudonym:string|null
+  kind:string
+  text:string|null
+}
+
+export interface ChatlensEvidenceRecord{
+  evidence_id:string
+  found:boolean
+  record_type:string
+  parent_message_id:string|null
+  sent_at:string|null
+  sender_pseudonym:string|null
+  kind:string
+  text:string|null
+  media_refs:Record<string,unknown>[]
+  link_meta:Record<string,unknown>|null
+  reply_to:Record<string,unknown>|null
+  local_locator:Record<string,unknown>|null
+  context_before:ChatlensEvidenceContext[]
+  context_after:ChatlensEvidenceContext[]
+  redacted:boolean
+}

@@ -124,6 +124,8 @@ class Service:
         self._startup_reconnect_result = None
         self._updating=False
         self._closed=False
+        self._chatlens_bridge=None
+        self._chatlens_lock=threading.Lock()
         self._maintenance=False
         self._cache_readers=0
         self._storage_timer=None
@@ -1471,7 +1473,25 @@ class Service:
                     raise ValueError('教程显示记录未能保存，请检查软件数据目录的写入权限。') from None
             return {'seen':target[kind]==TUTORIAL_REVISION}
 
+    def _chatlens_library(self):
+        with self.lock:
+            if self._closed:
+                return None
+            return dict(self.library) if isinstance(self.library, dict) else None
+
+    def _chatlens(self):
+        with self._chatlens_lock:
+            if self._chatlens_bridge is None:
+                from analytics.bridge import AnalyticsBridge
+                self._chatlens_bridge = AnalyticsBridge(self._chatlens_library, self.root/'chatlens')
+            return self._chatlens_bridge
+
+    def chatlens(self, action, payload):
+        return self._chatlens().dispatch(action, payload)
+
     def call(self, action, payload):
+        if isinstance(action, str) and action.startswith('chatlens_'):
+            return self.chatlens(action, payload)
         handlers={'state':self.state, 'demo':self.demo, 'return_from_demo':self.return_from_demo,'detect':self.detect,
                   'task_session_progress':lambda:self.task_session_progress(payload),
                   'startup_reconnect':self.startup_reconnect, 'reconnect':self.reconnect,'logout':self.logout,
@@ -1510,6 +1530,7 @@ class Service:
             if self._closed:
                 return
             self._closed=True
+            bridge, self._chatlens_bridge = self._chatlens_bridge, None
             if self._storage_timer is not None:
                 self._storage_timer.cancel()
                 self._storage_timer = None
@@ -1517,3 +1538,5 @@ class Service:
             for event in self.events.values(): event.set()
             self.pool.shutdown(wait=False,cancel_futures=True)
             self.save()
+        if bridge is not None:
+            bridge.close()
