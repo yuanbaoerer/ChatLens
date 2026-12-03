@@ -4,15 +4,24 @@ Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logi
 
 ## Current progress snapshot (2026-12-03)
 
-- Implementation: CL-00..CL-18 and fork release-identity isolation are merged on `main`; GUI bridge registration and the React analytics page merged in [PR #28](https://github.com/yuanbaoerer/ChatLens/pull/28) (`3268ce2`, feature commit `4e5b72a`); quote and period pickers merged in [PR #29](https://github.com/yuanbaoerer/ChatLens/pull/29) (`fe49238`, feature commit `9ccc5ec`); retention controls and report export UX merged in [PR #30](https://github.com/yuanbaoerer/ChatLens/pull/30) (`3847a58`, feature commit `d21b312`); scheduled retention policy editing merged in [PR #31](https://github.com/yuanbaoerer/ChatLens/pull/31) (`be2091d`, feature commit `d62012a`). No other PRs are open.
-- Automated verification: 333 Analytics tests and 8 Moect baseline tests pass in WSL and on the Windows `windows-latest` runner ([retention run 47017410777](https://github.com/yuanbaoerer/ChatLens/actions/runs/47017410777)); frontend build, self-checks, package build and release-identity checks pass.
-- GUI bridge merged in [PR #28](https://github.com/yuanbaoerer/ChatLens/pull/28): 339 Analytics tests pass in WSL (1 Windows-only skip), 8 Moect baseline tests pass, the frontend TypeScript/Vite build passes, and the Windows `windows-latest` runner passes ([run 47025575616](https://github.com/yuanbaoerer/ChatLens/actions/runs/47025575616)). The native WebView2/WeChat desktop demo remains pending.
-- Quote/period pickers merged in [PR #29](https://github.com/yuanbaoerer/ChatLens/pull/29): 341 Analytics tests pass in WSL (1 Windows-only skip), 8 Moect baseline tests pass, the frontend TypeScript/Vite build passes, and the Windows `windows-latest` runner passes ([run 47031861163](https://github.com/yuanbaoerer/ChatLens/actions/runs/47031861163)). Exact quote selections persist per run and appear in reports/exports; week/month periods reuse the existing consent preview. The native desktop demo remains pending.
-- Retention/export UX merged in [PR #30](https://github.com/yuanbaoerer/ChatLens/pull/30): 344 Analytics tests pass in WSL (1 Windows-only skip), 8 Moect baseline tests pass, the frontend TypeScript/Vite build passes, and the Windows `windows-latest` runner passes ([run 47066436044](https://github.com/yuanbaoerer/ChatLens/actions/runs/47066436044)). Retention settings persist and apply on the next service start; export save writes only to the configured export directory and shows redaction scope before writing. The native desktop demo remains pending.
-- Scheduled retention merged in [PR #31](https://github.com/yuanbaoerer/ChatLens/pull/31): schedule interval, last purge and next purge persist beside the policy; a daemon timer applies policy at the interval and reschedules after manual/scheduled purges. 344 Analytics tests pass in WSL (1 Windows-only skip), 8 Moect baseline tests pass, the frontend TypeScript/Vite build passes, and the Windows `windows-latest` runner passes ([run 47096887284](https://github.com/yuanbaoerer/ChatLens/actions/runs/47096887284)). The native desktop demo remains pending.
-- Remaining release gates (manual/native Windows): interactive WebView2 demo, authorized WeChat 4.x/media integration, side-by-side installer install/uninstall and shared `%LOCALAPPDATA%\Moect` app-data compatibility, real installer signing, Windows ACL/DPAPI credential storage.
-- Retention settings (`RetentionPolicy`, startup/post-run/explicit purge) merged in [PR #27](https://github.com/yuanbaoerer/ChatLens/pull/27) (`6bd8f91`, feature commit `4c2521d`); desktop policy controls and explicit purge merged in [PR #30](https://github.com/yuanbaoerer/ChatLens/pull/30); scheduled purge editing merged in [PR #31](https://github.com/yuanbaoerer/ChatLens/pull/31).
-- Remaining non-release work: authorized labeled holdout and live TypeSafe/OpenCode evaluation; native Windows desktop demo of the new analytics page.
+Implementation is code-complete for the planned Analytics/GUI scope. `main` is `e3aff77`; no PRs are open.
+
+| Scope | Status | Evidence |
+|---|---|---|
+| CL-00..CL-18 Analytics core | Merged | Implementation table below |
+| Fork release-identity isolation | Merged [PR #26](https://github.com/yuanbaoerer/ChatLens/pull/26) | CI + package checks |
+| Desktop bridge and analytics page | Merged [PR #28](https://github.com/yuanbaoerer/ChatLens/pull/28) (`3268ce2`) | 339 Analytics tests; Windows [run 47025575616](https://github.com/yuanbaoerer/ChatLens/actions/runs/47025575616) |
+| Quote and period pickers | Merged [PR #29](https://github.com/yuanbaoerer/ChatLens/pull/29) (`fe49238`) | 341 Analytics tests; Windows [run 47031861163](https://github.com/yuanbaoerer/ChatLens/actions/runs/47031861163) |
+| Retention controls and export UX | Merged [PR #30](https://github.com/yuanbaoerer/ChatLens/pull/30) (`3847a58`) | 344 Analytics tests; Windows [run 47066436044](https://github.com/yuanbaoerer/ChatLens/actions/runs/47066436044) |
+| Scheduled retention editing | Merged [PR #31](https://github.com/yuanbaoerer/ChatLens/pull/31) (`be2091d`) | 344 Analytics tests; Windows [run 47097533374](https://github.com/yuanbaoerer/ChatLens/actions/runs/47097533374) |
+| Native Windows manual acceptance | **Pending** | [windows-acceptance.md](windows-acceptance.md) |
+| Authorized holdout and live provider evaluation | **Pending** | [08-evaluation.md](08-evaluation.md) |
+
+- Latest WSL verification: **344 Analytics tests** (1 Windows-only skip) and **8 Moect baseline tests**; frontend `tsc --noEmit` and Vite build pass.
+- Windows CI runs the same suite, frontend build, self-checks and package build, but it does not prove interactive WebView2/WeChat behavior.
+- Retention settings persist in `<app_data>/chatlens/retention-policy.json`; export saves only to the configured export directory.
+- Remaining work is manual acceptance and authorized live evaluation; there is no open code task in the planned scope.
+- Start the manual pass with [windows-acceptance.md](windows-acceptance.md), especially the current analytics GUI checklist.
 - Known limitations are recorded per task and in [windows-acceptance.md](windows-acceptance.md). Automated Windows CI does not complete the manual release checklist.
 
 ## Implementation status
