@@ -1,8 +1,9 @@
+import json
 import os
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from analytics.adapters import SqliteArchiveAdapter
@@ -121,6 +122,92 @@ class AnalyticsBridgeTests(unittest.TestCase):
             first_groups["groups"][0]["source_id"],
             second_groups["groups"][0]["source_id"],
         )
+
+    def test_quote_picker_persists_and_exports_selected_quotes(self):
+        _, run_id = self.start_run()
+        self.assertEqual(self.wait_for_run(run_id)["status"], "succeeded")
+
+        candidates = self.bridge.dispatch(
+            "chatlens_quote_candidates",
+            {"run_id": run_id, "limit": 10},
+        )
+        self.assertTrue(candidates["quotes"])
+        quote = candidates["quotes"][0]
+        self.assertTrue(quote["text"])
+        self.assertEqual(quote["kind"], "text")
+
+        saved = self.bridge.dispatch(
+            "chatlens_quote_save",
+            {"run_id": run_id, "evidence_ids": [quote["evidence_id"]]},
+        )
+        self.assertEqual(saved["evidence_ids"], [quote["evidence_id"]])
+        self.assertEqual(saved["quotes"][0]["text"], quote["text"])
+
+        report = self.bridge.dispatch("chatlens_report", {"run_id": run_id})
+        self.assertEqual(report["selected_quotes"], saved["quotes"])
+
+        exported = self.bridge.dispatch(
+            "chatlens_export_report",
+            {"run_id": run_id, "format": "json"},
+        )
+        payload = json.loads(exported["content"])
+        self.assertEqual(
+            payload["selected_quotes"][0]["text"],
+            " ".join(quote["text"].split()),
+        )
+        self.assertNotIn("sender_pseudonym", payload["selected_quotes"][0])
+        self.assertIn("text_redacted", payload["selected_quotes"][0])
+
+        cleared = self.bridge.dispatch(
+            "chatlens_quote_save",
+            {"run_id": run_id, "evidence_ids": []},
+        )
+        self.assertEqual(cleared["quotes"], [])
+        self.assertEqual(
+            self.bridge.dispatch("chatlens_report", {"run_id": run_id})["selected_quotes"],
+            [],
+        )
+        with self.assertRaisesRegex(WorkflowError, "unique, non-placeholder"):
+            self.bridge.dispatch(
+                "chatlens_quote_save",
+                {"run_id": run_id, "evidence_ids": ["missing-evidence"]},
+            )
+
+    def test_period_actions_preview_an_explicit_week(self):
+        start = datetime.fromtimestamp(STAMP, timezone.utc) - timedelta(days=30)
+        end = start + timedelta(days=40)
+        listed = self.bridge.dispatch(
+            "chatlens_periods",
+            {
+                "kind": "week",
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "timezone_name": "Asia/Shanghai",
+                "utc_offset_minutes": 480,
+                "limit": 20,
+            },
+        )["periods"]
+        self.assertTrue(listed)
+        instant = datetime.fromtimestamp(STAMP, timezone.utc)
+        period = next(
+            item
+            for item in listed
+            if datetime.fromisoformat(item["time_range"]["start"]) <= instant
+            < datetime.fromisoformat(item["time_range"]["end"])
+        )
+        preview = self.bridge.dispatch(
+            "chatlens_period_preview",
+            {
+                "group_id": GROUP,
+                "kind": "week",
+                "anchor": period["start"],
+                "timezone_name": "Asia/Shanghai",
+                "utc_offset_minutes": 480,
+            },
+        )
+        self.assertEqual(preview["period"]["key"], period["key"])
+        self.assertTrue(preview["preview"]["preview_id"])
+        self.assertGreater(preview["preview"]["coverage"]["total_top_level"], 0)
 
     def test_demo_and_missing_library_fail_closed(self):
         bridge = AnalyticsBridge(lambda: {"demo": True}, self.root / "demo-workspace")

@@ -344,6 +344,7 @@ class AnalysisReport:
     sections: Mapping[str, SectionStatus]
     diagnostics: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
+    selected_quotes: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "time_range", _freeze_mapping(self.time_range))
@@ -391,6 +392,11 @@ class AnalysisReport:
         object.__setattr__(self, "sections", MappingProxyType(dict(self.sections)))
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
         object.__setattr__(self, "limitations", tuple(self.limitations))
+        object.__setattr__(
+            self,
+            "selected_quotes",
+            tuple(_freeze_mapping(item) for item in self.selected_quotes),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -426,6 +432,7 @@ class AnalysisReport:
             "sections": {key: value.to_dict() for key, value in self.sections.items()},
             "diagnostics": list(self.diagnostics),
             "limitations": list(self.limitations),
+            "selected_quotes": [dict(item) for item in self.selected_quotes],
         }
 
 

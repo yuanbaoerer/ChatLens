@@ -136,6 +136,31 @@ export interface ChatlensSection{
   diagnostics:string[]
 }
 
+export interface ChatlensQuote{
+  evidence_id:string
+  text:string
+  sender_pseudonym:string
+  sent_at:string
+  kind:string
+  truncated:boolean
+}
+
+export interface ChatlensPeriod{
+  kind:'week'|'month'
+  start:string
+  end:string
+  time_range:{start:string;end:string}
+  timezone:string
+  utc_offset_minutes:number|null
+  label:string
+  key:string
+}
+
+export interface ChatlensPeriodPreview{
+  period:ChatlensPeriod
+  preview:ChatlensPreview
+}
+
 export interface ChatlensReport{
   report_version:string
   run_id:string
@@ -160,6 +185,7 @@ export interface ChatlensReport{
   sections:Record<string,ChatlensSection>
   diagnostics:string[]
   limitations:string[]
+  selected_quotes:ChatlensQuote[]
 }
 
 export interface ChatlensEvidenceContext{
