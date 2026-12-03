@@ -1106,6 +1106,7 @@ class WorkflowService:
         target = Path(directory).expanduser()
         if not target.is_absolute():
             raise ValueError("export directory must be absolute")
+        target = target.resolve()
         target.mkdir(parents=True, exist_ok=True)
         if not target.is_dir():
             raise ValueError("export directory must be a directory")
