@@ -5,9 +5,9 @@ Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logi
 ## Current progress snapshot (2026-12-03)
 
 - Implementation: CL-00..CL-18 and fork release-identity isolation are merged on `main`; no open PRs.
-- Automated verification: 333 Analytics tests and 8 Moect baseline tests pass in WSL; the merged `main` Windows CI last passed 326 + 8 tests, frontend build, source/frozen self-checks, PyInstaller package build and release-identity checks ([run 46886687938](https://github.com/yuanbaoerer/ChatLens/actions/runs/46886687938)). Retention branch Windows CI is pending.
+- Automated verification: 333 Analytics tests and 8 Moect baseline tests pass in WSL and on the Windows `windows-latest` runner ([retention run 47017410777](https://github.com/yuanbaoerer/ChatLens/actions/runs/47017410777)); frontend build, self-checks, package build and release-identity checks pass.
 - Remaining release gates (manual/native Windows): interactive WebView2 demo, authorized WeChat 4.x/media integration, side-by-side installer install/uninstall and shared `%LOCALAPPDATA%\Moect` app-data compatibility, real installer signing, Windows ACL/DPAPI credential storage.
-- Retention settings (`RetentionPolicy`, startup/post-run/explicit purge) are implemented on branch `feat/retention-settings`. GUI retention controls remain pending.
+- Retention settings (`RetentionPolicy`, startup/post-run/explicit purge) are implemented on branch `feat/retention-settings` ([PR #27](https://github.com/yuanbaoerer/ChatLens/pull/27)). GUI retention controls remain pending.
 - Remaining non-release work: authorized labeled holdout and live TypeSafe/OpenCode evaluation; GUI bridge registration/desktop analytics controls (protected `core`/`frontend` files); GUI quote and period pickers.
 - Known limitations are recorded per task and in [windows-acceptance.md](windows-acceptance.md). Automated Windows CI does not complete the manual release checklist.
 
