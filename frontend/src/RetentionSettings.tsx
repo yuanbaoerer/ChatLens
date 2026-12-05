@@ -15,7 +15,7 @@ function timeText(value:string|null){
   return Number.isNaN(date.getTime())?'—':date.toLocaleString('zh-CN',{hour12:false})
 }
 
-export function RetentionSettings(){
+export function RetentionSettings({demo=false}:{demo?:boolean}){
   const [status,setStatus]=useState<ChatlensRetentionStatus|null>(null)
   const [useAge,setUseAge]=useState(false)
   const [age,setAge]=useState('90')
@@ -39,10 +39,11 @@ export function RetentionSettings(){
   }
 
   useEffect(()=>{
+    if(demo){setStatus(null);setMessage('');setError('');return}
     let cancelled=false
     void call('chatlens_retention_status').then(data=>{if(!cancelled)apply(data)}).catch(reason=>{if(!cancelled)setError((reason as Error).message)})
     return()=>{cancelled=true}
-  },[])
+  },[demo])
 
   const save=async()=>{
     const maxAge=useAge?numberValue(age):null
@@ -70,6 +71,11 @@ export function RetentionSettings(){
       setMessage(result.deleted>0?`已删除 ${result.deleted} 次历史运行，保留 ${result.kept} 次。`:'没有超出当前策略的运行需要删除。')
     }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
+
+  if(demo)return <section className="settings-card">
+    <header className="settings-card-heading"><h3><Database/>分析数据保留</h3></header>
+    <p className="text-sm text-muted-foreground">演示模式不会创建分析工作区。连接微信或打开已有备份后，可在这里配置本地分析数据的自动清理策略。</p>
+  </section>
 
   return <section className="settings-card">
     <header className="settings-card-heading"><h3><Database/>分析数据保留</h3></header>

@@ -199,7 +199,7 @@ export interface ChatlensEvidenceContext{
 export interface ChatlensEvidenceRecord{
   evidence_id:string
   found:boolean
-  record_type:string
+  record_type:string|null
   parent_message_id:string|null
   sent_at:string|null
   sender_pseudonym:string|null

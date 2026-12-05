@@ -328,6 +328,14 @@ class AnalyticsBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "请先连接"):
             missing.dispatch("chatlens_groups")
 
+    def test_demo_retention_fails_without_creating_workspace(self):
+        workspace = self.root / "demo-retention-workspace"
+        bridge = AnalyticsBridge(lambda: {"demo": True}, workspace)
+        self.addCleanup(bridge.close)
+        with self.assertRaisesRegex(WorkflowError, "演示归档"):
+            bridge.dispatch("chatlens_retention_status")
+        self.assertFalse(workspace.exists())
+
     def test_unknown_action_and_closed_bridge(self):
         with self.assertRaisesRegex(WorkflowError, "unsupported action"):
             self.bridge.dispatch("groups")
@@ -348,3 +356,6 @@ class AnalyticsBridgeTests(unittest.TestCase):
         self.assertEqual([group["group_id"] for group in groups["groups"]], [GROUP])
         with self.assertRaisesRegex(WorkflowError, "unsupported action"):
             service.call("chatlens_unknown", {})
+        service.shutdown()
+        with self.assertRaisesRegex(ValueError, "正在关闭"):
+            service.call("chatlens_retention_status", {})

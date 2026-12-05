@@ -1485,6 +1485,8 @@ class Service:
 
     def _chatlens(self):
         with self._chatlens_lock:
+            if self._closed:
+                raise ValueError('应用正在关闭，无法执行群聊分析操作')
             if self._chatlens_bridge is None:
                 from analytics.bridge import AnalyticsBridge
                 self._chatlens_bridge = AnalyticsBridge(
@@ -1538,7 +1540,6 @@ class Service:
             if self._closed:
                 return
             self._closed=True
-            bridge, self._chatlens_bridge = self._chatlens_bridge, None
             if self._storage_timer is not None:
                 self._storage_timer.cancel()
                 self._storage_timer = None
@@ -1546,5 +1547,7 @@ class Service:
             for event in self.events.values(): event.set()
             self.pool.shutdown(wait=False,cancel_futures=True)
             self.save()
+        with self._chatlens_lock:
+            bridge, self._chatlens_bridge = self._chatlens_bridge, None
         if bridge is not None:
             bridge.close()

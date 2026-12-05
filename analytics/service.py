@@ -40,7 +40,7 @@ from analytics.periods import (
     list_periods,
     period_for,
 )
-from analytics.privacy import ensure_private_file
+from analytics.privacy import ensure_private_directory, ensure_private_file, redact_text
 from analytics.providers.decision import DecisionPolicy, DecisionProvider
 from analytics.providers.generation import GenerationProvider
 from analytics.reporting.export import (
@@ -102,21 +102,25 @@ def _bounded_int(name: str, value: Any, minimum: int, maximum: int) -> int:
 def _text_evidence_ids(snapshot: Snapshot, limit: int) -> Iterator[str]:
     """Yield at most ``limit`` text evidence IDs in snapshot order."""
     emitted = 0
-    stack = [
-        (message.message_id, message.kind, message.text, message.forward_children)
-        for message in reversed(snapshot.messages)
-    ]
-    while stack and emitted < limit:
-        evidence_id, kind, text, children = stack.pop()
-        if kind == "text" and isinstance(text, str) and text.strip():
-            yield evidence_id
-            emitted += 1
-        for child in reversed(children):
-            stack.append((child.child_id, child.kind, child.text, child.forward_children))
+    for message in snapshot.messages:
+        if emitted >= limit:
+            break
+        stack = [(
+            message.message_id,
+            message.kind,
+            message.text,
+            message.forward_children,
+        )]
+        while stack and emitted < limit:
+            evidence_id, kind, text, children = stack.pop()
+            if kind == "text" and isinstance(text, str) and text.strip():
+                yield evidence_id
+                emitted += 1
+            for child in reversed(children):
+                stack.append((child.child_id, child.kind, child.text, child.forward_children))
 
 
-def _unique_export_path(target: Path, report: AnalysisReport, format: str) -> Path:
-    name = report.group_name or report.group_id or "report"
+def _unique_export_path(target: Path, name: str, format: str) -> Path:
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
     safe = safe.strip("._-")[:60] or "report"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -927,7 +931,7 @@ class WorkflowService:
         if not quotes:
             path.unlink(missing_ok=True)
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(path.parent, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(
             json.dumps(
@@ -1123,7 +1127,10 @@ class WorkflowService:
             if format == "html"
             else export_report_json(report, selected)
         )
-        path = _unique_export_path(target, report, format)
+        name = report.group_name or report.group_id or "report"
+        if selected.redact:
+            name = redact_text(name, max_chars=120, terms=selected.redact_terms)
+        path = _unique_export_path(target, name, format)
         path.write_text(content, encoding="utf-8")
         return {
             "run_id": run_id,

@@ -54,7 +54,14 @@ def _redact_quotes(quotes: Any, selected: ExportOptions) -> None:
             terms=selected.redact_terms,
         )
         quote["text_redacted"] = quote["text"] != original
-        if not selected.include_member_pseudonyms:
+
+
+def _strip_member_pseudonyms(quotes: Any, selected: ExportOptions) -> None:
+    """Apply the member-pseudonym policy independently of text redaction."""
+    if selected.include_member_pseudonyms or not isinstance(quotes, (list, tuple)):
+        return
+    for quote in quotes:
+        if isinstance(quote, dict):
             quote.pop("sender_pseudonym", None)
 
 
@@ -187,6 +194,7 @@ def sanitize_report_for_export(
                 if isinstance(media_cluster, dict):
                     media_cluster["thumbnail_relative_path"] = None
 
+    narrative = payload.get("narrative")
     if selected.redact:
         if not selected.include_canonical_urls:
             clusters = payload.get("duplicate_clusters", {})
@@ -195,7 +203,6 @@ def sanitize_report_for_export(
                     if isinstance(link, dict):
                         link["canonical_url"] = "[链接]"
                         link["host"] = "[域名]"
-        narrative = payload.get("narrative")
         if isinstance(narrative, dict):
             for key in ("objective", "roast"):
                 if isinstance(narrative.get(key), str):
@@ -231,6 +238,9 @@ def sanitize_report_for_export(
                         max_chars=120,
                         terms=selected.redact_terms,
                     )
+    if isinstance(narrative, dict):
+        _strip_member_pseudonyms(narrative.get("quotes"), selected)
+    _strip_member_pseudonyms(payload.get("selected_quotes"), selected)
 
     payload["export_metadata"] = {
         "redacted": selected.redact,
