@@ -1,7 +1,9 @@
 """Cross-cutting CL-14 privacy, opt-in, isolation and secret tests."""
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -35,12 +37,13 @@ from tests.analytics.analysis_fakes import (
 
 
 class _Adapter:
-    def __init__(self, snapshot):
+    def __init__(self, snapshot, group_name="Synthetic"):
         self.snapshot = snapshot
+        self.group_name = group_name
         self.requests = []
 
     def list_groups(self):
-        return [GroupInfo("synthetic-source", "synthetic-account", GROUP, "Synthetic", 2)]
+        return [GroupInfo("synthetic-source", "synthetic-account", GROUP, self.group_name, 2)]
 
     def build_snapshot(self, group_id, time_range=None):
         if group_id != GROUP:
@@ -113,6 +116,26 @@ class WorkspaceIsolationTests(unittest.TestCase):
             if sidecar.exists():
                 self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
 
+    def test_quote_selection_recreates_run_directory_as_owner_only(self):
+        workflow = WorkflowService(_Adapter(self.snapshot), self.service)
+        self.addCleanup(workflow.close)
+        preview = workflow.preview(GROUP)
+        run_id = workflow.start(
+            preview.preview_id,
+            options=WorkflowOptions(consent=True),
+        )
+        workflow.analysis_service.wait(run_id, timeout=5)
+        candidates = workflow.quote_candidates(run_id, limit=1)
+        self.assertTrue(candidates)
+        shutil.rmtree(workflow.analysis_service.run_workspace(run_id))
+        workflow.save_quotes(run_id, [candidates[0].evidence_id])
+        run_dir = workflow.analysis_service.run_workspace(run_id)
+        self.assertEqual(stat.S_IMODE(run_dir.stat().st_mode), 0o700)
+        self.assertEqual(
+            stat.S_IMODE((run_dir / "selected-quotes.json").stat().st_mode),
+            0o600,
+        )
+
     def test_run_workspace_rejects_path_components(self):
         for run_id in ("..", ".", "../escape", "a/b", "a\\b", ""):
             with self.subTest(run_id=run_id):
@@ -179,6 +202,22 @@ class ConsentBindingTests(unittest.TestCase):
                 preview.preview_id,
                 options=WorkflowOptions(consent=True, ai_stages=("topics",)),
             )
+
+    def test_export_filename_uses_redacted_group_name(self):
+        adapter = _Adapter(self.snapshot, group_name="Group alice@example.com")
+        workflow = WorkflowService(adapter, self.analysis)
+        self.addCleanup(workflow.close)
+        preview = workflow.preview(GROUP)
+        run_id = workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        self.analysis.wait(run_id, timeout=10)
+        result = workflow.export_report_to(
+            run_id,
+            self.root / "exports",
+            format="json",
+        )
+        self.assertNotIn("alice@example.com", result["filename"])
+        payload = json.loads(Path(result["path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("alice@example.com", payload["group_name"])
 
     def test_same_scope_starts_and_unavailable_stage_still_rejects(self):
         options = WorkflowOptions(consent=True, ai_stages=("topics",))

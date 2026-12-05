@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -151,6 +152,51 @@ class ReportExportTests(unittest.TestCase):
         self.assertNotIn("u_alice_secret", exported_html)
         self.assertNotIn("assets/private_meme.png", exported_html)
         self.assertNotIn("secret.example.org", exported_html)
+
+    def test_unredacted_export_still_excludes_member_pseudonyms_by_default(self):
+        report = replace(
+            self._compose_report(),
+            selected_quotes=(
+                {
+                    "evidence_id": "m-1",
+                    "text": "<script>quote</script> alice@example.com",
+                    "sender_pseudonym": "u_alice_secret",
+                    "sent_at": STAMP.isoformat(),
+                    "kind": "text",
+                    "truncated": False,
+                },
+            ),
+        )
+        exported = json.loads(
+            export_report_json(report, ExportOptions(redact=False))
+        )
+        self.assertIn("member_pseudonyms", exported["export_metadata"]["excluded_data"])
+        self.assertNotIn("sender_pseudonym", exported["narrative"]["quotes"][0])
+        self.assertNotIn("sender_pseudonym", exported["selected_quotes"][0])
+        self.assertEqual(
+            exported["selected_quotes"][0]["text"],
+            "<script>quote</script> alice@example.com",
+        )
+        self.assertNotIn("text_redacted", exported["selected_quotes"][0])
+
+        exported_html = export_report_html(report, ExportOptions(redact=False))
+        self.assertIn("&lt;script&gt;quote&lt;/script&gt;", exported_html)
+        self.assertNotIn("<script>quote</script>", exported_html)
+
+        with_pseudonyms = json.loads(
+            export_report_json(
+                report,
+                ExportOptions(redact=False, include_member_pseudonyms=True),
+            )
+        )
+        self.assertEqual(
+            with_pseudonyms["narrative"]["quotes"][0]["sender_pseudonym"],
+            "u_alice_secret",
+        )
+        self.assertEqual(
+            with_pseudonyms["selected_quotes"][0]["sender_pseudonym"],
+            "u_alice_secret",
+        )
 
     def test_opt_in_toggles_and_safe_file_write(self):
         report = self._compose_report()

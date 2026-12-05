@@ -10,6 +10,7 @@ HTTP server.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from collections.abc import Callable, Mapping
@@ -29,11 +30,15 @@ SourceFactory = Callable[[Mapping[str, Any]], ChatSourceAdapter]
 RegistryFactory = Callable[[], AnalyzerRegistry]
 AnalysisFactory = Callable[..., AnalysisService]
 
+LOG = logging.getLogger(__name__)
+
 _ACTION_PREFIX = "chatlens_"
 _RETENTION_FILE = "retention-policy.json"
 _RETENTION_MIN_HOURS = 1
 _RETENTION_MAX_HOURS = 168
+_RETENTION_RETRY_SECONDS = 60
 _CONNECT_REQUIRED = "请先连接微信或打开已有备份，再运行群聊分析"
+_DEMO_UNAVAILABLE = "演示归档暂不支持群聊分析，请连接微信或打开已有备份"
 
 
 def _default_source(library: Mapping[str, Any]) -> ChatSourceAdapter:
@@ -79,6 +84,7 @@ class AnalyticsBridge:
         self._retention_policy = retention_policy
         self._retention_schedule_hours: int | None = None
         self._last_retention_purge: datetime | None = None
+        self._retention_retry_at: datetime | None = None
         self._retention_timer: threading.Timer | None = None
         self._preview_ttl_seconds = preview_ttl_seconds
         self._export_dir_provider = export_dir_provider
@@ -129,8 +135,15 @@ class AnalyticsBridge:
                 return
             self._closed = True
             self._cancel_retention_timer()
-            self._close_workflow()
-            analysis, self._analysis = self._analysis, None
+            try:
+                self._close_workflow()
+            except Exception as error:
+                LOG.warning(
+                    "chatlens workflow close failed error=%s",
+                    type(error).__name__,
+                )
+            finally:
+                analysis, self._analysis = self._analysis, None
         if analysis is not None:
             analysis.close(wait=False)
 
@@ -252,6 +265,8 @@ class AnalyticsBridge:
         now = datetime.now(timezone.utc)
         base = self._last_retention_purge or now
         due = base + timedelta(hours=self._retention_schedule_hours)
+        if self._retention_retry_at is not None and self._retention_retry_at > due:
+            due = self._retention_retry_at
         return now + timedelta(seconds=1) if due <= now else due
 
     def _retention_status(self, analysis: AnalysisService) -> dict[str, Any]:
@@ -294,10 +309,18 @@ class AnalyticsBridge:
     def _retention_timer_fired(self) -> None:
         try:
             self.run_scheduled_retention()
-        except Exception:
+        except Exception as error:
+            LOG.warning(
+                "scheduled retention purge failed error=%s",
+                type(error).__name__,
+            )
             with self._lock:
-                if not self._closed:
-                    self._schedule_retention_timer()
+                if self._closed:
+                    return
+                self._retention_retry_at = (
+                    datetime.now(timezone.utc) + timedelta(seconds=_RETENTION_RETRY_SECONDS)
+                )
+                self._schedule_retention_timer()
 
     def run_scheduled_retention(
         self,
@@ -320,6 +343,7 @@ class AnalyticsBridge:
                 self._retention_schedule_hours,
                 moment,
             )
+            self._retention_retry_at = None
             self._schedule_retention_timer()
             return {"result": result.to_dict(), "status": self._retention_status(analysis)}
 
@@ -328,6 +352,10 @@ class AnalyticsBridge:
         action: str,
         payload: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
+        # Demo browsing must not create or purge the analysis workspace.
+        library = self._library_provider()
+        if isinstance(library, Mapping) and library.get("demo"):
+            raise WorkflowError(_DEMO_UNAVAILABLE)
         analysis = self._ensure_analysis()
         if action == "chatlens_retention_status":
             return self._retention_status(analysis)
@@ -363,6 +391,7 @@ class AnalyticsBridge:
             self._write_retention_config(policy, schedule, self._last_retention_purge)
             analysis.set_retention_policy(policy)
             self._retention_schedule_hours = schedule
+            self._retention_retry_at = None
             self._schedule_retention_timer()
             return self._retention_status(analysis)
         if action == "chatlens_retention_purge":
@@ -373,6 +402,7 @@ class AnalyticsBridge:
                 self._retention_schedule_hours,
                 self._last_retention_purge,
             )
+            self._retention_retry_at = None
             self._schedule_retention_timer()
             return {"result": result.to_dict(), "status": self._retention_status(analysis)}
         raise WorkflowError("unsupported action")
@@ -380,7 +410,7 @@ class AnalyticsBridge:
     def _ensure_workflow(self) -> None:
         library = self._library()
         if library.get("demo"):
-            raise WorkflowError("演示归档暂不支持群聊分析，请连接微信或打开已有备份")
+            raise WorkflowError(_DEMO_UNAVAILABLE)
         root = library.get("root")
         if not isinstance(root, str) or not root.strip():
             raise WorkflowError(_CONNECT_REQUIRED)

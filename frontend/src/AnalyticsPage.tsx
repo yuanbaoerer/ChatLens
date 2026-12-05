@@ -229,6 +229,7 @@ export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library
   useEffect(()=>{
     let cancelled=false
     setGroups([]);setGroup('');setPreview(null);setConsent(false);setRun(null);setReport(null);setRuns([]);setError('')
+    setEvidence(null);setQuoteOpen(false);setQuoteCandidates([]);setQuoteSelection(new Set());setQuoteError('');setExportOpen(false)
     if(!library||library.demo)return
     void (async()=>{
       try{
@@ -242,7 +243,8 @@ export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library
   },[library?.root,library?.wxid,library?.demo])
 
   useEffect(()=>{
-    if(scopeMode==='range'||!library||library.demo){setPeriods([]);setPeriodKey('');return}
+    setPeriods([]);setPeriodKey('')
+    if(scopeMode==='range'||!library||library.demo)return
     let cancelled=false
     const end=new Date(Date.now()+86400000),start=new Date(end.getTime()-180*86400000)
     const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Shanghai'
@@ -259,16 +261,23 @@ export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library
 
   useEffect(()=>{
     if(!run||isTerminal(run.status))return
-    let cancelled=false
+    const activeRun=run.run_id
+    let cancelled=false,failures=0,timer=0
     const tick=async()=>{
       try{
-        const next:ChatlensRun=await call('chatlens_status',{run_id:run.run_id})
-        if(cancelled)return
+        const next:ChatlensRun=await call('chatlens_status',{run_id:activeRun})
+        if(cancelled||next.run_id!==activeRun)return
+        failures=0
         setRun(next)
         if(isTerminal(next.status))window.clearInterval(timer)
-      }catch(reason){if(!cancelled)setError((reason as Error).message)}
+      }catch(reason){
+        if(cancelled)return
+        failures+=1
+        setError((reason as Error).message)
+        if(failures>=5)window.clearInterval(timer)
+      }
     }
-    const timer=window.setInterval(()=>void tick(),1200)
+    timer=window.setInterval(()=>void tick(),1200)
     void tick()
     return()=>{cancelled=true;window.clearInterval(timer)}
   },[run?.run_id])
@@ -301,7 +310,7 @@ export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library
         setPreview(data);setScopeLabel('')
       }else{
         const period=periods.find(item=>item.key===periodKey)
-        if(!period)throw new Error('请选择报告周期')
+        if(!period||period.kind!==scopeMode)throw new Error('请选择报告周期')
         const data:ChatlensPeriodPreview=await call('chatlens_period_preview',{
           group_id:group,kind:scopeMode,anchor:period.start,
           timezone_name:period.timezone,utc_offset_minutes:period.utc_offset_minutes,options,
@@ -344,6 +353,7 @@ export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library
   }
   const saveQuotes=async(evidenceIds:string[])=>{
     if(!run)return
+    if(evidenceIds.length>50){setQuoteError('最多选择 50 条引用');return}
     setQuoteBusy(true);setQuoteError('')
     try{
       const data=await call('chatlens_quote_save',{run_id:run.run_id,evidence_ids:evidenceIds})
@@ -352,7 +362,10 @@ export function AnalyticsPage({library,onConnect,onImport,onOpenOutput}:{library
     }catch(reason){setQuoteError((reason as Error).message)}finally{setQuoteBusy(false)}
   }
   const toggleQuote=(evidenceId:string)=>setQuoteSelection(previous=>{
-    const next=new Set(previous);next.has(evidenceId)?next.delete(evidenceId):next.add(evidenceId);return next
+    const next=new Set(previous)
+    if(next.has(evidenceId))next.delete(evidenceId)
+    else if(next.size<50)next.add(evidenceId)
+    return next
   })
   const openEvidence=async(ids:string[])=>{
     if(!run)return
