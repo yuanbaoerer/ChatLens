@@ -2,9 +2,9 @@
 
 Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logical task IDs, not assumed GitHub issue numbers.
 
-## Current progress snapshot (2026-12-05)
+## Current progress snapshot (2026-12-06)
 
-Implementation is code-complete for the planned Analytics/GUI scope. `main` is `af53676`; no PRs are open.
+Implementation on `feat/chatlens-ai-banter-poster` extends CL-00..CL-18 with desktop Jev/LLM provider wiring, `chatrecord` whole-bundle deduplication, high-frequency repeater ranking + 4-style grounded banter, local PNG summary poster export, and custom Moect UI alignment.
 
 | Scope | Status | Evidence |
 |---|---|---|
@@ -15,16 +15,14 @@ Implementation is code-complete for the planned Analytics/GUI scope. `main` is `
 | Retention controls and export UX | Merged [PR #30](https://github.com/yuanbaoerer/ChatLens/pull/30) (`3847a58`) | 344 Analytics tests; Windows [run 47066436044](https://github.com/yuanbaoerer/ChatLens/actions/runs/47066436044) |
 | Scheduled retention editing | Merged [PR #31](https://github.com/yuanbaoerer/ChatLens/pull/31) (`be2091d`) | 344 Analytics tests; Windows [run 47097533374](https://github.com/yuanbaoerer/ChatLens/actions/runs/47097533374) |
 | Review hardening | Merged [PR #32](https://github.com/yuanbaoerer/ChatLens/pull/32) (`af53676`, feature commit `5e42e38`) | 348 Analytics tests; Windows [run 47475048037](https://github.com/yuanbaoerer/ChatLens/actions/runs/47475048037) |
+| CL-19 AI wiring, `chatrecord` dedup, repeaters/banter, PNG poster & Moect UI | **Merged into local `main`** (`feat/chatlens-ai-banter-poster`) | 363 Analytics tests (1 skipped on Linux/WSL); 8 Moect tests; `tsc --noEmit` & Vite build |
 | Native Windows manual acceptance | **Pending** | [windows-acceptance.md](windows-acceptance.md) |
 | Authorized holdout and live provider evaluation | **Pending** | [08-evaluation.md](08-evaluation.md) |
 
-- Latest WSL verification: **348 Analytics tests** (1 Windows-only skip) and **8 Moect baseline tests**; frontend `tsc --noEmit` and Vite build pass.
-- Windows CI runs the same suite, frontend build, self-checks and package build, but it does not prove interactive WebView2/WeChat behavior.
-- Retention settings persist in `<app_data>/chatlens/retention-policy.json`; export saves only to the configured export directory.
-- Review hardening in [PR #32](https://github.com/yuanbaoerer/ChatLens/pull/32) fixed unredacted-export pseudonym leakage, raw identifiers in export filenames, quote-directory permissions, demo-mode retention workspace creation, scheduled-purge retry backoff, bridge/service shutdown ordering and GUI period/polling/quote state races.
-- Remaining work is manual acceptance and authorized live evaluation; there is no open code task in the planned scope.
-- Start the manual pass with [windows-acceptance.md](windows-acceptance.md), especially the current analytics GUI checklist.
-- Known limitations are recorded per task and in [windows-acceptance.md](windows-acceptance.md). Automated Windows CI does not complete the manual release checklist.
+- Latest WSL verification: **363 Analytics tests** (1 Windows-only skip) and **8 Moect baseline tests**; frontend `tsc --noEmit` and Vite build pass.
+- Desktop AI configuration persists non-secret `generation` (LLM) and `decision` (Jev) settings in `<app_data>/chatlens/providers.json` (`0600` POSIX; Windows DPAPI encrypted blobs / non-Windows session-only memory + env vars).
+- Retention settings persist in `<app_data>/chatlens/retention-policy.json`; export (`png`, `html`, `json`) saves only to the configured export directory.
+- Native Windows WebView2 interactive UI, DPAPI real key round-trip, live WeChat 4.x database/media coverage, and live LLM/Jev endpoint acceptance remain pending.
 
 ## Implementation status
 

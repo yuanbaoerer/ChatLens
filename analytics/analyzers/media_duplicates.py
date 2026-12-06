@@ -138,6 +138,8 @@ class _Occurrence:
     dimensions: tuple[int, int] | None
     frame_count: int | None
     is_animated: bool | None
+    top_evidence_id: str
+    top_sender: str
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,8 @@ class _Owner:
     kind: str
     refs: tuple[MediaRef, ...]
     children: tuple[ForwardChild, ...]
+    top_evidence_id: str
+    top_sender: str
 
 
 @dataclass(frozen=True)
@@ -342,6 +346,8 @@ def _iter_media(snapshot: Snapshot) -> tuple[list[_Owner], int]:
             kind=message.kind,
             refs=message.media_refs,
             children=message.forward_children,
+            top_evidence_id=message.message_id,
+            top_sender=message.sender_pseudonym,
         )
         for message in reversed(snapshot.messages)
     ]
@@ -358,6 +364,8 @@ def _iter_media(snapshot: Snapshot) -> tuple[list[_Owner], int]:
                 kind=child.kind,
                 refs=child.media_refs,
                 children=child.forward_children,
+                top_evidence_id=owner.top_evidence_id,
+                top_sender=owner.top_sender,
             ))
     return owners, total_refs
 
@@ -366,7 +374,7 @@ class MediaDuplicateAnalyzer(Analyzer):
     """Exact and near duplicate detection for local image, GIF and sticker bytes."""
 
     analyzer_id = "media.duplicates"
-    version = "1"
+    version = "2"
     supported_message_types = frozenset()
     estimated_workload = 4
 
@@ -477,6 +485,8 @@ class MediaDuplicateAnalyzer(Analyzer):
                     dimensions=ref.dimensions,
                     frame_count=ref.frame_count,
                     is_animated=ref.is_animated,
+                    top_evidence_id=owner.top_evidence_id,
+                    top_sender=owner.top_sender,
                 ))
                 if readable_path is not None:
                     near_ready += 1
@@ -493,6 +503,10 @@ class MediaDuplicateAnalyzer(Analyzer):
         exact_occurrences = 0
         template_occurrences = 0
         confirmed_duplicates = 0
+        repeat_seen: set[tuple[str, str]] = set()
+        repeat_counts: dict[str, int] = {}
+        repeat_samples: dict[str, list[str]] = {}
+        repeat_top_ids: dict[str, list[str]] = {}
         for content_hash, group in sorted(groups.items()):
             if len(group) < 2:
                 continue
@@ -511,6 +525,21 @@ class MediaDuplicateAnalyzer(Analyzer):
                 exact_cluster_count += 1
                 exact_occurrences += len(group)
                 confirmed_duplicates += len(group) - 1
+                for item in group[1:]:
+                    sender = item.top_sender
+                    if not sender or sender == "system":
+                        continue
+                    dedup = (sender, item.top_evidence_id)
+                    if dedup in repeat_seen:
+                        continue
+                    repeat_seen.add(dedup)
+                    repeat_counts[sender] = repeat_counts.get(sender, 0) + 1
+                    top_bucket = repeat_top_ids.setdefault(sender, [])
+                    if len(top_bucket) < 500:
+                        top_bucket.append(item.top_evidence_id)
+                    bucket = repeat_samples.setdefault(sender, [])
+                    if item.evidence_id not in bucket and len(bucket) < 8:
+                        bucket.append(item.evidence_id)
             for item in group:
                 kind_stats = by_kind.setdefault(item.kind, _new_kind_stats())
                 key = "template_occurrences" if relation == "same_meme_template" else "exact_occurrences"
@@ -768,6 +797,18 @@ class MediaDuplicateAnalyzer(Analyzer):
             "evidence_ids_returned": min(len(sorted_evidence), config.max_evidence_ids),
             "evidence_ids_truncated": evidence_truncated,
         }
+        repeat_senders = [
+            {
+                "sender": sender,
+                "media_repeats": count,
+                "sample_evidence_ids": repeat_samples.get(sender, []),
+                "top_evidence_ids": repeat_top_ids.get(sender, []),
+            }
+            for sender, count in sorted(
+                repeat_counts.items(),
+                key=lambda item: (-item[1], item[0]),
+            )[:50]
+        ]
         output = {
             "analyzer": self.analyzer_id,
             "version": self.version,
@@ -787,6 +828,7 @@ class MediaDuplicateAnalyzer(Analyzer):
             },
             "coverage": coverage,
             "clusters": clusters,
+            "repeat_senders": repeat_senders,
             "candidates": candidates,
             "rejected": rejected,
         }

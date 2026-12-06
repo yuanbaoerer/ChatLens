@@ -23,6 +23,7 @@ from analytics.adapters.sqlite_adapter import SqliteArchiveAdapter
 from analytics.analysis_service import AnalysisService
 from analytics.analyzer import AnalyzerRegistry, default_registry
 from analytics.privacy import ensure_private_file
+from analytics.provider_config import ProviderSettingsError, ProviderSettingsStore
 from analytics.retention import RetentionPolicy
 from analytics.service import WorkflowActions, WorkflowError, WorkflowService
 
@@ -90,6 +91,7 @@ class AnalyticsBridge:
         self._export_dir_provider = export_dir_provider
         self._lock = threading.RLock()
         self._analysis: AnalysisService | None = None
+        self._provider_store: ProviderSettingsStore | None = None
         self._source: ChatSourceAdapter | None = None
         self._workflow: WorkflowService | None = None
         self._actions: WorkflowActions | None = None
@@ -117,6 +119,8 @@ class AnalyticsBridge:
                 raise WorkflowError("群聊分析已关闭")
             if action.startswith("chatlens_retention_"):
                 return self._dispatch_retention(action, payload)
+            if action.startswith("chatlens_providers_"):
+                return self._dispatch_providers(action, payload)
             self._ensure_workflow()
             actions = self._actions
             if actions is None:
@@ -407,6 +411,32 @@ class AnalyticsBridge:
             return {"result": result.to_dict(), "status": self._retention_status(analysis)}
         raise WorkflowError("unsupported action")
 
+    def _ensure_provider_store(self) -> ProviderSettingsStore:
+        if self._provider_store is None:
+            self._provider_store = ProviderSettingsStore(self._workspace)
+        return self._provider_store
+
+    def _dispatch_providers(
+        self,
+        action: str,
+        payload: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        # Demo browsing must not create or read provider settings in the workspace.
+        library = self._library_provider()
+        if isinstance(library, Mapping) and library.get("demo"):
+            raise WorkflowError(_DEMO_UNAVAILABLE)
+        store = self._ensure_provider_store()
+        if action == "chatlens_providers_status":
+            return store.public_status()
+        if action == "chatlens_providers_set":
+            try:
+                status = store.update(self._payload(payload))
+            except ProviderSettingsError as error:
+                raise WorkflowError(str(error)) from error
+            self._close_workflow()
+            return status
+        raise WorkflowError("unsupported action")
+
     def _ensure_workflow(self) -> None:
         library = self._library()
         if library.get("demo"):
@@ -424,12 +454,19 @@ class AnalyticsBridge:
 
         self._close_workflow()
         analysis = self._ensure_analysis()
+        provider_store = self._ensure_provider_store()
+        try:
+            decision_provider, generation_provider = provider_store.build_providers()
+        except ProviderSettingsError as error:
+            raise WorkflowError(str(error)) from error
         source = self._source_factory(library)
         try:
             workflow = WorkflowService(
                 source,
                 analysis,
                 preview_ttl_seconds=self._preview_ttl_seconds,
+                decision_provider=decision_provider,
+                generation_provider=generation_provider,
             )
         except BaseException:
             close = getattr(source, "close", None)

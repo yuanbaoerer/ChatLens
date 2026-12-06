@@ -28,3 +28,8 @@ Not yet verified or implemented:
 - Windows ACL/DPAPI credential storage and Windows-native log destinations; POSIX modes are not Windows ACLs.
 - Real provider payload/log inspection with authorized data, live endpoint calls, and Windows native checks.
 - GUI retention controls, explicit purge and scheduled interval editing merged in [PR #30](https://github.com/yuanbaoerer/ChatLens/pull/30)/[PR #31](https://github.com/yuanbaoerer/ChatLens/pull/31).
+
+### Desktop provider credentials and poster/report sanitization
+
+- `analytics/provider_config.py` (`ProviderSettingsStore`) persists non-secret `generation` (LLM) and `decision` (Jev) provider preferences in `<workspace>/providers.json` (`0600` on POSIX). On Windows, API keys are encrypted per-user with DPAPI (`CryptProtectData` / `CryptUnprotectData`); on non-Windows hosts without a custom secret protector, GUI-supplied API keys remain in process memory only and are never written in plaintext to disk (`session_only` persistence mode), while environment variables remain supported on all platforms. Demo archives fail closed before reading or creating workspace provider settings.
+- `sanitize_report_for_export` masks `u_<12hex>` member pseudonyms (`member_#N`) across `repeaters`, `banter`, and `narrative` when `include_member_pseudonyms=False`, and redacts text and canonical URLs by default across `png`, `html`, and `json` exports (`png` posters render only sanitized metrics, summary, active banter, top repeaters, and up to 3 redacted/unmasked selected quotes matching the active export options).

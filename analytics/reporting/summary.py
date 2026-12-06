@@ -12,9 +12,14 @@ from typing import Any
 from analytics.analyzer import Cancellation
 from analytics.models import Snapshot
 from analytics.prompts import (
+    BANTER_PROMPT_VERSION,
+    BANTER_SCHEMA,
+    BANTER_STYLES,
     CHUNK_SCHEMA,
     FACT_SCHEMA,
     STYLE_SCHEMA,
+    banter_prompt_hash,
+    build_banter_messages,
     build_chunk_messages,
     build_fact_messages,
     build_style_messages,
@@ -43,6 +48,7 @@ _QUOTE_RE = re.compile(
     r"|`[^`\n]{1,200}`"
 )
 _MAX_FACTS = 80
+_PSEUDONYM_RE = re.compile(r"\bu_[0-9a-f]{12}\b")
 
 _EN_NUMBER_UNITS = {
     "zero": 0,
@@ -350,18 +356,168 @@ def _flatten_scalar_facts(prefix: str, value: Mapping, facts: list[tuple[str, An
             _add_fact(facts, f"{prefix}.{key}", child)
 
 
-def build_facts(
-    snapshot: Snapshot,
+def extract_repeaters(
+    analyzer_outputs: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    limit: int = 20,
+) -> tuple[dict[str, Any], ...]:
+    """Aggregate bounded per-sender repeat counts across duplicate analyzers."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise SummaryInputError("limit must be an integer between 1 and 100")
+    outputs = analyzer_outputs or {}
+    by_sender: dict[str, dict[str, int]] = {}
+    short_by_sender: dict[str, int] = {}
+    samples_by_sender: dict[str, list[str]] = {}
+    total_messages_by_sender: dict[str, int] = {}
+
+    def ensure_sender(sender: Any) -> dict[str, int] | None:
+        if not isinstance(sender, str) or not sender or sender == "system":
+            return None
+        return by_sender.setdefault(
+            sender,
+            {"media": 0, "forward": 0, "link": 0, "text": 0, "semantic": 0},
+        )
+
+    def add_samples(sender: str, raw_samples: Any) -> None:
+        if not isinstance(raw_samples, Sequence) or isinstance(raw_samples, (str, bytes)):
+            return
+        bucket = samples_by_sender.setdefault(sender, [])
+        for item in raw_samples:
+            if isinstance(item, str) and item and item not in bucket and len(bucket) < 8:
+                bucket.append(item)
+
+    text_out = outputs.get("text.links.duplicates")
+    dup_forward_top_ids: set[str] = set()
+    if isinstance(text_out, Mapping):
+        for cluster in text_out.get("clusters", ()):
+            if not isinstance(cluster, Mapping) or cluster.get("content_kind") != "forward":
+                continue
+            rep_id = cluster.get("representative_evidence_id")
+            members = cluster.get("member_evidence_ids", ())
+            if isinstance(members, Sequence) and not isinstance(members, (str, bytes)):
+                for member_id in members:
+                    if isinstance(member_id, str) and member_id and member_id != rep_id:
+                        dup_forward_top_ids.add(member_id)
+
+    media_out = outputs.get("media.duplicates")
+    if isinstance(media_out, Mapping):
+        for entry in media_out.get("repeat_senders", ()):
+            if not isinstance(entry, Mapping):
+                continue
+            counts = ensure_sender(entry.get("sender"))
+            if counts is None:
+                continue
+            val = entry.get("media_repeats", 0)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                top_ids = entry.get("top_evidence_ids")
+                if (
+                    dup_forward_top_ids
+                    and isinstance(top_ids, Sequence)
+                    and not isinstance(top_ids, (str, bytes))
+                ):
+                    overlap = sum(
+                        1
+                        for tid in top_ids
+                        if isinstance(tid, str) and tid in dup_forward_top_ids
+                    )
+                    val = max(0, val - overlap)
+                counts["media"] += val
+            add_samples(entry["sender"], entry.get("sample_evidence_ids"))
+
+    if isinstance(text_out, Mapping):
+        for entry in text_out.get("repeat_senders", ()):
+            if not isinstance(entry, Mapping):
+                continue
+            counts = ensure_sender(entry.get("sender"))
+            if counts is None:
+                continue
+            for src_key, dst_key in (
+                ("forward_repeats", "forward"),
+                ("link_repeats", "link"),
+                ("text_repeats", "text"),
+            ):
+                val = entry.get(src_key, 0)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    counts[dst_key] += val
+            add_samples(entry["sender"], entry.get("sample_evidence_ids"))
+        for entry in text_out.get("short_phrase_repeat_senders", ()):
+            if not isinstance(entry, Mapping):
+                continue
+            sender = entry.get("sender")
+            if not isinstance(sender, str) or not sender or sender == "system":
+                continue
+            val = entry.get("short_phrase_repeats", 0)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                short_by_sender[sender] = short_by_sender.get(sender, 0) + val
+
+    semantic_out = outputs.get("semantic.clustering")
+    if isinstance(semantic_out, Mapping):
+        for entry in semantic_out.get("repeat_senders", ()):
+            if not isinstance(entry, Mapping):
+                continue
+            counts = ensure_sender(entry.get("sender"))
+            if counts is None:
+                continue
+            val = entry.get("semantic_repeats", 0)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                counts["semantic"] += val
+            add_samples(entry["sender"], entry.get("sample_evidence_ids"))
+
+    activity_out = outputs.get("activity.stats")
+    if isinstance(activity_out, Mapping):
+        activity_inner = activity_out.get("activity")
+        if isinstance(activity_inner, Mapping):
+            for entry in activity_inner.get("top_senders", ()):
+                if not isinstance(entry, Mapping):
+                    continue
+                sender = entry.get("sender")
+                count = entry.get("count")
+                if isinstance(sender, str) and sender and isinstance(count, int) and not isinstance(count, bool):
+                    total_messages_by_sender[sender] = count
+
+    ranked_rows: list[tuple[int, int, str, dict[str, int]]] = []
+    for sender, counts in by_sender.items():
+        repeat_count = sum(counts.values())
+        if repeat_count <= 0:
+            continue
+        ranked_rows.append((
+            repeat_count,
+            short_by_sender.get(sender, 0),
+            sender,
+            counts,
+        ))
+    ranked_rows.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+    repeaters: list[dict[str, Any]] = []
+    for rank, (repeat_count, short_repeats, sender, counts) in enumerate(ranked_rows[:limit], start=1):
+        repeaters.append({
+            "rank": rank,
+            "sender_pseudonym": sender,
+            "repeat_count": repeat_count,
+            "total_messages": total_messages_by_sender.get(sender),
+            "by_kind": dict(counts),
+            "short_phrase_repeats": short_repeats,
+            "sample_evidence_ids": list(samples_by_sender.get(sender, ())),
+        })
+    return tuple(repeaters)
+
+
+def build_facts_from_records(
+    snapshot_coverage: Mapping[str, Any],
+    *,
+    time_range_start: str | None,
+    time_range_end: str | None,
+    timezone_name: str,
+    total_messages: int,
     analyzer_outputs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], ...]:
-    """Build deterministic, numeric-only facts used to ground generated text."""
+    """Build deterministic numeric-only facts from coverage records and analyzer outputs."""
     entries: list[tuple[str, Any]] = []
-    _add_fact(entries, "total_messages", len(snapshot.messages))
-    range_start = snapshot.time_range.start.isoformat() if snapshot.time_range.start else "open"
-    range_end = snapshot.time_range.end.isoformat() if snapshot.time_range.end else "open"
+    _add_fact(entries, "total_messages", total_messages)
+    range_start = time_range_start or "open"
+    range_end = time_range_end or "open"
     _add_fact(entries, "time_range", f"{range_start}..{range_end}")
-    _add_fact(entries, "timezone", snapshot.timezone)
-    snapshot_coverage = snapshot.coverage.to_dict()
+    _add_fact(entries, "timezone", timezone_name)
     core_coverage = {
         key: snapshot_coverage[key]
         for key in ("total_top_level", "forward_child_count", "earliest_at", "latest_at")
@@ -379,6 +535,18 @@ def build_facts(
     # breakdowns so the fact cap cannot silently remove the summary's core facts.
     for analyzer_id, coverage in analyzers:
         _flatten_scalar_facts(f"{analyzer_id}.coverage", coverage, entries)
+    for rep in extract_repeaters(analyzer_outputs, limit=20):
+        rank = rep["rank"]
+        _add_fact(entries, f"repeater.{rank}.rank", rank)
+        _add_fact(entries, f"repeater.{rank}.repeat_count", rep["repeat_count"])
+        if rep["total_messages"] is not None:
+            _add_fact(entries, f"repeater.{rank}.total_messages", rep["total_messages"])
+        for kind_key in ("media", "forward", "link", "text", "semantic"):
+            val = rep["by_kind"][kind_key]
+            if val > 0:
+                _add_fact(entries, f"repeater.{rank}.{kind_key}_repeats", val)
+        if rep["short_phrase_repeats"] > 0:
+            _add_fact(entries, f"repeater.{rank}.short_phrase_repeats", rep["short_phrase_repeats"])
     for analyzer_id, coverage in analyzers:
         for key in sorted(coverage, key=str):
             child = coverage[key]
@@ -418,6 +586,21 @@ def build_facts(
             "text": f"facts_truncated = {omitted}",
         })
     return tuple(facts)
+
+
+def build_facts(
+    snapshot: Snapshot,
+    analyzer_outputs: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Build deterministic, numeric-only facts used to ground generated text."""
+    return build_facts_from_records(
+        snapshot.coverage.to_dict(),
+        time_range_start=snapshot.time_range.start.isoformat() if snapshot.time_range.start else None,
+        time_range_end=snapshot.time_range.end.isoformat() if snapshot.time_range.end else None,
+        timezone_name=snapshot.timezone,
+        total_messages=len(snapshot.messages),
+        analyzer_outputs=analyzer_outputs,
+    )
 
 
 def _allowed_numbers(facts: Sequence[Mapping[str, Any]]) -> set[Decimal]:
@@ -788,7 +971,7 @@ class SummaryComposer:
         allowed_numbers = _allowed_numbers(facts)
         allowed_dates = _allowed_dates(facts)
         items, payload_coverage = self._collect_items(snapshot)
-        duplicate_ids = self._duplicate_evidence_ids(analyzer_outputs)
+        duplicate_ids = self._duplicate_evidence_ids(analyzer_outputs, snapshot=snapshot)
         kept_items = [
             item for item in items
             if item["evidence_id"] not in duplicate_ids
@@ -1007,12 +1190,77 @@ class SummaryComposer:
         )
         return roast, response.usage, response.model_id
 
+    def render_banter(
+        self,
+        facts: Sequence[Mapping[str, Any]],
+        context_payload: Mapping[str, Any],
+        *,
+        style: str = "playful",
+        target_sender: str | None = None,
+        cancellation: Cancellation | None = None,
+    ) -> dict[str, Any]:
+        """Generate grounded multi-style banter for the group or one repeater."""
+        if style not in BANTER_STYLES:
+            raise SummaryInputError(f"unsupported banter style: {style}")
+        if target_sender is not None and (not isinstance(target_sender, str) or not target_sender.strip()):
+            raise SummaryInputError("target_sender must be a non-empty string or None")
+        if cancellation is not None:
+            cancellation.check()
+        response = self.provider.generate(GenerationRequest(
+            messages=build_banter_messages(
+                facts,
+                context_payload,
+                style=style,
+                target_sender=target_sender,
+            ),
+            response_schema=BANTER_SCHEMA,
+            max_output_tokens=self.config.style_max_output_tokens,
+            temperature=self.config.temperature,
+            metadata={
+                "stage": "banter",
+                "style": style,
+                "prompt_version": BANTER_PROMPT_VERSION,
+            },
+        ), cancellation)
+        banter_text = response.output["banter"]
+        _assert_numbers(
+            banter_text,
+            _allowed_numbers(facts),
+            "banter",
+            allowed_dates=_allowed_dates(facts),
+        )
+        allowed_pseudonyms = {target_sender} if target_sender is not None else set()
+        for token in _PSEUDONYM_RE.findall(banter_text):
+            if token not in allowed_pseudonyms:
+                raise SummaryGroundingError(
+                    "banter cited an unrequested or unknown member pseudonym"
+                )
+        target_key = f"member:{target_sender}" if target_sender is not None else "group"
+        return {
+            "key": f"{target_key}:{style}",
+            "style": style,
+            "style_label": BANTER_STYLES[style]["label"],
+            "target_type": "member" if target_sender is not None else "group",
+            "target_sender": target_sender,
+            "text": banter_text,
+            "model_id": response.model_id,
+            "prompt_version": BANTER_PROMPT_VERSION,
+            "prompt_hash": banter_prompt_hash(style),
+            "usage": {
+                "input_tokens": response.usage.input_tokens,
+                "output_tokens": response.usage.output_tokens,
+                "total_tokens": response.usage.total_tokens,
+            },
+        }
+
     @staticmethod
     def _duplicate_evidence_ids(
         analyzer_outputs: Mapping[str, Mapping[str, Any]] | None,
+        snapshot: Snapshot | None = None,
     ) -> set[str]:
         duplicate_ids: set[str] = set()
         representatives: set[str] = set()
+        duplicate_forward_parents: set[str] = set()
         for output in (analyzer_outputs or {}).values():
             for key in ("clusters", "short_phrase_clusters"):
                 clusters = output.get(key) if isinstance(output, Mapping) else None
@@ -1029,9 +1277,21 @@ class SummaryComposer:
                     members = cluster.get("member_evidence_ids", [])
                     if not isinstance(members, list):
                         continue
+                    is_forward = cluster.get("content_kind") == "forward"
                     for member in members:
                         if isinstance(member, str) and member != representative:
                             duplicate_ids.add(member)
+                            if is_forward:
+                                duplicate_forward_parents.add(member)
+        if snapshot is not None and duplicate_forward_parents:
+            for message in snapshot.messages:
+                if message.message_id not in duplicate_forward_parents:
+                    continue
+                stack = list(message.forward_children)
+                while stack:
+                    child = stack.pop()
+                    duplicate_ids.add(child.child_id)
+                    stack.extend(child.forward_children)
         return duplicate_ids - representatives
 
     def _collect_items(

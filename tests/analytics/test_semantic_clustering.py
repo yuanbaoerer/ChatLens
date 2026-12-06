@@ -457,6 +457,48 @@ class SemanticClusteringTests(unittest.TestCase):
         self.assertEqual(result.coverage["skipped_after_fatal_error"], 1)
         self.assertIn("decision_stopped:DecisionBudgetExceeded", result.diagnostics)
 
+    def test_repeat_senders_exclude_review_required_clusters(self):
+        first = self.add("alpha semantic duplicate", offset=0, sender="u_alice")
+        second = self.add("beta semantic duplicate", offset=60, sender="u_bob")
+        third = self.add("gamma review conflict", offset=120, sender="u_carol")
+        fourth = self.add("delta review conflict", offset=180, sender="u_dave")
+        provider = self.provider({
+            self.decision_key(first, second): answer(),
+            self.decision_key(third, fourth): answer(),
+            self.decision_key(third, fourth): answer(),
+        })
+        # Use second evaluation on third vs fourth with contradiction to flag review_required
+        provider2 = self.provider({
+            self.decision_key(first, second): answer(),
+            self.decision_key(third, fourth): answer(),
+        })
+        result = self.run_cluster(provider2, [
+            self.candidate(first, second, 0.99),
+            self.candidate(third, fourth, 0.98),
+        ])
+        self.assertEqual(len(result.repeat_senders), 2)
+        senders = {item["sender"]: item["semantic_repeats"] for item in result.repeat_senders}
+        self.assertEqual(senders, {"u_bob": 1, "u_dave": 1})
+
+        # Now inject contradiction within (third, fourth) via cross-cluster bridge or update inside cluster
+        fifth = self.add("epsilon semantic update", offset=240, sender="u_eve")
+        provider3 = self.provider({
+            self.decision_key(first, second): answer(),
+            self.decision_key(third, fourth): answer(),
+            self.decision_key(third, fifth): answer(
+                **{DecisionQuestion.new_material_claim: 0.95, DecisionQuestion.equivalent_claims: 0.30}
+            ),
+            self.decision_key(first, third): answer(),
+        })
+        result3 = self.run_cluster(provider3, [
+            self.candidate(first, second, 0.99),
+            self.candidate(third, fourth, 0.98),
+            self.candidate(third, fifth, 0.97),
+            self.candidate(first, third, 0.96),
+        ])
+        # Both clusters are flagged review_required due to cross_cluster_bridge, so repeat_senders is empty.
+        self.assertEqual(result3.repeat_senders, ())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,3 +55,11 @@ Clusters: exact equivalence grouped by key; approximate semantic joins checked a
 - Metrics: `confirmed_duplicate_occurrences = sum(cluster size - 1)` for review-free disjoint clusters only; review-required occurrences are reported separately. Edges, rejected/uncertain/deferred candidates and truncation counters are retained.
 - Bounds and privacy: `max_decisions` (200 provider calls), `max_clusters` (1000), `max_member_ids` (1000), `max_evidence_ids` (5000), `max_edges` (1000). Output contains evidence IDs, relation, uncalibrated probabilities, provider/model, timestamps and cluster metadata only; no raw message text. Decisions are optional: deterministic-only analysis remains usable without a provider.
 - Tests cover update/conflict vetoes, A~B~C bridge non-merge, cross-cluster bridges, star clusters, provider failure uncertainty, bounds, determinism and cancellation.
+
+## Whole-bundle `chatrecord` deduplication and per-sender repeat attribution (v2)
+
+- `media.duplicates` (`version = "2"`), `text.links.duplicates` (`version = "2"`), and `SemanticDecisionAnalyzer` (`version = "2"`):
+  - Merged forward bundles (`chatrecord`) that are non-empty and non-truncated are canonicalized by ordered normalized child digest via `_forward_bundle_signature` and grouped under `by_kind["forward"]` / `duplicate_clusters["forwards"]` (`content_kind: "forward"`).
+  - Child expansion is suppressed on duplicate forward occurrences (`skip_children_for`) so repeating one multi-item merged forward bundle counts once as a bundle duplicate instead of inflating child text/link duplicates.
+  - Per-sender confirmed repeat counts (`repeat_senders`) attribute repeats to `top_sender` (the group forwarder rather than the original quoted speaker inside `chatrecord`); `short_phrase_repeat_senders` remains tracked separately. `same_meme_template` clusters and review-required semantic clusters are excluded from `repeat_senders`.
+  - Bumping analyzer versions to `"2"` automatically invalidates older v1 deterministic stage caches.

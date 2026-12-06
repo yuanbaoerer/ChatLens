@@ -38,7 +38,7 @@ class SemanticDecisionAnalyzer(Analyzer):
     """Service analyzer wrapping CL-09 conservative semantic clustering."""
 
     analyzer_id = "semantic.clustering"
-    version = "1"
+    version = "2"
     prerequisites = ("text.embedding.retrieval",)
     supported_message_types = frozenset({"text"})
     estimated_workload = 4

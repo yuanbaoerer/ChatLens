@@ -10,7 +10,15 @@ from analytics.analysis_service import AnalysisService
 from analytics.analysis_store import RunStatus
 from analytics.analyzer import AnalysisContext, AnalyzerRegistry, Cancellation, ProgressReporter
 from analytics.analyzers.text_links import TextLinkDuplicateAnalyzer
-from analytics.models import ForwardChild, LinkMeta, Message
+from analytics.models import (
+    ForwardChild,
+    LinkMeta,
+    MediaQuality,
+    MediaRef,
+    MediaRole,
+    MediaStatus,
+    Message,
+)
 from analytics.snapshot import SnapshotBuilder
 
 STAMP = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -394,6 +402,189 @@ class TextLinkDuplicateTests(unittest.TestCase):
         self.assertEqual(stage.analyzer_id, "text.links.duplicates")
         self.assertEqual(stage.output["coverage"]["text_clusters"], 1)
         self.assertEqual(len(stage.evidence_ids), 2)
+
+    def test_chatrecord_whole_bundle_dedup_and_top_sender_attribution(self):
+        img_hash = "a" * 64
+        children = (
+            ForwardChild(
+                child_id="fwd-1/f0",
+                sender_pseudonym="u_origin_speaker",
+                sent_at=STAMP,
+                kind="text",
+                text="First long message inside the merged chat record.",
+            ),
+            ForwardChild(
+                child_id="fwd-1/f1",
+                sender_pseudonym="u_origin_speaker",
+                sent_at=STAMP + timedelta(seconds=1),
+                kind="link",
+                text="https://example.com/news?utm_source=wx",
+                link_meta=LinkMeta(url="https://example.com/news?utm_source=wx", title="News"),
+            ),
+            ForwardChild(
+                child_id="fwd-1/f2",
+                sender_pseudonym="u_origin_speaker",
+                sent_at=STAMP + timedelta(seconds=2),
+                kind="image",
+                text="[图片]",
+                media_refs=(MediaRef(
+                    media_id="fwd-1/f2:m0",
+                    kind="image",
+                    content_hash=img_hash,
+                    role=MediaRole.main,
+                    quality=MediaQuality.original,
+                    status=MediaStatus.readable,
+                ),),
+            ),
+        )
+        self.builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic@chatroom",
+            message_id="fwd-1",
+            sender_pseudonym="u_first_forwarder",
+            sent_at=STAMP + timedelta(minutes=1),
+            kind="chatrecord",
+            text="Chat record A",
+            forward_children=children,
+        ))
+        self.builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic@chatroom",
+            message_id="fwd-2",
+            sender_pseudonym="u_repeat_forwarder",
+            sent_at=STAMP + timedelta(minutes=2),
+            kind="chatrecord",
+            text="Chat record B (renamed)",
+            forward_children=tuple(
+                ForwardChild(
+                    child_id=f"fwd-2/f{idx}",
+                    sender_pseudonym="u_other_origin",
+                    sent_at=child.sent_at,
+                    kind=child.kind,
+                    text=child.text,
+                    media_refs=child.media_refs,
+                    link_meta=child.link_meta,
+                )
+                for idx, child in enumerate(children)
+            ),
+        ))
+        # Standalone short phrase repeats stay separate from informational repeat_senders.
+        self.add_text("收到", sender="u_first_forwarder")
+        self.add_text("收到", sender="u_short_repeater")
+
+        result = self.analyze()
+        output = result.output
+        coverage = output["coverage"]
+
+        self.assertEqual(coverage["forward_eligible"], 2)
+        self.assertEqual(coverage["forward_analyzed"], 2)
+        self.assertEqual(coverage["forward_clusters"], 1)
+        self.assertEqual(coverage["forward_duplicate_occurrences"], 1)
+        self.assertEqual(coverage["text_clusters"], 0)
+        self.assertEqual(coverage["link_clusters"], 0)
+        self.assertEqual(coverage["confirmed_duplicate_occurrences"], 1)
+
+        fwd_cluster, = output["clusters"]
+        self.assertEqual(fwd_cluster["content_kind"], "forward")
+        self.assertEqual(fwd_cluster["representative_evidence_id"], "fwd-1")
+        self.assertEqual(fwd_cluster["member_evidence_ids"], ["fwd-1", "fwd-2"])
+        self.assertEqual(fwd_cluster["item_count"], 3)
+
+        self.assertEqual(len(output["repeat_senders"]), 1)
+        repeater = output["repeat_senders"][0]
+        self.assertEqual(repeater["sender"], "u_repeat_forwarder")
+        self.assertEqual(repeater["forward_repeats"], 1)
+        self.assertEqual(repeater["link_repeats"], 0)
+        self.assertEqual(repeater["text_repeats"], 0)
+        self.assertEqual(repeater["sample_evidence_ids"], ["fwd-2"])
+
+        self.assertEqual(len(output["short_phrase_repeat_senders"]), 1)
+        self.assertEqual(output["short_phrase_repeat_senders"][0]["sender"], "u_short_repeater")
+        self.assertEqual(output["short_phrase_repeat_senders"][0]["short_phrase_repeats"], 1)
+
+    def test_empty_truncated_and_unresolved_chatrecords_do_not_bundle_falsely(self):
+        self.builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic@chatroom",
+            message_id="fwd-empty-1",
+            sender_pseudonym="u_a",
+            sent_at=STAMP,
+            kind="chatrecord",
+            text="Empty",
+        ))
+        self.builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic@chatroom",
+            message_id="fwd-empty-2",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=10),
+            kind="chatrecord",
+            text="Empty",
+        ))
+        self.builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic@chatroom",
+            message_id="fwd-trunc-1",
+            sender_pseudonym="u_a",
+            sent_at=STAMP + timedelta(seconds=20),
+            kind="chatrecord",
+            text="Truncated",
+            forward_truncated=True,
+            forward_children=(ForwardChild(
+                child_id="fwd-trunc-1/f0",
+                sender_pseudonym="u_orig",
+                sent_at=STAMP,
+                kind="text",
+                text="Standalone repeated informational sentence inside truncated forward.",
+            ),),
+        ))
+        self.builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic@chatroom",
+            message_id="fwd-unres-1",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=30),
+            kind="chatrecord",
+            text="Unresolved",
+            forward_children=(
+                ForwardChild(
+                    child_id="fwd-unres-1/f0",
+                    sender_pseudonym="u_orig",
+                    sent_at=STAMP,
+                    kind="text",
+                    text="Standalone repeated informational sentence inside truncated forward.",
+                ),
+                ForwardChild(
+                    child_id="fwd-unres-1/f1",
+                    sender_pseudonym="u_orig",
+                    sent_at=STAMP,
+                    kind="image",
+                    text="[图片]",
+                    media_refs=(MediaRef(
+                        media_id="fwd-unres-1/f1:m0",
+                        kind="image",
+                        status=MediaStatus.not_requested,
+                    ),),
+                ),
+            ),
+        ))
+
+        result = self.analyze()
+        fstats = result.output["coverage"]["by_kind"]["forward"]
+        self.assertEqual(fstats["empty"], 2)
+        self.assertEqual(fstats["truncated"], 1)
+        self.assertEqual(fstats["unresolved_child"], 1)
+        self.assertEqual(fstats["clusters"], 0)
+        # Resolvable text children still matched and credited to top_sender u_b!
+        self.assertEqual(result.output["coverage"]["text_clusters"], 1)
+        self.assertEqual(result.output["repeat_senders"][0]["sender"], "u_b")
+        self.assertEqual(result.output["repeat_senders"][0]["text_repeats"], 1)
 
 
 if __name__ == "__main__":

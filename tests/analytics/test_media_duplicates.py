@@ -714,6 +714,26 @@ class MediaDuplicateTests(unittest.TestCase):
         self.assertEqual(stage.evidence_ids, ("msg-1", "msg-2"))
         self.assertEqual(stage.progress_message, "finalizing media duplicates")
 
+    def test_repeat_senders_credit_exact_duplicates_only_not_meme_templates(self):
+        pic_exact = image(color="white")
+        pic_tpl = image(color="silver", rect=("red", (2, 2, 12, 12)))
+        self.add_media("exact_1.png", picture=pic_exact, sender="u_alice")
+        self.add_media("exact_2.png", picture=pic_exact, sender="u_bob")
+        self.add_media("tpl_1.png", picture=pic_tpl, caption="caption one", sender="u_alice")
+        self.add_media("tpl_2.png", picture=pic_tpl, caption="caption two", sender="u_carol")
+
+        result = MediaDuplicateAnalyzer().run(
+            self.builder.build(),
+            AnalysisContext(),
+            Cancellation(),
+            ProgressReporter(lambda _v, _m: None),
+        )
+        repeaters = result.output["repeat_senders"]
+        self.assertEqual(len(repeaters), 1)
+        self.assertEqual(repeaters[0]["sender"], "u_bob")
+        self.assertEqual(repeaters[0]["media_repeats"], 1)
+        self.assertEqual(repeaters[0]["sample_evidence_ids"], ["msg-2"])
+
 
 if __name__ == "__main__":
     unittest.main()
