@@ -4,14 +4,20 @@ from __future__ import annotations
 import copy
 import html
 import json
+import os
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from core.themes import ACCENT_IDS
 from analytics.privacy import REDACTION_VERSION, redact_text, resolve_safe_path
+from analytics.reporting.poster import render_report_poster_png
 from analytics.reporting.report import AnalysisReport
+
+_PSEUDONYM_RE = re.compile(r"\bu_[0-9a-f]{12}\b")
 
 
 def _esc(value: Any) -> str:
@@ -75,6 +81,9 @@ class ExportOptions:
     include_canonical_urls: bool = False
     redact_terms: tuple[str, ...] = ()
     title: str | None = None
+    theme_mode: str = "light"
+    accent: str = "violet"
+    banter_key: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -103,6 +112,14 @@ class ExportOptions:
             if not isinstance(self.title, str) or not self.title.strip():
                 raise ValueError("title must be a non-empty string or None")
             object.__setattr__(self, "title", self.title.strip()[:120])
+        if self.theme_mode not in ("light", "dark"):
+            raise ValueError("theme_mode must be 'light' or 'dark'")
+        if self.accent not in ACCENT_IDS:
+            raise ValueError("accent must be a supported theme accent")
+        if self.banter_key is not None:
+            if not isinstance(self.banter_key, str) or not self.banter_key.strip():
+                raise ValueError("banter_key must be a non-empty string or None")
+            object.__setattr__(self, "banter_key", self.banter_key.strip())
 
 
 @dataclass(frozen=True)
@@ -174,15 +191,69 @@ def sanitize_report_for_export(
         )
 
     if not selected.include_member_pseudonyms:
+        pseudo_map: dict[str, str] = {}
+
+        def mask_sender(raw: Any) -> str | None:
+            if not isinstance(raw, str) or not raw:
+                return None
+            masked = pseudo_map.get(raw)
+            if masked is None:
+                masked = f"member_#{len(pseudo_map) + 1}"
+                pseudo_map[raw] = masked
+            return masked
+
         activity = payload.get("activity")
         if isinstance(activity, dict):
             inner = activity.get("activity")
             if isinstance(inner, dict) and isinstance(inner.get("top_senders"), list):
                 inner["top_senders"] = [
-                    {"sender": f"member_#{idx + 1}", "count": item.get("count", 0)}
+                    {
+                        "sender": mask_sender(item.get("sender")) or f"member_#{idx + 1}",
+                        "count": item.get("count", 0),
+                    }
                     for idx, item in enumerate(inner["top_senders"])
                     if isinstance(item, dict)
                 ]
+        for repeater in payload.get("repeaters", ()):
+            if isinstance(repeater, dict):
+                masked_rep = mask_sender(repeater.get("sender_pseudonym"))
+                if masked_rep is not None:
+                    repeater["sender_pseudonym"] = masked_rep
+        banter_block = payload.get("banter")
+        if isinstance(banter_block, dict) and isinstance(banter_block.get("entries"), dict):
+            for entry in banter_block["entries"].values():
+                if isinstance(entry, dict) and entry.get("target_sender"):
+                    masked_target = mask_sender(entry.get("target_sender"))
+                    if masked_target is not None:
+                        entry["target_sender"] = masked_target
+
+        def mask_text(text: str) -> str:
+            value = text
+            if pseudo_map:
+                known = sorted(pseudo_map, key=len, reverse=True)
+                pattern = re.compile(
+                    r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(k) for k in known) + r")(?![A-Za-z0-9_])"
+                )
+                value = pattern.sub(lambda match: pseudo_map[match.group(0)], value)
+            return _PSEUDONYM_RE.sub(lambda match: mask_sender(match.group(0)) or "member", value)
+
+        narrative_block = payload.get("narrative")
+        if isinstance(narrative_block, dict):
+            for key in ("objective", "roast"):
+                if isinstance(narrative_block.get(key), str):
+                    narrative_block[key] = mask_text(narrative_block[key])
+            for claim in narrative_block.get("claims", ()):
+                if isinstance(claim, dict) and isinstance(claim.get("text"), str):
+                    claim["text"] = mask_text(claim["text"])
+            for topic in narrative_block.get("topics", ()):
+                if isinstance(topic, dict):
+                    for key in ("label", "summary"):
+                        if isinstance(topic.get(key), str):
+                            topic[key] = mask_text(topic[key])
+        if isinstance(banter_block, dict) and isinstance(banter_block.get("entries"), dict):
+            for entry in banter_block["entries"].values():
+                if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+                    entry["text"] = mask_text(entry["text"])
 
     if not selected.include_raw_images:
         for meme in payload.get("memes", ()):
@@ -193,6 +264,11 @@ def sanitize_report_for_export(
             for media_cluster in clusters.get("media", ()):
                 if isinstance(media_cluster, dict):
                     media_cluster["thumbnail_relative_path"] = None
+
+    banter = payload.get("banter")
+    if isinstance(banter, dict) and isinstance(banter.get("entries"), dict):
+        if selected.banter_key is not None and selected.banter_key in banter["entries"]:
+            banter["active_key"] = selected.banter_key
 
     narrative = payload.get("narrative")
     if selected.redact:
@@ -229,6 +305,14 @@ def sanitize_report_for_export(
                             )
             _redact_quotes(narrative.get("quotes"), selected)
         _redact_quotes(payload.get("selected_quotes"), selected)
+        if isinstance(banter, dict) and isinstance(banter.get("entries"), dict):
+            for entry in banter["entries"].values():
+                if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+                    entry["text"] = redact_text(
+                        entry["text"],
+                        max_chars=2000,
+                        terms=selected.redact_terms,
+                    )
         topics = payload.get("topics")
         if isinstance(topics, dict):
             for topic in topics.get("topics", ()):
@@ -263,6 +347,21 @@ def export_report_json(
     return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
 
 
+def export_report_png(
+    report: AnalysisReport,
+    options: ExportOptions | None = None,
+) -> bytes:
+    """Render a sanitized report into an HD PNG summary poster."""
+    selected = options or ExportOptions()
+    payload = sanitize_report_for_export(report, selected)
+    return render_report_poster_png(
+        payload,
+        title=selected.title,
+        theme_mode=selected.theme_mode,
+        accent=selected.accent,
+    )
+
+
 def export_report_html(
     report: AnalysisReport,
     options: ExportOptions | None = None,
@@ -279,7 +378,7 @@ def export_report_html(
     export_meta = payload["export_metadata"]
 
     type_rows = []
-    for key in ("media", "text", "link", "semantic"):
+    for key in ("media", "text", "link", "forward", "semantic"):
         item = rep["by_type"].get(key)
         if not item:
             continue
@@ -334,6 +433,40 @@ def export_report_html(
         )
     if not link_rows:
         link_rows.append('<tr><td colspan="5">No duplicate links detected.</td></tr>')
+
+    forward_rows = []
+    for fwd in payload["duplicate_clusters"].get("forwards", ())[:30]:
+        forward_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(fwd.get('cluster_id'))}</code></td>"
+            f"<td>{_esc(fwd.get('item_count'))}</td>"
+            f"<td>{_esc(fwd.get('occurrence_count'))}</td>"
+            f"<td>{_esc(fwd.get('unique_sender_count'))}</td>"
+            f"<td>{_esc(fwd.get('first_seen') or '')}</td>"
+            f"<td>{_esc(fwd.get('last_seen') or '')}</td>"
+            "</tr>"
+        )
+    if not forward_rows:
+        forward_rows.append('<tr><td colspan="6">No duplicate merged forward bundles detected.</td></tr>')
+
+    repeater_rows = []
+    for rep_item in payload.get("repeaters", ())[:20]:
+        by_kind = rep_item.get("by_kind", {})
+        repeater_rows.append(
+            "<tr>"
+            f"<td>#{_esc(rep_item.get('rank'))}</td>"
+            f"<td><code>{_esc(rep_item.get('sender_pseudonym'))}</code></td>"
+            f"<td><strong>{_esc(rep_item.get('repeat_count'))}</strong></td>"
+            f"<td>{_esc(by_kind.get('media', 0))}</td>"
+            f"<td>{_esc(by_kind.get('forward', 0))}</td>"
+            f"<td>{_esc(by_kind.get('link', 0))}</td>"
+            f"<td>{_esc(by_kind.get('text', 0))}</td>"
+            f"<td>{_esc(by_kind.get('semantic', 0))}</td>"
+            f"<td>{_esc(rep_item.get('short_phrase_repeats', 0))}</td>"
+            "</tr>"
+        )
+    if not repeater_rows:
+        repeater_rows.append('<tr><td colspan="9">No repeated senders recorded.</td></tr>')
 
     update_rows = []
     for edge in payload.get("semantic_updates", ())[:30]:
@@ -418,6 +551,22 @@ def export_report_html(
             f"<h3>Source Quotes</h3>{quotes_html or '<p>No quotes selected.</p>'}"
         )
 
+    banter_data = payload.get("banter") or {}
+    banter_entries = banter_data.get("entries") or {}
+    active_banter_key = banter_data.get("active_key")
+    active_banter = banter_entries.get(active_banter_key) if isinstance(active_banter_key, str) else None
+    if isinstance(active_banter, dict) and active_banter.get("text"):
+        target_label = (
+            str(active_banter.get("target_sender"))
+            if active_banter.get("target_type") == "member" and active_banter.get("target_sender")
+            else "Group"
+        )
+        narrative_html += (
+            f"<h3>Active Banter ({_esc(active_banter.get('style_label') or active_banter.get('style'))}"
+            f" · {_esc(target_label)})</h3>"
+            f"<p>{_esc(active_banter.get('text'))}</p>"
+        )
+
     selected_quotes = payload.get("selected_quotes") or ()
     if selected_quotes:
         selected_quotes_html = "".join(
@@ -498,9 +647,14 @@ def export_report_html(
         f"<table><thead><tr><th>Cluster</th><th>Relation</th><th>Kinds</th><th>Reuse Freq</th><th>Confirmed Dupes</th><th>Senders</th><th>First Seen</th><th>Last Seen</th></tr></thead><tbody>{''.join(meme_rows)}</tbody></table>",
         "</section>",
         '<section class="card">',
-        "<h2>Duplicate Links &amp; Semantic Updates / Conflicts</h2>",
+        "<h2>Duplicate Links, Merged Forwards &amp; Semantic Updates / Conflicts</h2>",
         f"<table><thead><tr><th>Link Cluster</th><th>Canonical URL</th><th>Occurrences</th><th>Senders</th><th>Title Variants</th></tr></thead><tbody>{''.join(link_rows)}</tbody></table>",
+        f"<table><thead><tr><th>Forward Bundle</th><th>Items</th><th>Occurrences</th><th>Senders</th><th>First Seen</th><th>Last Seen</th></tr></thead><tbody>{''.join(forward_rows)}</tbody></table>",
         f"<table><thead><tr><th>Older Evidence</th><th>Newer Evidence</th><th>Relation</th><th>Reason</th><th>Similarity</th></tr></thead><tbody>{''.join(update_rows)}</tbody></table>",
+        "</section>",
+        '<section class="card">',
+        "<h2>Top Repeaters</h2>",
+        f"<table><thead><tr><th>Rank</th><th>Member</th><th>Repeats</th><th>Media</th><th>Forward</th><th>Link</th><th>Text</th><th>Semantic</th><th>Short Phrases</th></tr></thead><tbody>{''.join(repeater_rows)}</tbody></table>",
         "</section>",
         '<section class="card">',
         "<h2>Activity Distribution</h2>",
@@ -530,18 +684,28 @@ def preview_export(
     format: str = "html",
     options: ExportOptions | None = None,
     destination: str = "local_file",
+    precomputed_bytes: int | None = None,
 ) -> RedactionPreview:
     """Build a redaction preview and byte-size estimate prior to saving/sharing."""
-    if format not in ("html", "json"):
-        raise ValueError("export format must be 'html' or 'json'")
+    if format not in ("html", "json", "png"):
+        raise ValueError("export format must be 'html', 'json' or 'png'")
     if not isinstance(destination, str) or not destination.strip():
         raise ValueError("destination must be a non-empty string")
+    if precomputed_bytes is not None and (
+        isinstance(precomputed_bytes, bool)
+        or not isinstance(precomputed_bytes, int)
+        or precomputed_bytes < 0
+    ):
+        raise ValueError("precomputed_bytes must be a non-negative integer or None")
     selected = options or ExportOptions()
-    rendered = (
-        export_report_html(report, selected)
-        if format == "html"
-        else export_report_json(report, selected)
-    )
+    if precomputed_bytes is not None:
+        estimated_bytes = precomputed_bytes
+    elif format == "png":
+        estimated_bytes = len(export_report_png(report, selected))
+    elif format == "html":
+        estimated_bytes = len(export_report_html(report, selected).encode("utf-8"))
+    else:
+        estimated_bytes = len(export_report_json(report, selected).encode("utf-8"))
     excluded, warnings = _export_policy(report, selected)
     included = tuple(
         name
@@ -555,7 +719,7 @@ def preview_export(
         included_sections=included,
         excluded_data=excluded,
         warnings=warnings,
-        estimated_bytes=len(rendered.encode("utf-8")),
+        estimated_bytes=estimated_bytes,
     )
 
 
@@ -568,18 +732,32 @@ def write_report_export(
     options: ExportOptions | None = None,
 ) -> tuple[Path, RedactionPreview]:
     """Write a sanitized report inside ``target_dir`` without allowing path traversal."""
+    if format not in ("html", "json", "png"):
+        raise ValueError("export format must be 'html', 'json' or 'png'")
     root = Path(target_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     target = resolve_safe_path(root, filename)
     if target is None:
         raise ValueError("export filename escapes target directory")
     selected = options or ExportOptions()
-    content = (
-        export_report_html(report, selected)
-        if format == "html"
-        else export_report_json(report, selected)
+    if format == "png":
+        raw_bytes = export_report_png(report, selected)
+    else:
+        content = (
+            export_report_html(report, selected)
+            if format == "html"
+            else export_report_json(report, selected)
+        )
+        raw_bytes = content.encode("utf-8")
+    preview = preview_export(
+        report,
+        format=format,
+        options=selected,
+        destination="local_file",
+        precomputed_bytes=len(raw_bytes),
     )
-    preview = preview_export(report, format=format, options=selected, destination="local_file")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_bytes(raw_bytes)
+    os.replace(temporary, target)
     return target, preview

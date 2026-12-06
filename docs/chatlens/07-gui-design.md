@@ -43,3 +43,10 @@ Acceptance: Windows desktop demo without terminal, authorized real group with on
 - Bridge actions `chatlens_periods` (kind/start/end/timezone/offset/limit) and `chatlens_period_preview` (group/kind/anchor/timezone/offset/options) list or select periods. `list_periods` raises on a range exceeding its limit instead of silently truncating.
 - Hosts without IANA tzdata (some Windows deployments) must pass `utc_offset_minutes`; otherwise the period API fails closed with `PeriodError`. The GUI period picker passes the local offset and remains explicit; calendar controls and scheduled delivery remain pending.
 - Tests cover ISO week/month boundaries, year rollover, previous/next contiguity, bounded listing, exact preview/run ranges, dispatcher payloads and explicit consent-to-start.
+
+## Desktop AI provider wiring, repeater/banter/poster UX & Moect UI alignment
+
+- Settings adds `ProviderSettings` (`frontend/src/ProviderSettings.tsx`) via `chatlens_providers_status` / `chatlens_providers_set` to configure optional `generation` (LLM) and `decision` (Jev) endpoints independently.
+- `AnalyticsPage` adds optional AI stage toggles (`jev`, `objective_roast`, `topics`) gated by `available_ai_stages`, honest coverage/consent destination and call/token previews, **群聊总结与多风格打趣** (objective tab + 4-style group/target banter switcher backed by `chatlens_banter_generate`), **高频复读 / 火星群友榜** (`repeaters` + "选 TA 打趣"), **热门话题**, **高频梗图与模板变体**, **Jev 语义事件更新与矛盾**, and `forwards` (`合并转发记录`) clusters.
+- `ExportReportDialog` defaults to `png` (`PNG 总结海报长图`, rendered locally at `1080px` width by `analytics/reporting/poster.py` using `core.themes.palette` and HarmonyOS Sans SC fonts, following desktop theme/accent and selected banter card) alongside `html` and `json`, with explicit `redact` and `include_member_pseudonyms` controls.
+- Desktop ChatLens controls align with the custom Moect fork UI (`PillDropdown frosted`, `SelectionCheckbox`, `Switch`, `DialogContent frosted`, `.accent-choice`, and `ui/glass.css` / `globals.css` semantic tokens).

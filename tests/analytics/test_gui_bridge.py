@@ -1,14 +1,16 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from analytics.adapters import SqliteArchiveAdapter
 from analytics.bridge import AnalyticsBridge
-from analytics.service import WorkflowConsentRequired, WorkflowError
+from analytics.service import WorkflowConsentRequired, WorkflowError, WorkflowUnavailable
 from tests.analytics.fixtures import GROUP, STAMP, sqlite_fixture
 
 
@@ -359,3 +361,128 @@ class AnalyticsBridgeTests(unittest.TestCase):
         service.shutdown()
         with self.assertRaisesRegex(ValueError, "正在关闭"):
             service.call("chatlens_retention_status", {})
+
+    def test_demo_providers_fail_without_creating_workspace(self):
+        workspace = self.root / "demo-providers-workspace"
+        bridge = AnalyticsBridge(lambda: {"demo": True}, workspace)
+        self.addCleanup(bridge.close)
+        with self.assertRaisesRegex(WorkflowError, "演示归档"):
+            bridge.dispatch("chatlens_providers_status")
+        self.assertFalse(workspace.exists())
+
+    def test_png_export_save_and_banter_cache_through_bridge(self):
+        _, run_id = self.start_run()
+        self.assertEqual(self.wait_for_run(run_id)["status"], "succeeded")
+
+        preview = self.bridge.dispatch(
+            "chatlens_export_preview",
+            {
+                "run_id": run_id,
+                "format": "png",
+                "options": {"redact": True, "theme_mode": "dark", "accent": "blue"},
+            },
+        )
+        self.assertEqual(preview["format"], "png")
+        self.assertGreater(preview["estimated_bytes"], 1000)
+
+        saved = self.bridge.dispatch(
+            "chatlens_export_save",
+            {
+                "run_id": run_id,
+                "format": "png",
+                "options": {"redact": True, "theme_mode": "dark", "accent": "blue"},
+            },
+        )
+        self.assertEqual(saved["format"], "png")
+        png_path = Path(saved["path"])
+        self.assertTrue(png_path.is_file())
+        self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Without configured generation provider, banter generation raises WorkflowUnavailable.
+        with self.assertRaises(WorkflowUnavailable):
+            self.bridge.dispatch(
+                "chatlens_banter_generate",
+                {"run_id": run_id, "style": "mars_rescue"},
+            )
+
+        calls: list[dict] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                calls.append(body)
+                payload = {
+                    "id": "chatcmpl-1",
+                    "model": "mock-banter",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps({
+                                    "banter": "火星救援快讯：本群暂无高频重复，请继续保持克制交流。",
+                                }, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32},
+                }
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        status = self.bridge.dispatch(
+            "chatlens_providers_set",
+            {
+                "generation": {
+                    "enabled": True,
+                    "profile": "openai-compatible",
+                    "endpoint": f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions",
+                    "model": "mock-banter",
+                    "api_key": "local-test-key",
+                },
+            },
+        )
+        self.assertEqual(status["available_ai_stages"], ["objective_roast", "topics"])
+
+        first = self.bridge.dispatch(
+            "chatlens_banter_generate",
+            {"run_id": run_id, "style": "mars_rescue"},
+        )
+        self.assertFalse(first["cached"])
+        self.assertEqual(first["entry"]["style"], "mars_rescue")
+        self.assertEqual(len(calls), 1)
+
+        # Second call with same style hits banter-cache.json without calling provider.
+        second = self.bridge.dispatch(
+            "chatlens_banter_generate",
+            {"run_id": run_id, "style": "mars_rescue"},
+        )
+        self.assertTrue(second["cached"])
+        self.assertEqual(len(calls), 1)
+
+        # force=True bypasses cache and calls provider again.
+        third = self.bridge.dispatch(
+            "chatlens_banter_generate",
+            {"run_id": run_id, "style": "mars_rescue", "force": True},
+        )
+        self.assertFalse(third["cached"])
+        self.assertEqual(len(calls), 2)
+
+        report = self.bridge.dispatch("chatlens_report", {"run_id": run_id})
+        self.assertEqual(report["banter"]["active_key"], "group:mars_rescue")
+        self.assertIn("group:mars_rescue", report["banter"]["entries"])

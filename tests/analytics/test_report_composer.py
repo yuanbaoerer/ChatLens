@@ -404,6 +404,54 @@ class ReportComposerTests(unittest.TestCase):
             self.assertIsNone(no_snap_report.repetition["overall"]["duplicate_rate"])
             self.assertIn("overall_rate_requires_snapshot", no_snap_report.diagnostics)
 
+    def test_forward_bundle_repeaters_and_banter_seeding(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-forwards",
+            timezone_name="Asia/Shanghai",
+        )
+        for idx, (sender, offset) in enumerate((("u_alice", 0), ("u_bob", 5)), start=1):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-forwards",
+                message_id=f"fwd-{idx}",
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(minutes=offset),
+                kind="chatrecord",
+                text=f"Thread {idx}",
+                forward_children=(ForwardChild(
+                    child_id=f"fwd-{idx}/f0",
+                    sender_pseudonym="u_origin",
+                    sent_at=STAMP,
+                    kind="text",
+                    text="Important forwarded schedule item inside bundle.",
+                ),),
+            ))
+        snapshot = builder.build()
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = AnalysisService(default_registry(), Path(tmp) / "ws")
+        self.addCleanup(service.close)
+        provider = MockGenerationProvider(responder=_summary_responder)
+        run_id = service.submit(
+            snapshot,
+            extra_analyzers=(SummaryAnalyzer(provider),),
+        )
+        record = service.wait(run_id, timeout=10)
+        self.assertEqual(record.status, RunStatus.succeeded)
+
+        report = ReportComposer().compose(record, snapshot=snapshot)
+        self.assertEqual(report.repetition["by_type"]["forward"]["confirmed_duplicate_occurrences"], 1)
+        self.assertEqual(len(report.duplicate_clusters["forwards"]), 1)
+        self.assertEqual(len(report.duplicate_clusters["text"]), 0)
+        self.assertEqual(len(report.repeaters), 1)
+        self.assertEqual(report.repeaters[0]["sender_pseudonym"], "u_bob")
+        self.assertEqual(report.repeaters[0]["by_kind"]["forward"], 1)
+        self.assertEqual(report.banter["active_key"], "group:playful")
+        self.assertIn("group:playful", report.banter["entries"])
+
 
 if __name__ == "__main__":
     unittest.main()

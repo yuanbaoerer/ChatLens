@@ -1,12 +1,15 @@
 """Synthetic tests for CL-12 redacted HTML/JSON report export and XSS safety."""
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+
+from PIL import Image
 
 from analytics.analysis_service import AnalysisService
 from analytics.analyzer import default_registry
@@ -15,7 +18,9 @@ from analytics.reporting.export import (
     ExportOptions,
     export_report_html,
     export_report_json,
+    export_report_png,
     preview_export,
+    sanitize_report_for_export,
     write_report_export,
 )
 from analytics.reporting.report import ReportComposer
@@ -227,6 +232,69 @@ class ReportExportTests(unittest.TestCase):
             self.assertEqual(file_preview.format, "html")
             with self.assertRaises(ValueError):
                 write_report_export(report, root, "../escape.html", format="html")
+
+    def test_png_poster_export_and_banter_pseudonym_masking(self):
+        report = self._compose_report()
+        banter_report = replace(
+            report,
+            banter={
+                "styles": [{"id": "mars_rescue", "label": "火星救援播报"}],
+                "active_key": "member:u_bob_secret:mars_rescue",
+                "entries": {
+                    "member:u_bob_secret:mars_rescue": {
+                        "key": "member:u_bob_secret:mars_rescue",
+                        "style": "mars_rescue",
+                        "style_label": "火星救援播报",
+                        "target_type": "member",
+                        "target_sender": "u_bob_secret",
+                        "text": "u_bob_secret 复读 2 次，附带 alice@example.com 与 https://secret.example.org/x。",
+                    },
+                },
+            },
+        )
+
+        sanitized = sanitize_report_for_export(banter_report, ExportOptions(redact=True))
+        entry = sanitized["banter"]["entries"]["member:u_bob_secret:mars_rescue"]
+        self.assertEqual(entry["target_sender"], "member_#2")
+        self.assertNotIn("u_bob_secret", entry["text"])
+        self.assertIn("member_#2", entry["text"])
+        self.assertIn("[邮箱]", entry["text"])
+        self.assertIn("[链接]", entry["text"])
+
+        preview = preview_export(
+            banter_report,
+            format="png",
+            options=ExportOptions(theme_mode="dark", accent="cyan"),
+        )
+        self.assertEqual(preview.format, "png")
+        self.assertGreater(preview.estimated_bytes, 1000)
+
+        png_bytes = export_report_png(
+            banter_report,
+            ExportOptions(theme_mode="dark", accent="cyan"),
+        )
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        with Image.open(io.BytesIO(png_bytes)) as rendered:
+            self.assertEqual(rendered.width, 1080)
+            self.assertGreaterEqual(rendered.height, 900)
+            self.assertLessEqual(rendered.height, 4800)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            png_path, png_prev = write_report_export(
+                banter_report,
+                root,
+                "poster.png",
+                format="png",
+            )
+            self.assertTrue(png_path.is_file())
+            self.assertEqual(png_prev.format, "png")
+            self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Deterministic report without narrative/topics renders cleanly.
+        minimal_report = replace(report, narrative=None, topics=None, banter=None, repeaters=())
+        minimal_png = export_report_png(minimal_report)
+        self.assertTrue(minimal_png.startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 if __name__ == "__main__":

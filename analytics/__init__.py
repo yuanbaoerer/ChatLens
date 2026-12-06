@@ -104,6 +104,7 @@ from analytics.models import (
     TypeCoverage,
 )
 from analytics.privacy import Pseudonymizer, resolve_safe_path
+from analytics.provider_config import ProviderSettingsError, ProviderSettingsStore
 from analytics.providers import (
     GENERATION_PROVIDER_PROFILES,
     JEV_PROVIDER_PROFILES,
@@ -169,6 +170,7 @@ from analytics.reporting import (
     build_facts,
     export_report_html,
     export_report_json,
+    export_report_png,
     lookup_evidence,
     preview_export,
     sanitize_report_for_export,
@@ -298,6 +300,8 @@ __all__ = [
     "PeriodKind",
     "PeriodPreview",
     "ProgressReporter",
+    "ProviderSettingsError",
+    "ProviderSettingsStore",
     "ReportPeriod",
     "RetentionPolicy",
     "RetentionPurgeResult",
@@ -373,6 +377,7 @@ __all__ = [
     "export_evaluation_report",
     "export_report_html",
     "export_report_json",
+    "export_report_png",
     "latency_metrics",
     "list_periods",
     "load_evaluation_dataset",

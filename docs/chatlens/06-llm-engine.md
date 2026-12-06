@@ -83,3 +83,10 @@ explicit user choice and is warned in export metadata. CL-16 itself did not add
 a GUI quote picker or model-authored quotations; the desktop picker added later
 uses `chatlens_quote_candidates`/`chatlens_quote_save`, persists exact selections
 per run, and includes them as `selected_quotes` in reports and both exports.
+
+## CL-19 high-frequency repeater ranking and multi-style grounded banter
+
+- `analytics/prompts/summary.py` adds `BANTER_PROMPT_VERSION = "cl-19-banter-v1"`, `BANTER_STYLES` (`playful` 温和调侃, `mars_rescue` 火星救援播报, `award_ceremony` 群聊颁奖词, `luxun` 鲁迅文风), `BANTER_SYSTEM`, `BANTER_SCHEMA`, `build_banter_messages`, and `banter_prompt_hash` without altering `prompt_versions()`/`prompt_hashes()` (`chunk`, `fact`, `style`).
+- `analytics/reporting/summary.py` adds `extract_repeaters`, extends `build_facts_from_records` with bounded `repeater.{rank}.*` metrics, adds `SummaryComposer.render_banter` (enforcing exact numeric grounding via `_assert_numbers` and quote rejection), and excludes duplicate `chatrecord` child evidence in `_duplicate_evidence_ids(analyzer_outputs, snapshot=snapshot)`.
+- `analytics/reporting/report.py` computes `AnalysisReport.repeaters`, seeds `AnalysisReport.banter` from `narrative.roast`, and includes `forwards` in `by_type["forward"]`, `duplicate_clusters["forwards"]`, and `overall` union repetition.
+- `WorkflowService.generate_banter` (`chatlens_banter_generate`) generates or reuses persisted per-run entries in `banter-cache.json` targeting either the group overall or a selected repeater (`u_<12hex>`), without re-running detectors.

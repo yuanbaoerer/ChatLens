@@ -288,6 +288,8 @@ class WorkflowServiceTests(unittest.TestCase):
         record = service.wait(run_id, timeout=5)
         self.assertEqual(record.status, RunStatus.cancelled)
         self.assertFalse(workflow.status(run_id).can_cancel)
+        with self.assertRaisesRegex(WorkflowError, "completed or partial"):
+            workflow.generate_banter(run_id, style="playful")
 
     def test_actions_dispatch(self):
         actions = WorkflowActions(self.workflow)

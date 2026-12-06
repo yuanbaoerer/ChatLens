@@ -11,6 +11,8 @@ from typing import Any
 from analytics.analysis_store import RunRecord, StageRecord, StageStatus
 from analytics.models import ForwardChild, Message, MediaRole, Snapshot
 from analytics.privacy import redact_text
+from analytics.prompts import BANTER_STYLES
+from analytics.reporting.summary import extract_repeaters
 
 REPORT_VERSION = "cl-12-v1"
 _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed", "not_requested")
@@ -345,6 +347,8 @@ class AnalysisReport:
     diagnostics: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
     selected_quotes: tuple[Mapping[str, Any], ...] = ()
+    repeaters: tuple[Mapping[str, Any], ...] = ()
+    banter: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "time_range", _freeze_mapping(self.time_range))
@@ -397,8 +401,26 @@ class AnalysisReport:
             "selected_quotes",
             tuple(_freeze_mapping(item) for item in self.selected_quotes),
         )
+        object.__setattr__(
+            self,
+            "repeaters",
+            tuple(_freeze_mapping(item) for item in self.repeaters),
+        )
+        if self.banter is not None:
+            object.__setattr__(self, "banter", _freeze_mapping(self.banter))
 
     def to_dict(self) -> dict[str, Any]:
+        banter_dict: dict[str, Any] | None = None
+        if self.banter is not None:
+            raw_entries = self.banter.get("entries", {})
+            banter_dict = {
+                "styles": [dict(item) for item in self.banter.get("styles", ())],
+                "active_key": self.banter.get("active_key"),
+                "entries": {
+                    key: dict(value)
+                    for key, value in raw_entries.items()
+                } if isinstance(raw_entries, Mapping) else {},
+            }
         return {
             "report_version": self.report_version,
             "run_id": self.run_id,
@@ -433,6 +455,17 @@ class AnalysisReport:
             "diagnostics": list(self.diagnostics),
             "limitations": list(self.limitations),
             "selected_quotes": [dict(item) for item in self.selected_quotes],
+            "repeaters": [
+                {
+                    **dict(item),
+                    "by_kind": dict(item.get("by_kind", {}))
+                    if isinstance(item.get("by_kind"), Mapping)
+                    else {},
+                    "sample_evidence_ids": list(item.get("sample_evidence_ids", ())),
+                }
+                for item in self.repeaters
+            ],
+            "banter": banter_dict,
         }
 
 
@@ -693,6 +726,21 @@ class ReportComposer:
                 clusters=int(tcov.get("link_clusters", 0)),
             ).to_dict()
 
+            f_eligible = int(tcov.get("forward_eligible", 0))
+            f_analyzed = int(tcov.get("forward_analyzed", 0))
+            f_unresolved = max(0, f_eligible - f_analyzed)
+            f_confirmed = int(tcov.get("forward_duplicate_occurrences", 0))
+            by_type["forward"] = TypeRepetitionMetric(
+                kind="forward",
+                eligible=f_eligible,
+                analyzed=f_analyzed,
+                unresolved=f_unresolved,
+                coverage_ratio=_rate(f_analyzed, f_eligible),
+                confirmed_duplicate_occurrences=f_confirmed,
+                duplicate_rate=_rate(f_confirmed, f_analyzed),
+                clusters=int(tcov.get("forward_clusters", 0)),
+            ).to_dict()
+
         if semantic_out is not None:
             scov = semantic_out.get("coverage", {})
             s_eligible = int(scov.get("candidates_selected", 0))
@@ -757,17 +805,21 @@ class ReportComposer:
                 if copied.get("relation") == "uncertain":
                     media_near_uncertain.append(copied)
 
-        # Text & link clusters
+        # Text, link & forward clusters
         text_exact_clusters: list[dict[str, Any]] = []
         short_phrase_clusters: list[dict[str, Any]] = []
         link_exact_clusters: list[dict[str, Any]] = []
+        forward_exact_clusters: list[dict[str, Any]] = []
         if text_out is not None:
             for cluster in text_out.get("clusters", ()):
                 if not isinstance(cluster, Mapping):
                     continue
                 copied = dict(cluster)
-                if copied.get("content_kind") == "link":
+                content_kind = copied.get("content_kind")
+                if content_kind == "link":
                     link_exact_clusters.append(copied)
+                elif content_kind == "forward":
+                    forward_exact_clusters.append(copied)
                 else:
                     text_exact_clusters.append(copied)
             for cluster in text_out.get("short_phrase_clusters", ()):
@@ -830,10 +882,19 @@ class ReportComposer:
 
             if text_out is not None and text_stage is not None:
                 for message in snapshot.messages:
-                    if message.kind == "text" or message.link_meta is not None or message.kind in ("link", "miniprogram"):
+                    if (
+                        message.kind == "text"
+                        or message.link_meta is not None
+                        or message.kind in ("link", "miniprogram")
+                        or (
+                            message.kind == "chatrecord"
+                            and not message.forward_truncated
+                            and bool(message.forward_children)
+                        )
+                    ):
                         eligible_union.add(message.message_id)
                 analyzed_union |= (top_ids & set(text_stage.evidence_ids))
-                for cluster in (*text_exact_clusters, *link_exact_clusters):
+                for cluster in (*text_exact_clusters, *link_exact_clusters, *forward_exact_clusters):
                     rep = cluster.get("representative_evidence_id")
                     members = set(cluster.get("member_evidence_ids", ()))
                     if rep:
@@ -1038,6 +1099,47 @@ class ReportComposer:
                 if item not in report_diagnostics:
                     report_diagnostics.append(item)
 
+        stage_outputs_map: dict[str, Mapping[str, Any]] = {}
+        if media_out is not None:
+            stage_outputs_map["media.duplicates"] = media_out
+        if text_out is not None:
+            stage_outputs_map["text.links.duplicates"] = text_out
+        if semantic_out is not None:
+            stage_outputs_map["semantic.clustering"] = semantic_out
+        if activity_out is not None:
+            stage_outputs_map["activity.stats"] = activity_out
+        repeaters = extract_repeaters(stage_outputs_map, limit=20)
+
+        banter_entries: dict[str, dict[str, Any]] = {}
+        active_banter_key: str | None = None
+        if narrative_section is not None:
+            initial_roast = narrative_section.get("roast")
+            if isinstance(initial_roast, str) and initial_roast.strip():
+                roast_models = narrative_section.get("model_ids") or ()
+                prompt_versions_map = narrative_section.get("prompt_versions") or {}
+                prompt_hashes_map = narrative_section.get("prompt_hashes") or {}
+                banter_entries["group:playful"] = {
+                    "key": "group:playful",
+                    "style": "playful",
+                    "style_label": BANTER_STYLES["playful"]["label"],
+                    "target_type": "group",
+                    "target_sender": None,
+                    "text": initial_roast,
+                    "model_id": roast_models[-1] if roast_models else None,
+                    "prompt_version": prompt_versions_map.get("style"),
+                    "prompt_hash": prompt_hashes_map.get("style"),
+                    "source": "summary",
+                }
+                active_banter_key = "group:playful"
+        banter_section = {
+            "styles": [
+                {"id": key, "label": value["label"]}
+                for key, value in BANTER_STYLES.items()
+            ],
+            "active_key": active_banter_key,
+            "entries": banter_entries,
+        }
+
         provenance = {
             "config_version": record.config_version,
             "provider": record.provider,
@@ -1071,6 +1173,7 @@ class ReportComposer:
                 "text": tuple(text_exact_clusters),
                 "short_phrases": tuple(short_phrase_clusters),
                 "links": tuple(link_exact_clusters),
+                "forwards": tuple(forward_exact_clusters),
                 "semantic": tuple(semantic_clusters),
             },
             semantic_updates=tuple(semantic_updates),
@@ -1086,6 +1189,8 @@ class ReportComposer:
             sections=sections,
             diagnostics=tuple(report_diagnostics),
             limitations=tuple(dict.fromkeys(limitations)),
+            repeaters=repeaters,
+            banter=banter_section,
         )
         # Verify strict JSON serializability (no NaN/Infinity).
         json.dumps(report.to_dict(), ensure_ascii=False, allow_nan=False)

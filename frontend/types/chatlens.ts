@@ -161,6 +161,127 @@ export interface ChatlensPeriodPreview{
   preview:ChatlensPreview
 }
 
+export interface ChatlensMeme{
+  cluster_id:string
+  relation:string
+  media_kinds:string[]
+  reuse_frequency:number
+  duplicate_occurrences:number
+  unique_sender_count:number
+  first_seen:string|null
+  last_seen:string|null
+  representative_evidence_id:string
+  member_evidence_ids:string[]
+  member_ids_truncated:boolean
+  caption_variant_count:number
+  thumbnail_relative_path:string|null
+}
+
+export interface ChatlensTopicItem{
+  label:string
+  count?:number
+  evidence_ids:string[]
+}
+
+export interface ChatlensTopics{
+  topics:ChatlensTopicItem[]
+  model_ids?:string[]
+  diagnostics?:string[]
+}
+
+export interface ChatlensNarrativeClaim{
+  text:string
+  evidence_ids:string[]
+  fact_ids:string[]
+}
+
+export interface ChatlensNarrative{
+  objective:string
+  roast:string
+  topics:{label:string;evidence_ids:string[]}[]
+  claims:ChatlensNarrativeClaim[]
+  quotes:ChatlensQuote[]
+  evidence_ids:string[]
+  model_ids?:string[]
+  diagnostics?:string[]
+}
+
+export interface ChatlensRepeater{
+  rank:number
+  sender_pseudonym:string
+  repeat_count:number
+  total_messages:number|null
+  by_kind:{
+    media:number
+    forward:number
+    link:number
+    text:number
+    semantic:number
+  }
+  short_phrase_repeats:number
+  sample_evidence_ids:string[]
+}
+
+export interface ChatlensBanterStyle{
+  id:string
+  label:string
+}
+
+export interface ChatlensBanterEntry{
+  key:string
+  style:string
+  style_label:string
+  target_type:'group'|'member'
+  target_sender:string|null
+  text:string
+  model_id?:string|null
+  prompt_version?:string|null
+  prompt_hash?:string|null
+  source?:string
+}
+
+export interface ChatlensBanterState{
+  styles:ChatlensBanterStyle[]
+  active_key:string|null
+  entries:Record<string,ChatlensBanterEntry>
+}
+
+export interface ChatlensProviderSectionStatus{
+  enabled:boolean
+  profile:string
+  endpoint:string|null
+  endpoint_host:string|null
+  model:string
+  api_key_env:string
+  timeout_seconds:number
+  has_saved_key:boolean
+  has_session_key:boolean
+  has_env_key:boolean
+  key_source:'saved'|'session'|'env'|'none'
+  ready:boolean
+  error:string|null
+}
+
+export interface ChatlensProviderPreset{
+  id:string
+  label:string
+  endpoint:string|null
+  default_model:string
+  api_key_env:string
+  requires_endpoint:boolean
+}
+
+export interface ChatlensProvidersStatus{
+  persistence_mode:'dpapi'|'session_only'
+  generation:ChatlensProviderSectionStatus
+  decision:ChatlensProviderSectionStatus
+  available_ai_stages:string[]
+  presets:{
+    generation:ChatlensProviderPreset[]
+    decision:ChatlensProviderPreset[]
+  }
+}
+
 export interface ChatlensReport{
   report_version:string
   run_id:string
@@ -173,19 +294,21 @@ export interface ChatlensReport{
   run_status:ChatlensRunStatus
   coverage:ChatlensCoverage
   repetition:ChatlensRepetition
-  memes:Record<string,unknown>[]
+  memes:ChatlensMeme[]
   media_near_candidates:Record<string,unknown>[]
   duplicate_clusters:Record<string,Record<string,unknown>[]>
   semantic_updates:Record<string,unknown>[]
   semantic_conflicts:Record<string,unknown>[]
   uncertain_items:Record<string,Record<string,unknown>[]>
   activity:ChatlensActivity|null
-  topics:Record<string,unknown>|null
-  narrative:Record<string,unknown>|null
+  topics:ChatlensTopics|null
+  narrative:ChatlensNarrative|null
   sections:Record<string,ChatlensSection>
   diagnostics:string[]
   limitations:string[]
   selected_quotes:ChatlensQuote[]
+  repeaters:ChatlensRepeater[]
+  banter:ChatlensBanterState|null
 }
 
 export interface ChatlensEvidenceContext{

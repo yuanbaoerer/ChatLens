@@ -8,7 +8,12 @@ from unittest import mock
 
 from analytics.models import ForwardChild, LinkMeta, Message, QuoteRef
 from analytics.privacy import redact_text
-from analytics.prompts import build_chunk_messages, prompt_hashes, prompt_versions
+from analytics.prompts import (
+    BANTER_STYLES,
+    build_chunk_messages,
+    prompt_hashes,
+    prompt_versions,
+)
 from analytics.prompts import summary as prompt_summary
 from analytics.providers.generation import (
     GenerationProvider,
@@ -25,6 +30,7 @@ from analytics.reporting.summary import (
     _assert_numbers,
     _number_mentions,
     build_facts,
+    extract_repeaters,
 )
 from analytics.snapshot import SnapshotBuilder
 
@@ -954,6 +960,192 @@ class SummaryTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(SummaryInputError):
                     SummaryConfig(**kwargs)
+
+    def test_extract_repeaters_and_render_banter_styles_with_grounding(self):
+        sender_a = "u_" + "a" * 12
+        sender_b = "u_" + "b" * 12
+        self.add_text("Hello group", sender=sender_a)
+        self.add_text("Repeater message one", sender=sender_b)
+        snapshot = self.snapshot()
+        analyzer_outputs = {
+            "media.duplicates": {
+                "coverage": {"exact_clusters": 1, "confirmed_duplicate_occurrences": 2},
+                "repeat_senders": [
+                    {"sender": sender_b, "media_repeats": 2, "sample_evidence_ids": ["msg-2"]},
+                ],
+            },
+            "text.links.duplicates": {
+                "coverage": {"forward_clusters": 1, "confirmed_duplicate_occurrences": 1},
+                "repeat_senders": [
+                    {
+                        "sender": sender_b,
+                        "forward_repeats": 1,
+                        "link_repeats": 0,
+                        "text_repeats": 0,
+                        "sample_evidence_ids": ["msg-2"],
+                    },
+                ],
+                "short_phrase_repeat_senders": [
+                    {"sender": sender_b, "short_phrase_repeats": 4, "sample_evidence_ids": ["msg-2"]},
+                ],
+            },
+            "activity.stats": {
+                "activity": {
+                    "top_senders": [
+                        {"sender": sender_b, "count": 9},
+                        {"sender": sender_a, "count": 5},
+                    ],
+                },
+            },
+        }
+        repeaters = extract_repeaters(analyzer_outputs)
+        self.assertEqual(len(repeaters), 1)
+        self.assertEqual(repeaters[0]["sender_pseudonym"], sender_b)
+        self.assertEqual(repeaters[0]["repeat_count"], 3)
+        self.assertEqual(repeaters[0]["total_messages"], 9)
+        self.assertEqual(repeaters[0]["by_kind"]["media"], 2)
+        self.assertEqual(repeaters[0]["by_kind"]["forward"], 1)
+        self.assertEqual(repeaters[0]["short_phrase_repeats"], 4)
+
+        facts = build_facts(snapshot, analyzer_outputs)
+        fact_labels = {fact["label"] for fact in facts}
+        self.assertIn("repeater.1.repeat_count", fact_labels)
+        self.assertIn("repeater.1.media_repeats", fact_labels)
+
+        for style in BANTER_STYLES:
+            with self.subTest(style=style):
+                provider = MockGenerationProvider([
+                    {"banter": f"{sender_b} 连续复读 3 次，其中包含 2 次重复梗图和 1 次合并转发。"},
+                ])
+                entry = SummaryComposer(provider).render_banter(
+                    facts,
+                    {"repeaters": list(repeaters)},
+                    style=style,
+                    target_sender=sender_b,
+                )
+                self.assertEqual(entry["style"], style)
+                self.assertEqual(entry["target_sender"], sender_b)
+                self.assertEqual(entry["key"], f"member:{sender_b}:{style}")
+
+        # Unknown number, approximate number, quote, and hallucinated pseudonym fail closed.
+        for bad_text in (
+            f"{sender_b} 复读了 99 次。",
+            f"{sender_b} 复读了大约 3 次。",
+            f"{sender_b} 发了「复读」3 次。",
+            f"{sender_a} 复读了 3 次。",
+        ):
+            with self.subTest(bad_text=bad_text):
+                provider = MockGenerationProvider([{"banter": bad_text}])
+                with self.assertRaises(SummaryGroundingError):
+                    SummaryComposer(provider).render_banter(
+                        facts,
+                        {"repeaters": list(repeaters)},
+                        style="mars_rescue",
+                        target_sender=sender_b,
+                    )
+
+        # Group banter rejects any member pseudonym mention.
+        with self.assertRaises(SummaryGroundingError):
+            SummaryComposer(MockGenerationProvider([{"banter": f"{sender_b} 复读 3 次。"}])).render_banter(
+                facts,
+                {"repeaters": list(repeaters)},
+                style="luxun",
+                target_sender=None,
+            )
+
+        with self.assertRaises(SummaryInputError):
+            SummaryComposer(MockGenerationProvider([])).render_banter(
+                facts,
+                {},
+                style="unknown-style",
+            )
+
+    def test_duplicate_chatrecord_children_are_dropped_from_summary_chunks(self):
+        fwd1, child1 = self.add_forward_text("Shared forward line inside bundle.")
+        fwd2, child2 = self.add_forward_text("Shared forward line inside bundle.")
+        snapshot = self.snapshot()
+        analyzer_outputs = {
+            "text.links.duplicates": {
+                "clusters": [
+                    {
+                        "cluster_id": "forward:abc",
+                        "content_kind": "forward",
+                        "relation": "exact_duplicate",
+                        "representative_evidence_id": fwd1,
+                        "member_evidence_ids": [fwd1, fwd2],
+                    },
+                ],
+            },
+        }
+        facts = build_facts(snapshot, analyzer_outputs)
+        recorder = RecordingProvider(
+            MockGenerationProvider(self.valid_outputs(facts, evidence_ids=[child1]))
+        )
+        result = SummaryComposer(recorder).compose(snapshot, analyzer_outputs=analyzer_outputs)
+        chunk_prompt = recorder.requests[0].messages[1].content
+        self.assertIn(child1, chunk_prompt)
+        self.assertNotIn(child2, chunk_prompt)
+        self.assertGreaterEqual(result.coverage["messages_deduplicated"], 1)
+
+    def test_repeater_facts_cover_ranks_and_deduplicate_forward_media_overlap(self):
+        self.add_text("Hello group.")
+        snapshot = self.snapshot()
+        text_repeaters = [
+            {
+                "sender": f"u_rank_{idx:02d}_aaa",
+                "forward_repeats": 1 if idx == 12 else 0,
+                "link_repeats": 0,
+                "text_repeats": 5 if idx == 12 else (20 - idx),
+                "sample_evidence_ids": ["msg-f2" if idx == 12 else f"msg-{idx}"],
+            }
+            for idx in range(1, 13)
+        ]
+        analyzer_outputs = {
+            "text.links.duplicates": {
+                "clusters": [
+                    {
+                        "cluster_id": "forward:overlap",
+                        "content_kind": "forward",
+                        "relation": "exact_duplicate",
+                        "representative_evidence_id": "msg-f1",
+                        "member_evidence_ids": ["msg-f1", "msg-f2"],
+                    },
+                ],
+                "repeat_senders": text_repeaters,
+            },
+            "media.duplicates": {
+                "repeat_senders": [
+                    {
+                        "sender": "u_rank_12_aaa",
+                        "media_repeats": 2,
+                        "sample_evidence_ids": ["msg-img-1", "msg-f2-child"],
+                        "top_evidence_ids": ["msg-img-1", "msg-f2"],
+                    },
+                ],
+            },
+        }
+        repeaters = extract_repeaters(analyzer_outputs, limit=20)
+        self.assertEqual(len(repeaters), 12)
+        rank12 = repeaters[-1]
+        self.assertEqual(rank12["sender_pseudonym"], "u_rank_12_aaa")
+        self.assertEqual(rank12["rank"], 12)
+        # 1 media (msg-f2 excluded because counted once in forward) + 1 forward + 5 text = 7
+        self.assertEqual(rank12["by_kind"]["media"], 1)
+        self.assertEqual(rank12["by_kind"]["forward"], 1)
+        self.assertEqual(rank12["repeat_count"], 7)
+
+        facts = build_facts(snapshot, analyzer_outputs)
+        fact_map = {fact["label"]: fact["value"] for fact in facts}
+        self.assertEqual(fact_map.get("repeater.12.rank"), 12)
+        entry = SummaryComposer(MockGenerationProvider([
+            {"banter": "u_rank_12_aaa 位居榜单第 12 位，共复读 7 次。"},
+        ])).render_banter(
+            facts,
+            {"repeater": rank12},
+            style="playful",
+            target_sender="u_rank_12_aaa",
+        )
+        self.assertEqual(entry["target_sender"], "u_rank_12_aaa")
 
 
 if __name__ == "__main__":

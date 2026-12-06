@@ -1,6 +1,8 @@
 import {useEffect,useState} from 'react'
 import {Database,Loader,Trash2} from 'lucide-react'
 import {Button} from '@/components/ui/button'
+import {Input} from '@/components/ui/input'
+import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
 import type {ChatlensRetentionStatus} from '@/types/chatlens'
 import {call} from './native'
 
@@ -80,13 +82,27 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
   return <section className="settings-card">
     <header className="settings-card-heading"><h3><Database/>分析数据保留</h3></header>
     <p className="text-sm text-muted-foreground">只删除分析工作区中的历史运行及其产物，不会修改微信原始消息或导出到其他位置的文件。未设置策略时不自动删除。</p>
-    <div className="space-y-2 text-sm">
-      <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useAge} onChange={event=>{setUseAge(event.target.checked);setConfirmPurge(false)}}/>保留最近<input type="number" min="1" max="3650" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={age} disabled={!useAge} onChange={event=>setAge(event.target.value)}/>天</label>
-      <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useRuns} onChange={event=>{setUseRuns(event.target.checked);setConfirmPurge(false)}}/>保留最近<input type="number" min="1" max="10000" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={maxRuns} disabled={!useRuns} onChange={event=>setMaxRuns(event.target.value)}/>次运行</label>
-      <label className="flex flex-wrap items-center gap-2"><input type="checkbox" className="size-4" checked={useSchedule} onChange={event=>{setUseSchedule(event.target.checked);setConfirmPurge(false)}}/>每<input type="number" min="1" max="168" className="h-9 w-24 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-transparent px-2 text-sm" value={scheduleHours} disabled={!useSchedule} onChange={event=>setScheduleHours(event.target.value)}/>小时自动清理一次</label>
+    <div className="space-y-2.5 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <SelectionCheckbox showLabel label="保留最近" checked={useAge} onCheckedChange={checked=>{setUseAge(checked);setConfirmPurge(false)}}/>
+        <Input type="number" min="1" max="3650" className="w-24" value={age} disabled={!useAge} onChange={event=>setAge(event.target.value)}/>
+        <span className="text-muted-foreground">天</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <SelectionCheckbox showLabel label="保留最近" checked={useRuns} onCheckedChange={checked=>{setUseRuns(checked);setConfirmPurge(false)}}/>
+        <Input type="number" min="1" max="10000" className="w-24" value={maxRuns} disabled={!useRuns} onChange={event=>setMaxRuns(event.target.value)}/>
+        <span className="text-muted-foreground">次运行</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <SelectionCheckbox showLabel label="每" checked={useSchedule} onCheckedChange={checked=>{setUseSchedule(checked);setConfirmPurge(false)}}/>
+        <Input type="number" min="1" max="168" className="w-24" value={scheduleHours} disabled={!useSchedule} onChange={event=>setScheduleHours(event.target.value)}/>
+        <span className="text-muted-foreground">小时自动清理一次</span>
+      </div>
     </div>
-    <p className="text-xs text-muted-foreground">{status?`当前 ${status.runs} 次运行，${status.active_runs} 个进行中。`:'正在读取保留状态…'}</p>
-    {status&&<p className="text-xs text-muted-foreground">{status.schedule_hours?`下次自动清理：${timeText(status.next_purge_at)}`:'定时清理未启用'}{status.last_purge_at?` · 上次清理：${timeText(status.last_purge_at)}`:''}</p>}
+    <div className="settings-path space-y-0.5 text-xs text-muted-foreground">
+      <p>{status?`当前 ${status.runs} 次运行，${status.active_runs} 个进行中。`:'正在读取保留状态…'}</p>
+      {status&&<p>{status.schedule_hours?`下次自动清理：${timeText(status.next_purge_at)}`:'定时清理未启用'}{status.last_purge_at?` · 上次清理：${timeText(status.last_purge_at)}`:''}</p>}
+    </div>
     <div className="flex flex-wrap gap-2">
       <Button size="sm" className="rounded-full" disabled={busy} onClick={()=>void save()}>{busy?<Loader size={14}/>:null}保存策略</Button>
       <Button size="sm" variant={confirmPurge?'destructive':'outline'} className="rounded-full" disabled={busy||!status} onClick={()=>void purge()}><Trash2 className="size-3.5"/>{confirmPurge?'确认清理':'立即清理'}</Button>

@@ -215,6 +215,7 @@ class SemanticClusteringResult:
     model_id: str | None = None
     questions: tuple[str, ...] = ()
     usage: TokenUsage = field(default_factory=TokenUsage)
+    repeat_senders: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "clusters", tuple(self.clusters))
@@ -223,6 +224,11 @@ class SemanticClusteringResult:
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
         object.__setattr__(self, "evidence_ids", tuple(self.evidence_ids))
         object.__setattr__(self, "questions", tuple(self.questions))
+        object.__setattr__(
+            self,
+            "repeat_senders",
+            tuple(MappingProxyType(dict(item)) for item in self.repeat_senders),
+        )
         if not isinstance(self.usage, TokenUsage):
             raise TypeError("usage must be TokenUsage")
 
@@ -236,6 +242,7 @@ class SemanticClusteringResult:
             "provider_id": self.provider_id,
             "model_id": self.model_id,
             "questions": list(self.questions),
+            "repeat_senders": [dict(item) for item in self.repeat_senders],
             "usage": {
                 "input_tokens": self.usage.input_tokens,
                 "output_tokens": self.usage.output_tokens,
@@ -249,6 +256,8 @@ class _Evidence:
     text: str
     sender: str
     sent_at: datetime
+    top_evidence_id: str
+    top_sender: str
 
 
 @dataclass
@@ -293,7 +302,13 @@ def _evidence_map(snapshot: Snapshot) -> dict[str, _Evidence]:
             evidence_id, text, sender, sent_at, children = stack.pop()
             if evidence_id in result:
                 raise SemanticClusteringInputError(f"duplicate evidence ID: {evidence_id}")
-            result[evidence_id] = _Evidence(text=text, sender=sender, sent_at=sent_at)
+            result[evidence_id] = _Evidence(
+                text=text,
+                sender=sender,
+                sent_at=sent_at,
+                top_evidence_id=message.message_id,
+                top_sender=message.sender_pseudonym,
+            )
             for child in reversed(children):
                 stack.append((
                     child.child_id,
@@ -563,6 +578,39 @@ class SemanticClusterer:
         if evidence_truncated:
             diagnostics.append(f"evidence_ids_truncated:{evidence_truncated}")
         review_clusters = sum(1 for cluster in finalized if cluster.review_required)
+        repeat_seen: set[tuple[str, str]] = set()
+        repeat_counts: dict[str, int] = {}
+        repeat_samples: dict[str, list[str]] = {}
+        for state in clusters:
+            if state.review_reasons:
+                continue
+            ordered_members = sorted(state.members, key=lambda item: (evidence[item].sent_at, item))
+            for member_id in ordered_members:
+                if member_id == state.representative:
+                    continue
+                ev = evidence[member_id]
+                sender = ev.top_sender
+                if not sender or sender == "system":
+                    continue
+                dedup = (sender, ev.top_evidence_id)
+                if dedup in repeat_seen:
+                    continue
+                repeat_seen.add(dedup)
+                repeat_counts[sender] = repeat_counts.get(sender, 0) + 1
+                bucket = repeat_samples.setdefault(sender, [])
+                if member_id not in bucket and len(bucket) < 8:
+                    bucket.append(member_id)
+        repeat_senders = tuple(
+            {
+                "sender": sender,
+                "semantic_repeats": count,
+                "sample_evidence_ids": repeat_samples.get(sender, []),
+            }
+            for sender, count in sorted(
+                repeat_counts.items(),
+                key=lambda item: (-item[1], item[0]),
+            )[:50]
+        )
         if review_clusters:
             diagnostics.append(f"review_required_clusters:{review_clusters}")
         if fatal_error_type is not None:
@@ -603,6 +651,7 @@ class SemanticClusterer:
             model_id=capabilities.model_id,
             questions=tuple(question.value for question in questions),
             usage=usage,
+            repeat_senders=repeat_senders,
         )
 
     def _join(

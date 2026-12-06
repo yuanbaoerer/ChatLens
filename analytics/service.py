@@ -11,6 +11,7 @@ phases; the preview says so and start refuses rather than pretending to run them
 """
 from __future__ import annotations
 
+import base64
 import math
 import json
 import os
@@ -41,13 +42,15 @@ from analytics.periods import (
     period_for,
 )
 from analytics.privacy import ensure_private_directory, ensure_private_file, redact_text
+from analytics.prompts import BANTER_STYLES, banter_prompt_hash
 from analytics.providers.decision import DecisionPolicy, DecisionProvider
-from analytics.providers.generation import GenerationProvider
+from analytics.providers.generation import GenerationError, GenerationProvider
 from analytics.reporting.export import (
     ExportOptions,
     RedactionPreview,
     export_report_html,
     export_report_json,
+    export_report_png,
     preview_export as build_export_preview,
     write_report_export,
 )
@@ -58,6 +61,11 @@ from analytics.reporting.report import (
     lookup_evidence,
 )
 from analytics.reporting.quotes import SourceQuote, select_source_quotes
+from analytics.reporting.summary import (
+    SummaryComposer,
+    SummaryError,
+    build_facts_from_records,
+)
 
 AI_STAGES = frozenset({"jev", "objective_roast", "topics"})
 _AI_STAGE_ANALYZER_IDS = {
@@ -67,6 +75,7 @@ _AI_STAGE_ANALYZER_IDS = {
 }
 _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed", "not_requested")
 _QUOTE_SELECTION_FILE = "selected-quotes.json"
+_BANTER_CACHE_FILE = "banter-cache.json"
 
 
 class WorkflowError(RuntimeError):
@@ -908,6 +917,49 @@ class WorkflowService:
     def _quote_selection_path(self, run_id: str) -> Path:
         return self.analysis_service.run_workspace(run_id) / _QUOTE_SELECTION_FILE
 
+    def _banter_cache_path(self, run_id: str) -> Path:
+        return self.analysis_service.run_workspace(run_id) / _BANTER_CACHE_FILE
+
+    def _read_banter_cache(self, run_id: str) -> dict[str, Any]:
+        default: dict[str, Any] = {"active_key": None, "entries": {}}
+        try:
+            payload = json.loads(self._banter_cache_path(run_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+        if not isinstance(payload, Mapping):
+            return default
+        entries_raw = payload.get("entries")
+        entries: dict[str, dict[str, Any]] = {}
+        if isinstance(entries_raw, Mapping):
+            for key, item in entries_raw.items():
+                if isinstance(key, str) and isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                    entries[key] = dict(item)
+        active = payload.get("active_key")
+        return {
+            "active_key": active if isinstance(active, str) and active in entries else None,
+            "entries": entries,
+        }
+
+    def _write_banter_cache(self, run_id: str, cache: Mapping[str, Any]) -> None:
+        path = self._banter_cache_path(run_id)
+        ensure_private_directory(path.parent, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_key": cache.get("active_key"),
+                    "entries": dict(cache.get("entries") or {}),
+                },
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+        ensure_private_file(temporary)
+        os.replace(temporary, path)
+        ensure_private_file(path)
+
     def _read_quote_selection(self, run_id: str) -> tuple[SourceQuote, ...]:
         try:
             payload = json.loads(self._quote_selection_path(run_id).read_text(encoding="utf-8"))
@@ -1021,7 +1073,183 @@ class WorkflowService:
                 report,
                 selected_quotes=tuple(quote.to_dict() for quote in selected),
             )
+        banter_cache = self._read_banter_cache(run_id)
+        if report.banter is not None and (banter_cache["entries"] or banter_cache["active_key"]):
+            merged_banter = dict(report.banter)
+            merged_entries = {
+                key: dict(val)
+                for key, val in (merged_banter.get("entries") or {}).items()
+                if isinstance(val, Mapping)
+            }
+            merged_entries.update(banter_cache["entries"])
+            active_key = banter_cache["active_key"]
+            if not isinstance(active_key, str) or active_key not in merged_entries:
+                active_key = merged_banter.get("active_key")
+            merged_banter["entries"] = merged_entries
+            merged_banter["active_key"] = active_key
+            report = replace(report, banter=merged_banter)
         return report
+
+    def generate_banter(
+        self,
+        run_id: str,
+        *,
+        style: str = "playful",
+        target_sender: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Generate or reuse grounded multi-style banter for a completed run."""
+        if not isinstance(style, str) or style not in BANTER_STYLES:
+            raise WorkflowError(f"unsupported banter style: {style}")
+        if target_sender is not None and (not isinstance(target_sender, str) or not target_sender.strip()):
+            raise WorkflowError("target_sender must be a non-empty string or None")
+        if not isinstance(force, bool):
+            raise WorkflowError("force must be a boolean")
+        target = target_sender.strip() if target_sender is not None else None
+
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        if record.status not in (RunStatus.succeeded, RunStatus.partial):
+            raise WorkflowError("banter requires a completed or partial analysis run")
+
+        report_obj = self.report(run_id)
+        report_dict = report_obj.to_dict()
+        repeater_item: Mapping[str, Any] | None = None
+        if target is not None:
+            repeater_item = next(
+                (item for item in report_dict.get("repeaters", ()) if item.get("sender_pseudonym") == target),
+                None,
+            )
+            if repeater_item is None:
+                raise WorkflowError("target_sender is not a repeater in this run")
+
+        target_key = f"member:{target}" if target is not None else "group"
+        entry_key = f"{target_key}:{style}"
+        expected_hash = banter_prompt_hash(style)
+        cache = self._read_banter_cache(run_id)
+
+        if not force:
+            cached_entry = cache["entries"].get(entry_key)
+            if isinstance(cached_entry, Mapping) and cached_entry.get("prompt_hash") == expected_hash:
+                if cache.get("active_key") != entry_key:
+                    cache["active_key"] = entry_key
+                    self._write_banter_cache(run_id, cache)
+                return {
+                    "run_id": run_id,
+                    "cached": True,
+                    "entry": dict(cached_entry),
+                    "banter": self.report(run_id).to_dict()["banter"],
+                }
+            seeded = ((report_dict.get("banter") or {}).get("entries") or {}).get(entry_key)
+            if entry_key == "group:playful" and isinstance(seeded, Mapping) and str(seeded.get("text") or "").strip():
+                cache["entries"][entry_key] = dict(seeded)
+                cache["active_key"] = entry_key
+                self._write_banter_cache(run_id, cache)
+                return {
+                    "run_id": run_id,
+                    "cached": True,
+                    "entry": dict(seeded),
+                    "banter": self.report(run_id).to_dict()["banter"],
+                }
+
+        if self._generation_provider is None or getattr(self._generation_provider, "enabled", True) is not True:
+            raise WorkflowUnavailable("generation provider is not configured")
+
+        stage_outputs = {
+            stage.analyzer_id: stage.output
+            for stage in record.stages
+            if stage.status is StageStatus.succeeded
+        }
+        facts = build_facts_from_records(
+            record.coverage,
+            time_range_start=record.time_range.start.isoformat() if record.time_range.start else None,
+            time_range_end=record.time_range.end.isoformat() if record.time_range.end else None,
+            timezone_name=record.timezone,
+            total_messages=int(record.coverage.get("total_top_level", 0)),
+            analyzer_outputs=stage_outputs,
+        )
+        narrative = report_dict.get("narrative") or {}
+        topics_data = report_dict.get("topics") or {}
+        repetition = report_dict.get("repetition") or {}
+        facts_list = list(facts)
+        next_idx = len(facts_list) + 1
+        seen_labels = {str(item.get("label") or "") for item in facts_list}
+        overall_rep = repetition.get("overall") if isinstance(repetition.get("overall"), Mapping) else {}
+        for key in ("eligible_messages", "analyzed_messages", "confirmed_duplicate_messages"):
+            val = overall_rep.get(key)
+            label = f"repetition.overall.{key}"
+            if isinstance(val, int) and not isinstance(val, bool) and label not in seen_labels:
+                facts_list.append({"id": f"F{next_idx}", "label": label, "value": val, "text": f"{label} = {val}"})
+                seen_labels.add(label)
+                next_idx += 1
+        sep_counts = repetition.get("separate_counts") if isinstance(repetition.get("separate_counts"), Mapping) else {}
+        for key, val in sorted(sep_counts.items()):
+            label = f"repetition.separate_counts.{key}"
+            if isinstance(val, int) and not isinstance(val, bool) and label not in seen_labels:
+                facts_list.append({"id": f"F{next_idx}", "label": label, "value": val, "text": f"{label} = {val}"})
+                seen_labels.add(label)
+                next_idx += 1
+
+        raw_objective = str(narrative.get("objective") or "")
+        objective_clean = (
+            redact_text(raw_objective, max_chars=2000, terms=self._redact_terms)
+            if raw_objective
+            else ""
+        )
+        topic_labels = [
+            redact_text(str(item.get("label")), max_chars=120, terms=self._redact_terms)
+            for item in (topics_data.get("topics") or narrative.get("topics") or ())
+            if isinstance(item, Mapping) and str(item.get("label") or "").strip()
+        ][:8]
+        if target is not None and repeater_item is not None:
+            context_payload: dict[str, Any] = {
+                "repeater": {
+                    "rank": repeater_item.get("rank"),
+                    "sender_pseudonym": repeater_item.get("sender_pseudonym"),
+                    "repeat_count": repeater_item.get("repeat_count"),
+                    "total_messages": repeater_item.get("total_messages"),
+                    "by_kind": repeater_item.get("by_kind"),
+                    "short_phrase_repeats": repeater_item.get("short_phrase_repeats"),
+                },
+                "objective": objective_clean,
+                "topic_labels": topic_labels,
+            }
+        else:
+            context_payload = {
+                "overall_repetition": repetition.get("overall", {}),
+                "separate_counts": repetition.get("separate_counts", {}),
+                "objective": objective_clean,
+                "topic_labels": topic_labels,
+                "top_repeaters": [
+                    {
+                        "rank": item.get("rank"),
+                        "repeat_count": item.get("repeat_count"),
+                        "by_kind": item.get("by_kind"),
+                    }
+                    for item in report_dict.get("repeaters", ())[:3]
+                ],
+            }
+
+        try:
+            entry = SummaryComposer(self._generation_provider).render_banter(
+                facts_list,
+                context_payload,
+                style=style,
+                target_sender=target,
+            )
+        except (SummaryError, GenerationError) as error:
+            raise WorkflowError(str(error)) from error
+
+        cache["entries"][entry_key] = entry
+        cache["active_key"] = entry_key
+        self._write_banter_cache(run_id, cache)
+        return {
+            "run_id": run_id,
+            "cached": False,
+            "entry": entry,
+            "banter": self.report(run_id).to_dict()["banter"],
+        }
 
     def evidence(
         self,
@@ -1077,11 +1305,25 @@ class WorkflowService:
             raise ValueError("save must be a boolean")
         report = self.report(run_id)
         selected = self._effective_export_options(options)
-        preview = build_export_preview(report, format=format, options=selected, destination="local_file")
-        content = (
-            export_report_html(report, selected)
-            if format == "html"
-            else export_report_json(report, selected)
+        if format == "png":
+            raw_bytes = export_report_png(report, selected)
+            content: str = base64.b64encode(raw_bytes).decode("ascii")
+            encoding = "base64"
+            byte_len = len(raw_bytes)
+        else:
+            content = (
+                export_report_html(report, selected)
+                if format == "html"
+                else export_report_json(report, selected)
+            )
+            encoding = "utf-8"
+            byte_len = len(content.encode("utf-8"))
+        preview = build_export_preview(
+            report,
+            format=format,
+            options=selected,
+            destination="local_file",
+            precomputed_bytes=byte_len,
         )
         relative_path: str | None = None
         if save:
@@ -1092,6 +1334,7 @@ class WorkflowService:
         return {
             "run_id": run_id,
             "format": format,
+            "encoding": encoding,
             "redaction_preview": preview.to_dict(),
             "content": content,
             "relative_path": relative_path,
@@ -1105,8 +1348,8 @@ class WorkflowService:
         format: str = "html",
         options: ExportOptions | None = None,
     ) -> dict[str, Any]:
-        if format not in ("html", "json"):
-            raise ValueError("format must be 'html' or 'json'")
+        if format not in ("html", "json", "png"):
+            raise ValueError("format must be 'html', 'json' or 'png'")
         target = Path(directory).expanduser()
         if not target.is_absolute():
             raise ValueError("export directory must be absolute")
@@ -1116,29 +1359,36 @@ class WorkflowService:
             raise ValueError("export directory must be a directory")
         report = self.report(run_id)
         selected = self._effective_export_options(options)
+        if format == "png":
+            raw_bytes = export_report_png(report, selected)
+        else:
+            content = (
+                export_report_html(report, selected)
+                if format == "html"
+                else export_report_json(report, selected)
+            )
+            raw_bytes = content.encode("utf-8")
         preview = build_export_preview(
             report,
             format=format,
             options=selected,
             destination="local_file",
-        )
-        content = (
-            export_report_html(report, selected)
-            if format == "html"
-            else export_report_json(report, selected)
+            precomputed_bytes=len(raw_bytes),
         )
         name = report.group_name or report.group_id or "report"
         if selected.redact:
             name = redact_text(name, max_chars=120, terms=selected.redact_terms)
         path = _unique_export_path(target, name, format)
-        path.write_text(content, encoding="utf-8")
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_bytes(raw_bytes)
+        os.replace(temporary, path)
         return {
             "run_id": run_id,
             "format": format,
             "redaction_preview": preview.to_dict(),
             "path": str(path),
             "filename": path.name,
-            "bytes": len(content.encode("utf-8")),
+            "bytes": len(raw_bytes),
         }
 
     def delete_run(self, run_id: str) -> bool:
@@ -1314,6 +1564,17 @@ class WorkflowActions:
                 )
             except (TypeError, ValueError) as error:
                 raise WorkflowError(str(error)) from error
+        if action == "chatlens_banter_generate":
+            run_id = _run_id(payload)
+            style = payload.get("style", "playful")
+            target_sender = payload.get("target_sender")
+            force = payload.get("force", False)
+            return self.workflow.generate_banter(
+                run_id,
+                style=style,
+                target_sender=target_sender,
+                force=force,
+            )
         if action == "chatlens_delete_run":
             return {"deleted": self.workflow.delete_run(_run_id(payload))}
         raise WorkflowError("unsupported action")
@@ -1349,6 +1610,9 @@ def _parse_export_options(value: Any) -> ExportOptions:
         "include_canonical_urls",
         "redact_terms",
         "title",
+        "theme_mode",
+        "accent",
+        "banter_key",
     }
     if set(value) - allowed:
         raise WorkflowError("export options contain unknown keys")
@@ -1360,6 +1624,9 @@ def _parse_export_options(value: Any) -> ExportOptions:
             include_canonical_urls=value.get("include_canonical_urls", False),
             redact_terms=value.get("redact_terms", ()),
             title=value.get("title"),
+            theme_mode=value.get("theme_mode", "light"),
+            accent=value.get("accent", "violet"),
+            banter_key=value.get("banter_key"),
         )
     except (TypeError, ValueError) as error:
         raise WorkflowError(str(error)) from error
