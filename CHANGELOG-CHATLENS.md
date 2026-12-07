@@ -1,0 +1,38 @@
+# ChatLens 更新记录
+
+本文件专门记录 **ChatLens（Fork 自 [mofan6/Moect](https://github.com/mofan6/Moect)）** 的二开功能演进、配置修复与上游同步节点，以便与根目录保留的上游 [CHANGELOG.md](CHANGELOG.md) 清晰隔离。
+
+---
+
+## 2026-12-07
+
+### 上游同步与 OpenCode Go 配置优化（`1f53a13`）
+- **同步 Moect `1.4.0`**（`sync/upstream-1.4.0` @ `7fe8b00`，合并 `upstream/main` @ `6c658e0`）：吸收会话预览时间带入导出弹窗、磨砂弹窗复用、朋友圈/收藏/表情包去重读取优化与启动组件报错提示等上游改进，完整保留 Fork 发行隔离（空 `ui/online-config.json`、`Moect ChatLens` 安装标识）与 `_chatlens` 桥接。
+- **OpenCode Go 默认配置与连接体验修复**（`fix/opencode-go-provider-ux` @ `5d2b4e7`）：
+  - 更新 `OPENCODE_GO_GENERATION_ENDPOINT` 为 `https://opencode.ai/inference/go/openai/v1/chat/completions`，支持 `/inference/go`、`/zen/go/v1`、`/v1` 等常见短路径自动补全。
+  - 为各预设提供独立默认模型（`opencode-go` 默认 `glm-5`、`opencode-zen` 默认 `qwen3-coder`）与推荐列表 `suggested_models`，切换预设时自动刷新默认模型。
+  - 为 `opencode-*` 预设新增可配置 `session_id`（默认 `ses_chatlens_<16hex>`，作为 `x-opencode-session` 请求头发送）。
+  - 新增桌面端“拉取模型”（`chatlens_providers_models`，支持 `/openai/v1/models` 404 自动回退 `/v1/models`）与草稿“测试连接”（`chatlens_providers_test`，附带 HTTP 401/403/404 排查建议），接入 `PillDropdown frosted` 推荐与实时模型下拉。
+
+---
+
+## 2026-12-06
+
+### CL-19：桌面 AI 配置打通、`chatrecord` 整包判重、有据打趣、PNG 海报与 UI 风格统一（`c5a233e`）
+- **桌面端 Jev / LLM 模型配置链路**：新增 `analytics/provider_config.py` 与设置页配置组件 `ProviderSettings.tsx`；API Key 在 Windows 使用 current-user DPAPI 加密持久化，非 Windows 宿主仅保留内存态；分析预览页支持逐项勾选与外发范围确认。
+- **`chatrecord` 合并转发整包判重**：分析器升级至 v2 签名逻辑，将未截断的合并转发记录按有序规范化子消息摘要整包去重，并防止含图转发包在文本与媒体维度重复累计次数，精准归属群内转发发送者。
+- **火星群友榜与 4 风格有据打趣**：支持 `温和调侃`、`火星救援播报`、`群聊颁奖词`、`鲁迅文风` 四种打趣生成与本地缓存重写，严格校验统计数字事实与化名边界。
+- **本地 `1080px` PNG 总结海报导出**：使用 Pillow 与 `HarmonyOS Sans SC` 离线生成长图海报，跟随主题模式与 8 种强调色，默认对导出用户名进行 `member_#N` 脱敏。
+- **Moect 二开客户端 UI 对齐**：统一使用 `PillDropdown`、`SelectionCheckbox`、`Switch`、`DialogContent frosted`、`toast` 与语义样式。
+
+---
+
+## 早期演进（CL-00 ~ CL-18，PR #26 ~ #32）
+
+- 完成 Phase 0 上游源码与覆盖度审计、只读 SQLite / JSONL 数据适配器与不可变快照模型。
+- 实现图片 / GIF / 表情 / 文本 / 链接多维重复检测、语义聚类与 Jev / LLM Provider 隔离适配与评估框架。
+- 完成 Fork 独立打包与发行身份隔离（PR #26）、桌面端分析页与桥接接入（PR #28）、引用摘录与周期选择器（PR #29）、数据保留策略与导出交互（PR #30）、定时清理配置（PR #31）以及 Review 安全加固（PR #32）。
+
+---
+
+关于上游 Moect 自身版本历史，请参阅 [CHANGELOG.md](CHANGELOG.md)。

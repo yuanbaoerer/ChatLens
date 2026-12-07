@@ -1,6 +1,6 @@
-# ChetLens — product definition
+# ChatLens — product definition
 
-Status: proposed MVP. Repository name follows the existing fork ChetLens; ChatLens was the discussion codename. Upstream Moect is the data acquisition and desktop foundation. The user has manually confirmed Moect works on Windows; coverage of individual message/media types is not yet measured.
+Status: active fork MVP (repository `yuanbaoerer/ChatLens`; `ChetLens` was an early spelling typo). Upstream Moect is the data acquisition and desktop foundation. The user has manually confirmed Moect works on Windows; coverage of individual message/media types is not yet measured.
 
 ## User journey
 Open desktop application → connect via existing Moect workflow or load authorized local export → select one group and date range (7 days, 30 days, custom) → preview coverage and select analyzers → analyze → view report and drill down to original messages → export a redacted HTML/JSON report.

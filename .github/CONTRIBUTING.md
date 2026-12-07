@@ -1,22 +1,22 @@
-# 参与 Moect
+# 参与 ChatLens
 
-欢迎报告问题、改进文档、补充测试和提交代码。提交前请先阅读 [使用指南](../docs/usage.md) 和本说明。开发环境与打包步骤见 [构建指南](../docs/build.md)。
+欢迎报告问题、改进文档、补充测试和提交代码。提交前请先阅读 [项目说明](../README.md)、[Moect 基础使用指南](../docs/usage.md) 和本说明。开发环境与打包步骤见 [混合开发环境指南](../docs/chatlens/dev-environment.md) 与 [构建指南](../docs/build.md)。
 
-Moect 目前面向 Windows x64 和微信 4.x，主要读取、整理与导出用户本机已有的聊天记录、朋友圈和表情包。维护者会结合项目方向、影响范围和可用时间安排工作，不承诺每个建议都会实现或固定回复、发布期限。
+ChatLens 是基于 GPL-3.0 项目 [Moect](https://github.com/mofan6/Moect) 二次开发的独立个人分支，面向 Windows x64 与微信 4.x，专注于本机群聊复读分析、有据打趣总结、脱敏长图海报及离线归档，同时保留 Moect 的本地读取与导出基础。修改时请尽量保持上游 `wx4/`、`core/` 与 UI 接缝克制，以便持续合并上游更新；维护者会结合项目方向、影响范围和可用时间安排工作，不承诺每个建议都会实现或固定回复、发布期限。
 
 ## 反馈问题
 
-1. 先查看 [最新发行版](https://github.com/mofan6/Moect/releases/latest)、使用指南，以及 [已有 Issue（包括已关闭项）](https://github.com/mofan6/Moect/issues?q=is%3Aissue)。方便时用最新正式版复核，并注明结果；不要为排查问题删除原始记录或唯一备份。
-2. 从 [问题反馈入口](https://github.com/mofan6/Moect/issues/new/choose) 选择合适的模板。一条 Issue 尽量只讨论一个问题；相同问题可在原讨论补充新证据。
-3. 报告缺陷时请提供 Moect 完整版本和发行形式、Windows 版本、微信完整版本、复现步骤、预期结果、实际结果，以及脱敏后的错误提示。源码版请同时提供提交号。
+1. 先查看 [项目说明](../README.md)、[更新记录](../CHANGELOG-CHATLENS.md)，以及 [已有 Issue（包括已关闭项）](https://github.com/yuanbaoerer/ChatLens/issues?q=is%3Aissue)。方便时用最新代码复核，并注明结果；不要为排查问题删除原始记录或唯一备份。
+2. 从 [问题反馈入口](https://github.com/yuanbaoerer/ChatLens/issues/new/choose) 选择合适的模板。一条 Issue 尽量只讨论一个问题；相同问题可在原讨论补充新证据。
+3. 报告缺陷时请提供运行方式或源码提交号、Windows 版本、微信完整版本、复现步骤、预期结果、实际结果，以及脱敏后的错误提示；涉及 AI 配置时请注明所使用的预设名称或脱敏后的问题现象。
 4. 如无法确认某项信息，请直接注明；偶发问题请描述出现频率及最后一次正常的版本。日志不是必需项，只提交定位所需的最小片段。
 
 ### 隐私与脱敏
 
 Issue、PR 和附件通常对所有人公开。提交前请自行检查文本、截图、日志、文件名和链接：
 
-- 不上传真实聊天数据库、聊天导出、私人图片或完整账号缓存目录。
-- 不公开数据库或媒体密钥、密码、Token、Cookie、签名私钥，以及带有授权信息的 CDN 链接。
+- 不上传真实聊天数据库、聊天导出、分析报告、私人图片或完整账号缓存目录。
+- 不公开 API Key、`providers.json`、数据库或媒体密钥、密码、Token、Cookie、签名私钥，以及带有授权信息的 CDN 链接。
 - 隐去微信号、联系人和群名、头像、聊天正文、手机号、二维码，以及本地路径中的个人信息。用虚构账号和通用目录代替。
 - 优先提供合成数据库、虚构媒体或可公开的最小样例。不要通过公开附件分享未经脱敏的数据，也不要将真实记录交给第三方在线服务处理。
 
@@ -56,9 +56,10 @@ Issue、PR 和附件通常对所有人公开。提交前请自行检查文本、
 - 纯文档、模板或拼写变更：检查内容、链接和格式即可，无需运行整套应用测试。
 - 提交前运行 `git diff --check`。不要提交本机配置、缓存、构建产物或用户数据。
 
-例如，修改图片恢复逻辑时可运行：
+例如，运行 ChatLens 分析核心全量测试，或检查图片恢复基线测试：
 
 ```powershell
+python -m unittest discover -s tests/analytics -p "test_*.py"
 python -m unittest tests.test_image_recovery tests.test_issue_media_recovery
 ```
 
@@ -75,7 +76,7 @@ npm ci --prefix frontend
 npm run build --prefix frontend
 ```
 
-界面测试可能依赖 Windows、Microsoft Edge / WebView2 和额外测试工具，详见相关测试文件；如果跳过、失败或环境不满足，请如实记录。不要为运行测试配置生产发布凭据或使用真实聊天数据。
+界面测试可能依赖 Windows、Microsoft Edge / WebView2 和额外测试工具，详见相关测试文件；如果跳过、失败或环境不满足，请如实记录。不要为运行测试配置生产发布凭据、真实 API Key 或使用真实聊天数据，也不要将本地 `providers.json` 或导出报告提交到仓库。
 
 解析、资源读取和导出逻辑的验证应根据改动覆盖缺失或损坏文件、取消与超时、账号隔离等相关边界。保持原始数据只读，避免将敏感信息写入日志。验证结果只能说明实际测试过的范围，不能保证覆盖所有微信版本和账号环境。
 

@@ -1,6 +1,6 @@
-# ChetLens agent instructions
+# ChatLens agent instructions
 
-ChetLens is a Windows-first analytics extension of Moect. Read docs/chatlens/00-product-design.md and 09-roadmap.md before implementation; use the remaining design documents as contracts. Do not implement beyond the active issue.
+ChatLens is a Windows-first analytics extension of Moect. Read docs/chatlens/00-product-design.md and 09-roadmap.md before implementation; use the remaining design documents as contracts. Do not implement beyond the active issue.
 
 - Preserve upstream GPL-3.0 notices, original behavior and Git history. Inspect actual source before selecting integration seams; do not rewrite data access, credential acquisition, database decoding, export or updater.
 - Reuse existing Python 3.11, pywebview/WebView2 and React/TypeScript architecture. Keep analytics logic separate from UI and upstream internals. Do not introduce agent orchestration, cloud server, independent model gateway or new frontend stack.

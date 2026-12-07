@@ -1,12 +1,12 @@
 name: 问题反馈
-description: 报告连接、预览、导出或界面等功能的异常。
+description: 报告 ChatLens 群聊分析、AI 模型配置、导出或微信连接等功能的异常。
 title: "[Bug] "
 body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈。请先阅读[使用指南](https://github.com/mofan6/Moect/blob/main/docs/usage.md)和[贡献指南](https://github.com/mofan6/Moect/blob/main/.github/CONTRIBUTING.md)，搜索包含已关闭项的已有 Issue。
-        这里是公开讨论区，请勿上传聊天数据库、聊天导出、真实媒体、密钥或账号凭据。截图、错误信息、本地路径和链接请先脱敏。
+        感谢反馈。请先阅读[项目说明](https://github.com/yuanbaoerer/ChatLens/blob/main/README.md)、[Moect 使用指南](https://github.com/yuanbaoerer/ChatLens/blob/main/docs/usage.md)和[贡献指南](https://github.com/yuanbaoerer/ChatLens/blob/main/.github/CONTRIBUTING.md)，并搜索包含已关闭项的已有 Issue。
+        这里是公开讨论区，请勿上传聊天数据库、聊天导出、分析报告、真实媒体、`providers.json`、API Key、微信密钥或账号凭据。截图、错误信息、本地路径和链接请先脱敏。
   - type: checkboxes
     id: checks
     attributes:
@@ -19,8 +19,8 @@ body:
   - type: input
     id: moect-version
     attributes:
-      label: Moect 完整版本
-      description: 从软件或发行包确认版本；源码版请附提交号。无法启动时可填写安装包或 ZIP 文件名。
+      label: ChatLens / Moect 版本或提交号
+      description: 从软件或发行包确认版本；源码运行请附当前提交号（`git rev-parse --short HEAD`）。无法启动时可填写安装包或 ZIP 文件名。
       placeholder: "版本号 / 发行包文件名 / 源码提交号"
     validations:
       required: true
@@ -74,7 +74,7 @@ body:
     id: actual
     attributes:
       label: 实际结果
-      description: 描述具体异常和错误提示；图片问题请区分微信本机能否打开原图，以及 Moect 预览或导出哪个环节失败。
+      description: 描述具体异常、界面提示和报错阶段（如连接微信、群聊分析、模型测试/拉取或导出）；图片/媒体问题请区分微信本机能否打开原图。
     validations:
       required: true
   - type: textarea
@@ -88,6 +88,6 @@ body:
     attributes:
       label: 脱敏后的错误信息、截图或最小样例（可选）
       description: |
-        只附定位所需的最小片段。不要上传整个诊断目录、数据库、真实聊天导出、私人图片或内存转储。
+        只附定位所需的最小片段。不要上传整个诊断目录、数据库、真实聊天导出、分析报告、私人图片或内存转储。
         隐去微信号、联系人和群名、头像、聊天正文、手机号、二维码、路径中的个人信息及带授权参数的链接。
-        请勿公开任何数据库 / 媒体密钥、密码、Token 或 Cookie；不能安全脱敏时可留空。
+        请勿公开任何 API Key、`providers.json`、数据库 / 媒体密钥、密码、Token 或 Cookie；不能安全脱敏时可留空。
