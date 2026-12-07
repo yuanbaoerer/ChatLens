@@ -254,6 +254,7 @@ export interface ChatlensProviderSectionStatus{
   model:string
   api_key_env:string
   timeout_seconds:number
+  session_id?:string|null
   has_saved_key:boolean
   has_session_key:boolean
   has_env_key:boolean
@@ -267,8 +268,24 @@ export interface ChatlensProviderPreset{
   label:string
   endpoint:string|null
   default_model:string
+  suggested_models?:string[]
   api_key_env:string
   requires_endpoint:boolean
+}
+
+export interface ChatlensProviderModelsResult{
+  models:string[]
+  endpoint_host:string
+  models_url:string
+}
+
+export interface ChatlensProviderTestResult{
+  ok:boolean
+  kind:string
+  endpoint_host:string
+  model_id:string
+  latency_ms:number
+  used_session_header:boolean
 }
 
 export interface ChatlensProvidersStatus{
