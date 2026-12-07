@@ -3,17 +3,15 @@
 import { useState, useEffect, useRef, useId } from "react"
 import { call } from "@/src/native"
 import {ArchiveOptions,useArchivePreferences} from "@/src/ArchiveOptions"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogTitle, type DialogTriggerShape } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Progress } from "@/components/ui/progress"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { DateRangePicker } from "@/components/ui/date-range-picker"
-import { CheckCircle2, XCircle, Users, User, FolderOpen, HelpCircle } from "lucide-react"
+import { Users, User, FolderOpen, HelpCircle } from "lucide-react"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip"
-import { Loader } from "@/components/ui/loader"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { toggleSkipResourceType, type SkipDownloadResourceType } from "@/lib/skip-resource-types"
 import { EXPORT_OPTION_TOOLTIPS } from "@/lib/export-option-tooltips"
@@ -29,23 +27,18 @@ export interface BatchExportItem {
   type: 'group' | 'friend'
   id: string
   name: string
-  chatType: number
-  peerUid: string
-  peerUin?: string
   avatarUrl?: string
 }
 
-export type ExportProgressCallback = (
-  index: number,
-  status: 'success' | 'failed',
-  error?: string
-) => void
+export type ExportDateRange = {start: string; end: string}
 
 interface BatchExportDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   items: BatchExportItem[]
-  onExport: (config: BatchExportConfig, onProgress?: ExportProgressCallback) => Promise<void>
+  initialDateRange?: ExportDateRange
+  triggerShape?: DialogTriggerShape
+  onExport: (config: BatchExportConfig) => Promise<void>
 }
 
 export interface BatchExportConfig {
@@ -58,31 +51,17 @@ export interface BatchExportConfig {
   includeAvatars: boolean
   allowRemoteMedia: boolean
   skipDownloadResourceTypes?: SkipDownloadResourceType[]
-  outputDir: string
   keywords: string
   archiveZip: boolean
   archiveEncrypt: boolean
   archivePassword?: string
 }
 
-export interface BatchExportProgress {
-  current: number
-  total: number
-  currentItem: string
-  status: 'idle' | 'running' | 'completed' | 'failed'
-  results: Array<{
-    name: string
-    status: 'success' | 'failed' | 'pending'
-    error?: string
-  }>
-}
-
-
 function ExportSwitch({id,title,description,checked,disabled,onChange}:{id:string,title:string,description:string,checked:boolean,disabled?:boolean,onChange:(value:boolean)=>void}) {
   return <div className="flex items-center justify-between gap-6 px-5 py-4"><div className="min-w-0"><label htmlFor={id} className="block text-[13px] font-medium cursor-pointer">{title}</label><p id={id+'-description'} className="text-[12px] text-muted-foreground leading-relaxed mt-1">{description}</p></div><Switch id={id} aria-describedby={id+'-description'} checked={checked} disabled={disabled} onCheckedChange={onChange}/></div>
 }
 
-export function BatchExportDialog({ open, onOpenChange, items, onExport }: BatchExportDialogProps) {
+export function BatchExportDialog({ open, onOpenChange, items, initialDateRange, triggerShape, onExport }: BatchExportDialogProps) {
   const didInitRef = useRef(false)
   const pathHeadingId = useId()
   const keywordsHeadingId = useId()
@@ -90,12 +69,14 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
   const [timeRange, setTimeRange] = useState<'all' | 'recent' | 'custom'>('all')
   const [customStartDate, setCustomStartDate] = useState('')
   const [customEndDate, setCustomEndDate] = useState('')
-  const [dateError, setDateError] = useState<string | null>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  const invalidDateRange = timeRange === "custom" && (!customStartDate && !customEndDate ||
+    !!customStartDate && !!customEndDate && customEndDate < customStartDate)
   const [isExporting, setIsExporting] = useState(false)
   
   const [itemsPage,setItemsPage]=useState(0)
   const itemPages=Math.max(1,Math.ceil(items.length/100)),itemPage=Math.min(itemsPage,itemPages-1)
-  const itemRows=items.slice(itemPage*100,itemPage*100+100).map((item,index)=>({item,index:itemPage*100+index}))
+  const itemRows=items.slice(itemPage*100,itemPage*100+100)
   useEffect(()=>{setItemsPage(0)},[open,items.length])
   const [includeSystemMessages, setIncludeSystemMessages] = useState(true)
   const [quickExport, setQuickExport] = useState(false)
@@ -106,25 +87,15 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
   const [keywords, setKeywords] = useState('')
   const packaging=useArchivePreferences(open)
   const {zip:archiveZip,encrypt:archiveEncrypt,password:archivePassword}=packaging
-  // Issue #134: 友好文件名格式
-  
-  const [progress, setProgress] = useState<BatchExportProgress>({
-    current: 0,
-    total: 0,
-    currentItem: '',
-    status: 'idle',
-    results: []
-  })
-
   // 对话框打开时重置所有状态
   useEffect(() => {
     if (didInitRef.current) return
     if (open) {
       setFormat('HTML')
-      setTimeRange('all')
-      setCustomStartDate('')
-      setCustomEndDate('')
-      setDateError(null)
+      setTimeRange(initialDateRange ? 'custom' : 'all')
+      setCustomStartDate(initialDateRange?.start || '')
+      setCustomEndDate(initialDateRange?.end || '')
+      setSubmitError(null)
       setIsExporting(false)
       setIncludeSystemMessages(true)
       setQuickExport(false)
@@ -133,16 +104,9 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
       setSkipDownloadResourceTypes(undefined)
       setOutputDir('')
       setKeywords('')
-      setProgress({
-        current: 0,
-        total: items.length,
-        currentItem: '',
-        status: 'idle',
-        results: items.map(item => ({ name: item.name, status: 'pending' }))
-      })
       didInitRef.current = true
     }
-  }, [open, items])
+  }, [open, initialDateRange])
 
   useEffect(() => {
     if (!open) {
@@ -152,48 +116,10 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
 
 
 
-  useEffect(() => {
-    if (timeRange !== 'custom') {
-      setDateError(null)
-      return
-    }
-    if (customStartDate && customEndDate) {
-      const start = new Date(customStartDate)
-      const end = new Date(customEndDate)
-      if (end < start) {
-        setDateError('结束日期不能早于起始日期')
-      } else {
-        setDateError(null)
-      }
-    } else {
-      setDateError(null)
-    }
-  }, [timeRange, customStartDate, customEndDate])
-
   const handleExport = async () => {
-    try{await packaging.flush()}catch(error){setDateError((error as Error).message);return}
-    if (timeRange === 'custom') {
-      if (!customStartDate || !customEndDate) {
-        setDateError('请选择开始和结束时间')
-        return
-      }
-      const start = new Date(customStartDate)
-      const end = new Date(customEndDate)
-      if (end < start) {
-        setDateError('结束日期不能早于起始日期')
-        return
-      }
-    }
-
-    setDateError(null)
+    if (isExporting || invalidDateRange) return
+    setSubmitError(null)
     setIsExporting(true)
-    setProgress({
-      current: 0,
-      total: items.length,
-      currentItem: items[0]?.name || '',
-      status: 'running',
-      results: items.map(item => ({ name: item.name, status: 'pending' }))
-    })
 
     const config: BatchExportConfig = {
       format, timeRange,
@@ -201,21 +127,14 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
       customEndDate: timeRange === 'custom' ? customEndDate : undefined,
       includeSystemMessages, quickExport, includeAvatars, allowRemoteMedia: allowRemoteMedia && !quickExport,
       skipDownloadResourceTypes: skipDownloadResourceTypes || [],
-      outputDir, keywords, archiveZip, archiveEncrypt, archivePassword:archivePassword||undefined,
+      keywords, archiveZip, archiveEncrypt, archivePassword:archivePassword||undefined,
     }
 
     try {
-      await onExport(config, (index, status, error) => {
-        setProgress(prev => {
-          const nextResults = [...prev.results]
-          nextResults[index] = { name: items[index]?.name || '', status, error }
-          const next = Math.min(index + 1, items.length - 1)
-          return { ...prev, current: next, currentItem: items[next]?.name || '', results: nextResults }
-        })
-      })
-      setProgress(prev => ({ ...prev, status: 'completed' }))
+      await packaging.flush()
+      await onExport(config)
     } catch (error) {
-      setProgress(prev => ({ ...prev, status: 'failed' })); setDateError(error instanceof Error ? error.message : '创建任务失败')
+      setSubmitError(error instanceof Error ? error.message : '创建任务失败')
     } finally {
       setIsExporting(false)
     }
@@ -236,15 +155,7 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent
-        fullScreen
-        onEscapeKeyDown={event => {
-          // Let the nested native calendar handle Escape before this dialog.
-          if (event.composedPath().some(target => target instanceof HTMLDialogElement && target.open)) event.preventDefault()
-        }}
-        overlayClassName="bg-background/80 dark:bg-background/80"
-        className="inset-x-4 top-14 bottom-4 w-auto h-auto rounded-[24px] shadow-[0_20px_60px_-15px_rgba(0,0,0,0.14)] dark:shadow-[0_24px_80px_rgba(0,0,0,0.5)] overflow-hidden flex flex-col p-0"
-      >
+      <DialogContent workspace frosted triggerShape={triggerShape}>
         <DialogTitle className="sr-only">批量导出聊天记录</DialogTitle>
 
         <div className="flex-1 flex min-h-0 w-full">
@@ -256,49 +167,15 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
             <div className="flex-1 overflow-hidden">
               <ScrollArea className="h-full rounded-2xl p-2 bg-black/[0.02] dark:bg-white/[0.03]">
                 <div className="space-y-1">
-                  {itemRows.map(({item,index:idx}) => (
-                    <div 
-                      key={`${item.type}_${item.id}`} 
-                      className={[
-                        "flex items-center gap-3 p-3 rounded-xl transition-all",
-                        progress.current === idx && progress.status === 'running' 
-                          ? "bg-blue-50 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-700" 
-                          : "hover:bg-muted/50"
-                      ].join(" ")}
-                    >
-                      {/* 头像 + 状态角标 */}
-                      <div className="relative flex-shrink-0">
-                        <Avatar className="w-9 h-9">
-                          {item.avatarUrl && <AvatarImage src={item.avatarUrl} alt={item.name} />}
-                          <AvatarFallback className="text-[13px]">
-                            {item.name ? item.name.slice(0, 1) : item.type === 'group' ? <Users className="w-4 h-4" /> : <User className="w-4 h-4" />}
-                          </AvatarFallback>
-                        </Avatar>
-                        {progress.status !== 'idle' && (
-                          <span className="absolute -bottom-0.5 -right-0.5 flex items-center justify-center rounded-full bg-background">
-                            {progress.results[idx]?.status === 'success' ? (
-                              <CheckCircle2 className="w-4 h-4 text-green-500" />
-                            ) : progress.results[idx]?.status === 'failed' ? (
-                              <XCircle className="w-4 h-4 text-red-500" />
-                            ) : progress.current === idx && progress.status === 'running' ? (
-                              <Loader size={14} className="text-blue-500" />
-                            ) : null}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* 信息 */}
-                      <div className="flex-1 min-w-0">
-                        <p className={[
-                          "font-medium text-sm truncate",
-                          progress.current === idx && progress.status === 'running' ? 'text-blue-900 dark:text-blue-100' : 'text-foreground'
-                        ].join(" ")}>
-                          {item.name}
-                        </p>
-                        {progress.results[idx]?.error && (
-                          <p className="text-xs text-red-600 dark:text-red-400 mt-0.5 truncate">{progress.results[idx].error}</p>
-                        )}
-                      </div>
+                  {itemRows.map(item => (
+                    <div key={`${item.type}_${item.id}`} className="flex items-center gap-3 p-3 rounded-xl hover:bg-muted/50">
+                      <Avatar className="w-9 h-9">
+                        {item.avatarUrl && <AvatarImage src={item.avatarUrl} alt={item.name} />}
+                        <AvatarFallback className="text-[13px]">
+                          {item.name ? item.name.slice(0, 1) : item.type === 'group' ? <Users className="w-4 h-4" /> : <User className="w-4 h-4" />}
+                        </AvatarFallback>
+                      </Avatar>
+                      <p className="flex-1 min-w-0 font-medium text-sm truncate text-foreground">{item.name}</p>
                     </div>
                   ))}
                 </div>
@@ -308,12 +185,12 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
           </div>
 
           {/* 右侧 - 配置选项 */}
-          <div className="flex-1 min-w-0 overflow-y-auto px-10 xl:px-12 pt-12 pb-8">
+          <div className="mt-2 mr-2 flex-1 min-w-0 overflow-y-auto px-10 xl:px-12 pt-10 pb-8">
             <div className="w-full max-w-[760px] mx-auto space-y-10">
               {/* 导出格式 */}
               <section>
                 <h2 className={SECTION_TITLE}>导出格式</h2>
-                <div className="inline-flex items-center flex-wrap gap-1 p-1 rounded-[20px] bg-black/[0.04] dark:bg-white/[0.06] w-fit max-w-full">
+                <div role="group" aria-label="导出格式" className="grid w-full max-w-xl grid-cols-[repeat(7,minmax(max-content,1fr))] gap-1 overflow-x-auto rounded-[20px] bg-black/[0.04] p-1 dark:bg-white/[0.06]">
                   {(["HTML", "JSON", "TXT", "CSV", "JSONL", "MD", "XLSX"] as const).map((fmt) => {
                     const active = format === fmt
                     return (
@@ -321,8 +198,9 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
                         key={fmt}
                         type="button"
                         disabled={isExporting}
+                        aria-pressed={active}
                         className={[
-                          "px-5 h-[30px] text-[13px] font-medium rounded-full transition-all",
+                          "h-[30px] whitespace-nowrap rounded-full px-1 text-[13px] font-medium transition-colors",
                           active
                             ? "bg-white dark:bg-white/10 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
                             : "text-muted-foreground hover:text-foreground"
@@ -388,8 +266,8 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
                       }}
                     />
                   </div>
-                  {timeRange === 'custom' && <p className="text-xs text-muted-foreground tabular-nums">{customStartDate.replace('T',' ')} 至 {customEndDate.replace('T',' ')}</p>}
-                  {timeRange === 'custom' && dateError && <p role="alert" className="text-[13px] text-red-600 dark:text-red-400">{dateError}</p>}
+                  {timeRange === 'custom' && <p className="text-xs text-muted-foreground tabular-nums">{customStartDate.replace('T',' ') || '不限开始时间'} 至 {customEndDate.replace('T',' ') || '不限结束时间'}</p>}
+                  {invalidDateRange && <p role="alert" className="text-[13px] text-red-600 dark:text-red-400">请选择有效的时间范围</p>}
                 </div>
               </section>
 
@@ -425,48 +303,23 @@ export function BatchExportDialog({ open, onOpenChange, items, onExport }: Batch
                 <ArchiveOptions model={packaging} disabled={isExporting}/>
               </div>
 
-              {/* 导出进度 */}
-              {progress.status === 'running' && (
-                <div className="space-y-4 p-5 rounded-2xl bg-black/[0.03] dark:bg-white/[0.04]">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <Loader size={16} className="text-primary" />
-                      <div>
-                        <h4 className="text-[13px] font-medium text-foreground">正在导出</h4>
-                        <p className="text-[12px] text-muted-foreground">{progress.current + 1} / {progress.total} 个会话</p>
-                      </div>
-                    </div>
-                    <div className="text-[15px] font-semibold text-foreground tabular-nums">{progress.total > 0 ? Math.round(((progress.current + 1) / progress.total) * 100) : 0}%</div>
-                  </div>
-                  <Progress value={progress.total > 0 ? ((progress.current + 1) / progress.total) * 100 : 0} className="h-2" />
-                  <div className="text-[12px] text-muted-foreground truncate"><span className="font-medium">当前：</span>{progress.currentItem}</div>
-                </div>
-              )}
             </div>
           </div>
         </div>
 
-        {dateError && <p role="alert" className="px-10 py-2 text-sm text-red-600">{dateError}</p>}
+        {submitError && <p role="alert" className="px-10 py-2 text-sm text-red-600">{submitError}</p>}
         {/* 底部操作栏 */}
         <div className="h-[72px] flex items-center justify-between px-10 flex-shrink-0">
           <div className="text-[13px] font-medium text-muted-foreground">
-            {progress.status === 'running' ? (
-              <span className="text-foreground">正在导出 {progress.current + 1}/{progress.total} 个会话...</span>
-            ) : progress.status === 'completed' ? (
-              <span className="text-foreground">导出完成</span>
-            ) : (
-              <span className="text-foreground">配置就绪，将导出 {items.length} 个会话</span>
-            )}
+            <span className="text-foreground">{isExporting ? '正在创建导出任务…' : `配置就绪，将导出 ${items.length} 个会话`}</span>
           </div>
           <div className="flex items-center gap-3">
             <Button variant="outline" onClick={handleClose} disabled={isExporting} className="rounded-full text-[13px] h-8">
-              {isExporting ? '导出中...' : progress.status === 'completed' ? '关闭' : '取消'}
+              取消
             </Button>
-            {progress.status !== 'completed' && (
-              <Button onClick={handleExport} disabled={!packaging.loaded || isExporting || (timeRange === 'custom' && (!customStartDate || !customEndDate || !!dateError))} className="rounded-full text-[13px] h-8 px-6 bg-primary text-primary-foreground hover:bg-primary/90">
-                {isExporting ? '导出中...' : '开始批量导出'}
-              </Button>
-            )}
+            <Button onClick={handleExport} disabled={!packaging.loaded || !items.length || isExporting || invalidDateRange} className="rounded-full text-[13px] h-8 px-6 bg-primary text-primary-foreground hover:bg-primary/90">
+              {isExporting ? '正在创建任务…' : '开始批量导出'}
+            </Button>
           </div>
         </div>
       </DialogContent>

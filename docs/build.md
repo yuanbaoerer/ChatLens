@@ -10,12 +10,12 @@ python -m venv .venv
 pip install -r requirements.txt
 npm ci --prefix frontend
 npm run build --prefix frontend
-python build.py
-.\installer\build.ps1 -OutputDirectory .\release
+python scripts/build.py
+.\scripts\installer\build.ps1 -OutputDirectory .\release
 python scripts/package_release.py .\release --no-source
 ```
 
-`build.py` 从 `core/version.py` 读取版本，生成 `dist/Moect/Moect.exe`、完整依赖目录、独立更新组件及受管理文件清单。安装脚本读取 EXE 版本并生成 `Moect-版本号-Setup-x64.exe`；打包脚本生成便携 ZIP 与校验文件。便携包不附带使用说明和修复说明，保留运行依赖及许可证。
+`scripts/build.py` 从 `core/version.py` 读取版本，生成 `dist/Moect/Moect.exe`、完整依赖目录、独立更新组件及受管理文件清单。安装脚本读取 EXE 版本，生成 `Moect-版本号-Setup-x64.exe`。打包脚本生成便携 ZIP 与校验文件。便携包不附带使用说明和修复说明，保留运行依赖及许可证。
 
 程序入口是 `edge_app.py`，前端和图标一并构建至 `ui-qce`。`app.py` 为保留的旧 Qt 宿主，不进入当前桌面发行包。修改前端后重新构建，再进行 Python 打包。
 
@@ -29,7 +29,7 @@ GitHub 版本标签应指向与二进制对应的源码提交。Release 默认�
 
 ## 可选作者工具
 
-发布中心是独立入口 `publisher_app.py`，可在 frontend 目录执行以下命令构建界面，再运行 `python build_publisher.py`：
+发布中心是独立入口 `publisher_app.py`。在 `frontend` 目录执行以下命令构建界面，再回到仓库根目录运行 `python scripts/build_publisher.py`。
 
 ```powershell
 npx tsc --noEmit
@@ -42,4 +42,4 @@ npx vite build --config vite.publisher.config.ts
 
 测试使用合成数据库与虚构媒体。可运行 `python -m unittest` 执行后端测试；构建界面回归使用 Playwright 与已安装的 Microsoft Edge。不会为测试上传真实聊天记录。
 
-`docs/tools/render_assets.py` 将虚构演示数据渲染为 README 宣传图。字体、第三方许可证和媒体来源信息保留在 `THIRD_PARTY_LICENSES`、`THIRD_PARTY_NOTICES.md`。
+`docs/tools/render_assets.py` 将虚构演示数据渲染为 README 宣传图。字体、第三方许可证和媒体来源信息都在 `THIRD_PARTY_LICENSES/`，总说明见 `Moect-NOTICES.txt`。

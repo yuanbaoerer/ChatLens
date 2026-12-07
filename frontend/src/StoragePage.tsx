@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { call } from "./native";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle, DialogDescription, useDialogTriggerShape } from "@/components/ui/dialog";
 import { formatBytes } from "./formatBytes";
 import {Database, Trash2} from 'lucide-react';
 
@@ -21,6 +21,8 @@ export function StoragePage({
     [confirm, setConfirm] = useState(false);
   const [storageJob, setStorageJob] = useState("");
   const [resetConfirm,setResetConfirm]=useState(false);
+  const [cleanupTriggerShape, recordCleanupTriggerShape] = useDialogTriggerShape();
+  const [resetTriggerShape, recordResetTriggerShape] = useDialogTriggerShape();
   const [hidingHelp, setHidingHelp] = useState(false);
   const hideLimitHelp = async () => {
     setHidingHelp(true);
@@ -153,19 +155,16 @@ export function StoragePage({
           variant="outline"
           className="rounded-full"
           disabled={busy || active || state.storage_busy}
-          onClick={() => setConfirm(true)}
+          onClick={event => { recordCleanupTriggerShape(event); setConfirm(true); }}
         >
           清理过期快照与缓存
         </Button>
-        <Button
-          variant="ghost"
-          className="rounded-full"
-          disabled={busy || state.storage_busy}
-          onClick={load}
-        >
-          刷新占用
-        </Button>
-        {state.storage_warning&&<Button variant="outline" className="rounded-full" disabled={busy||active||state.storage_busy} onClick={()=>setResetConfirm(true)}>恢复默认缓存位置</Button>}
+        {(state.storage_warning || data?.incomplete) && (
+          <Button variant="outline" className="rounded-full" disabled={busy || state.storage_busy} onClick={load}>
+            {busy ? "正在检查…" : "重新检查缓存"}
+          </Button>
+        )}
+        {state.storage_warning&&<Button variant="outline" className="rounded-full" disabled={busy||active||state.storage_busy} onClick={event=>{recordResetTriggerShape(event);setResetConfirm(true)}}>恢复默认缓存位置</Button>}
       </div>
       {(state.storage_busy || storageResult?.detail) && (
         <p role="status" className={storageResult?.status === "failed" && !state.storage_busy ? "text-xs text-red-600 dark:text-red-400" : "text-xs text-primary"}>
@@ -173,7 +172,7 @@ export function StoragePage({
         </p>
       )}
       <Dialog open={confirm} onOpenChange={setConfirm}>
-        <DialogContent frosted className="w-[calc(100%_-_2rem)] max-w-md p-6">
+        <DialogContent frosted triggerShape={cleanupTriggerShape} className="w-[calc(100%_-_2rem)] max-w-md p-6">
           <div className="space-y-2">
             <DialogTitle>清理过期缓存</DialogTitle>
             <DialogDescription className="text-sm leading-relaxed">
@@ -189,7 +188,7 @@ export function StoragePage({
         </DialogContent>
       </Dialog>
       <Dialog open={resetConfirm} onOpenChange={setResetConfirm}>
-        <DialogContent className="w-[calc(100%_-_2rem)] max-w-md p-6">
+        <DialogContent triggerShape={resetTriggerShape} className="w-[calc(100%_-_2rem)] max-w-md p-6">
           <div className="space-y-2">
             <DialogTitle>恢复默认缓存位置</DialogTitle>
             <DialogDescription className="text-sm leading-relaxed">

@@ -14,7 +14,7 @@
 | 前端 TypeScript 类型检查与纯前端单元测试 | 可执行（需使用 WSL 独立 `node_modules` 或跳过） | **主构建环境**（生成发行用 `ui-qce/`） |
 | Moect 微信 4.x 进程接入、密钥获取、DAT/表情缓存内存恢复 | 不支持（禁止为 WSL 重构 Win32 模块） | **唯一运行与验证环境** |
 | pywebview / WebView2 桌面 GUI、DPAPI 加密、Playwright Edge UI 回归 | 不支持 | **唯一运行与验证环境** |
-| PyInstaller 打包（`build.py`）与 Inno Setup 安装器（`installer/build.ps1`） | 不支持 | **唯一打包环境** |
+| PyInstaller 打包（`scripts/build.py`）与 Inno Setup 安装器（`scripts/installer/build.ps1`） | 不支持 | **唯一打包环境** |
 | 真实授权群聊样本覆盖度测试与端到端桌面验收 | 仅可读取已授权导出的离线 JSONL+媒体副本（绝不入库） | **完整端到端验收环境** |
 
 ---
@@ -110,8 +110,8 @@ python edge_app.py --demo
 python edge_app.py
 
 # 6. 构建 Windows 独立程序与一键安装包（需 Inno Setup 6.5+）
-python build.py
-.\installer\build.ps1 -OutputDirectory .\release
+python scripts/build.py
+.\scripts\installer\build.ps1 -OutputDirectory .\release
 python scripts/package_release.py .\release --no-source
 ```
 

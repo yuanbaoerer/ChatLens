@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import base64
 import tempfile
 import threading
@@ -23,7 +24,7 @@ from .sns_codec import sns_variants
 from .themes import archive_viewer_template,archive_theme
 from .inline_faces import ArchiveFaces
 from .paths import atomic_write_bytes
-from .streaming import export_capacity, export_worker_limit, json_line, run_export_workers, write_archive_data
+from .streaming import export_worker_limit, json_line, run_export_workers, write_archive_data
 from wx4 import WECHAT_TIME_ZONE
 
 
@@ -44,53 +45,78 @@ def collection_media(records, store, process, fork, prepare, needs_media, status
     """Resolve bounded groups in isolation and publish files in input order."""
     records = iter(records)
     limit = export_worker_limit()
-    capacity = None
-    while window := list(islice(records, 16)):
-        selected = [(i, item) for i, item in enumerate(window) if needs_media(item)]
-        if limit == 1 or len(selected) < 2:
-            for item in window:
-                store.cancel()
-                yield process(item)
-            continue
-        prepare([item for _, item in selected])
-        if capacity is None:
-            capacity = export_capacity()
-        group_size = (len(selected) + limit - 1) // limit
-        groups = [selected[i:i+group_size] for i in range(0, len(selected), group_size)]
-        with tempfile.TemporaryDirectory(prefix='.media-', dir=store.out) as temporary:
-            def work(group):
-                folder = Path(temporary)/str(group[0][0])
-                folder.mkdir()
-                with closing(ResourceStore(store.data, '', folder, store.cancel, status,
-                                           {'includeAvatars': False}, report=False)) as worker:
-                    resolve = fork(worker)
-                    results = {i: resolve(item) for i, item in group}
-                    return folder, results, worker.stats
 
-            workers = run_export_workers(groups, work, store.cancel,
-                                         lambda: status('系统负载较高，等待可用资源…'),
-                                         ordered=True, limit=limit, capacity=capacity)
-            with closing(workers):
-                results = {}
-                selected_indices = {i for i, _ in selected}
-                for i, item in enumerate(window):
+    def serial(group):
+        for item in group:
+            store.cancel()
+            yield process(item)
+
+    if limit == 1:
+        yield from serial(records)
+        return
+
+    def groups():
+        while window := list(islice(records, 16)):
+            selected = [i for i, item in enumerate(window) if needs_media(item)]
+            if selected:
+                prepare([window[i] for i in selected])
+                size = min(4, (len(selected) + limit - 1) // limit)
+                start = 0
+                for offset in range(0, len(selected), size):
+                    end = selected[min(offset + size, len(selected)) - 1] + 1
+                    yield window[start:end], True
+                    start = end
+                if start < len(window):
+                    yield window[start:], False
+            else:
+                yield window, False
+
+    batches = groups()
+    for batch in batches:
+        if batch[1]:
+            break
+        yield from serial(batch[0])
+    else:
+        return
+    second = next(batches, None)
+    if second is None:
+        yield from serial(batch[0])
+        return
+
+    with tempfile.TemporaryDirectory(prefix='.media-', dir=store.out) as temporary:
+        def work(entry):
+            index, (group, has_media) = entry
+            if not has_media:
+                return None, group, None
+            folder = Path(temporary)/str(index)
+            folder.mkdir()
+            with closing(ResourceStore(store.data, '', folder, store.cancel, status,
+                                       {'includeAvatars': False}, report=False)) as worker:
+                resolve = fork(worker)
+                results = [resolve(item) for item in group]
+                return folder, results, worker.stats
+
+        with closing(run_export_workers(enumerate(chain((batch, second), batches)), work, store.cancel,
+                                       lambda: status('系统负载较高，等待可用资源…'),
+                                       ordered=True, limit=limit)) as workers:
+            for folder, results, stats in workers:
+                if folder is None:
+                    yield from serial(results)
+                    continue
+                for kind in (folder/'resources').glob('*'):
+                    dest = store.out/'resources'/kind.name
+                    dest.mkdir(parents=True, exist_ok=True)
+                    for file in kind.iterdir():
+                        store.cancel()
+                        target = dest/file.name
+                        if not target.exists():
+                            file.replace(target)
+                shutil.rmtree(folder)
+                for key, count in stats.items():
+                    store.stats[key] += count
+                for result in results:
                     store.cancel()
-                    if i not in selected_indices:
-                        yield process(item)
-                        continue
-                    if i not in results:
-                        folder, results, stats = next(workers)
-                        for kind in (folder/'resources').glob('*'):
-                            dest = store.out/'resources'/kind.name
-                            dest.mkdir(parents=True, exist_ok=True)
-                            for file in kind.iterdir():
-                                store.cancel()
-                                target = dest/file.name
-                                if not target.exists():
-                                    file.replace(target)
-                        for key, count in stats.items():
-                            store.stats[key] += count
-                    yield results.pop(i)
+                    yield result
 
 
 def metadata(name,category,profile):
@@ -99,44 +125,77 @@ def metadata(name,category,profile):
             'time_zone':WECHAT_TIME_ZONE.tzname(None),'partial_local_cache':True}
 
 
+def _resolved_stickers(store, selected, total, download, progress, status, save_item):
+    cancel = store.cancel
+    decoder = StickerCache(store.data,store.codec,cancel,status)
+
+    def members():
+        for group in selected:
+            cancel()
+            for number,member in enumerate(group['members'],1):
+                yield group['id'],number,member
+
+    def with_media(worker):
+        def resolve(entry):
+            cancel()
+            group,number,member=entry
+            image,quality=decoder.resolve(member,worker,download)
+            return bool(image),save_item(group,number,member,image,quality)
+        return resolve
+
+    progress(0,total)
+    with closing(collection_media(members(),store,with_media(store),with_media,
+                                  lambda _:None,lambda _:True,status)) as entries:
+        for count,(available,item) in enumerate(entries,1):
+            cancel()
+            store.stats['available' if available else 'missing']+=1
+            yield item
+            progress(count,total)
+
+
+def cache_stickers(archive,library,payload,folder,progress,cancel,status):
+    selected,total=StickerCatalog(library,cancel).select(payload.get('groups'))
+    with closing(ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False},report=False)) as store:
+        for _ in _resolved_stickers(store,selected,total,True,progress,status,lambda *_:None):
+            pass
+        return dict(store.stats)
+
+
 def export_stickers(archive,library,payload,folder,assets,progress,cancel,status):
-    catalog=StickerCatalog(library,cancel)
-    wanted=payload.get('groups')
-    if not isinstance(wanted,list) or not all(isinstance(v,str) for v in wanted):raise ValueError('请选择需要导出的表情分类。')
-    by_id={g['id']:g for g in catalog.groups}
-    if not wanted or any(key not in by_id for key in wanted):raise ValueError('表情分类已变化，请刷新后重新选择。')
-    selected=[g for g in catalog.groups if g['id'] in set(wanted)]
+    selected,total=StickerCatalog(library,cancel).select(payload.get('groups'))
     download=payload.get('download',True)
     if not isinstance(download,bool):raise ValueError('下载选项无效')
-    total=sum(len(g['members']) for g in selected)
-    if not total:raise ValueError('所选分类中没有可导出的表情。')
     profile=archive.profile();name=profile['name']+' · 表情包'
-    data=metadata(name,'stickers',profile);data.update(groups=[],items=[],notice=catalog.summary()['notice'],theme=archive_theme(payload.get('_theme')))
-    resources=ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})
-    decoder=StickerCache(archive.data,resources.codec,cancel,status);count=0
-    try:
-        for group_number,group in enumerate(selected,1):
-            cancel();relative=Path('表情包')/(str(group_number).zfill(2)+'_'+safe_name(group['name'])[:40])
-            destination=folder/relative;destination.mkdir(parents=True,exist_ok=True)
-            data['groups'].append({'id':group['id'],'name':group['name'],'count':len(group['members'])})
-            for number,member in enumerate(group['members'],1):
-                cancel();count+=1;progress(count,total)
-                image,quality=decoder.resolve(member,resources,download)
-                item={'id':group['id']+'_'+member['md5'],'group':group['id'],'name':member.get('caption') or '表情 '+str(number),
-                      'md5':member['md5'],'status':'available' if image else 'missing','quality':quality,'resources':[]}
-                if image:
-                    extension=image_type(image)[0]
-                    filename=str(number).zfill(3)+'_'+safe_name(member.get('caption') or member['md5'][:12])[:50]+'.'+extension
-                    path=relative/filename;(folder/path).write_bytes(image)
-                    item['resources']=[{'kind':'image','path':path.as_posix(),'status':'available','role':'thumbnail' if quality=='thumbnail' else 'main'}]
-                    resources.stats['available']+=1
-                else:resources.stats['missing']+=1
+    data=metadata(name,'stickers',profile)
+    data.update(groups=[{'id':g['id'],'name':g['name'],'count':len(g['members'])} for g in selected],
+                items=[],notice=StickerCatalog.notice,theme=archive_theme(payload.get('_theme')))
+    album_folders={
+        group['id']: Path('表情包')/(str(number).zfill(2)+'_'+safe_name(group['name'])[:40])
+        for number,group in enumerate(selected,1)
+    }
+    for relative in album_folders.values():
+        cancel();(folder/relative).mkdir(parents=True,exist_ok=True)
+
+    def save_item(group,number,member,image,quality):
+        item={'id':group+'_'+member['md5'],'group':group,'name':member.get('caption') or '表情 '+str(number),
+              'md5':member['md5'],'status':'available' if image else 'missing','quality':quality,'resources':[]}
+        if image:
+            extension=image_type(image)[0]
+            filename=str(number).zfill(3)+'_'+safe_name(member.get('caption') or member['md5'][:12])[:50]+'.'+extension
+            path=album_folders[group]/filename
+            cancel();(folder/path).write_bytes(image)
+            item['resources']=[{'kind':'image','path':path.as_posix(),'status':'available',
+                                'role':'thumbnail' if quality=='thumbnail' else 'main'}]
+        return item
+
+    with closing(ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})) as resources:
+        with closing(_resolved_stickers(resources,selected,total,download,progress,status,save_item)) as entries:
+            for item in entries:
                 resources.report.write(json_line({k:item[k] for k in ('id','group','name','md5','status','quality')}))
                 data['items'].append(item)
         data['resource_summary']=dict(resources.stats)
-    finally:resources.close()
     cancel();write_collection(folder,assets,data,cancel)
-    return {'name':name,'path':str(folder/'index.html'),'count':count,'format':'stickers','resource_summary':data['resource_summary']}
+    return {'name':name,'path':str(folder/'index.html'),'count':len(data['items']),'format':'stickers','resource_summary':data['resource_summary']}
 
 
 class MomentResources:
@@ -282,7 +341,7 @@ class MomentResources:
                 if image:return store._copy(path,'image',image,'.'+image_type(image)[0])
         return None
 
-    def resolve(self,item,include_images,include_videos):
+    def resolve(self,item,include_images,include_videos,*,allow_thumbnail=True):
         store=self.resources;kind=item['kind'];hints=item['_media']
         if (kind=='image' and not include_images) or (kind=='video' and not include_videos):
             store.stats['skipped']+=1;return {'kind':kind,'status':'skipped','resources':[]}
@@ -290,6 +349,8 @@ class MomentResources:
         if cached and self.cache:
             copied=[]
             for resource in cached.get('resources',[]):
+                if not allow_thumbnail and (cached.get('status')=='thumbnail' or resource.get('role')=='thumbnail'):
+                    continue
                 try:
                     source=(self.cache/resource['path']).resolve()
                     if not source.is_relative_to(self.cache) or not source.is_file():continue
@@ -307,7 +368,7 @@ class MomentResources:
             resource=self.convert(source,kind,hints)
             if resource:return {'kind':kind,'status':'available','resources':[resource]}
             if self.last_failure:failures.append(dict(self.last_failure))
-        if include_images:
+        if include_images and allow_thumbnail:
             for source in thumbnails:
                 resource=self.convert(source,'image',hints)
                 if resource:
@@ -321,11 +382,16 @@ class MomentResources:
         store.stats['missing']+=1;return {'kind':kind,'status':'missing','resources':[]}
 
 
+def _local_moment_resolver(resources, library, *, index_seconds, max_image_bytes):
+    resources.keys.scan_remaining = 0  # Previews reuse saved keys and never scan the process.
+    return MomentResources(resources, Path(library.get('assets_root') or library['root'])/'preview',
+                           index_seconds=index_seconds, max_image_bytes=max_image_bytes)
+
+
 def local_moments_previews(archive,library,posts):
     """Read local media only. No WeChat UI, process scan or network request."""
     if not posts:return []
     import io
-    import tempfile
     from PIL import Image
     previews=[];legacy_cache=Path(library['root']).parent/'moments-thumbnails';deadline=time.monotonic()+6
     cache_root=getattr(archive.data,'cache_root',None)
@@ -333,15 +399,15 @@ def local_moments_previews(archive,library,posts):
     scope=str(Path(library.get('account_dir') or library['root']).resolve())
     with tempfile.TemporaryDirectory(prefix='moect-moments-preview-') as temporary:
         resources=ResourceStore(archive.data,'',Path(temporary),options={'includeAvatars':False})
-        resources.keys.scan_remaining=0 # Previews reuse saved credentials; no process scans.
-        resolver=MomentResources(resources,Path(library.get('assets_root') or library['root'])/'preview',index_seconds=2,max_image_bytes=8*1024*1024)
+        resolver=_local_moment_resolver(resources,library,index_seconds=2,max_image_bytes=8*1024*1024)
         try:
             for post in posts:
-                item=moment_preview(post,archive.data.name_of);item['thumbnails']=[];item['media_status']=[]
+                item=moment_preview(post,archive.data.name_of);item['thumbnails']=[];item['thumbnail_refs']=[];item['media_status']=[]
                 item['image_count']=sum(m['kind']=='image' for m in post['media'][:9])
-                for media in post['media'][:9]:
+                for index, media in enumerate(post['media'][:9]):
                     if media['kind']!='image':continue
-                    marker=hashlib.sha256((str(library.get('assets_revision',''))+MomentResources.media_key(media)).encode()).hexdigest()
+                    media_key=MomentResources.media_key(media)
+                    marker=hashlib.sha256((str(library.get('assets_revision',''))+media_key).encode()).hexdigest()
                     legacy=legacy_cache/(marker+'.jpg')
                     token=hashlib.sha256((scope+'\0'+marker).encode()).hexdigest()
                     target=cache/('moments-'+token+'.jpg') if cache_root else legacy
@@ -365,10 +431,57 @@ def local_moments_previews(archive,library,posts):
                                     image.seek(0);image.thumbnail((220,220));output=io.BytesIO();image.convert('RGB').save(output,format='JPEG',quality=72)
                                 blob=output.getvalue();cache.mkdir(parents=True,exist_ok=True);atomic_write_bytes(target,blob);break
                     except (OSError,ValueError):pass
-                    if blob:item['thumbnails'].append('data:image/jpeg;base64,'+base64.b64encode(blob).decode())
+                    if blob:
+                        item['thumbnails'].append('data:image/jpeg;base64,'+base64.b64encode(blob).decode())
+                        item['thumbnail_refs'].append({'row':post['_row_id'],'index':index,'key':media_key})
                 previews.append(item)
         finally:resources.close()
     return previews
+
+
+def local_moment_image(archive, library, payload, cancel):
+    """Resolve the selected thumbnail's matching full-size source from this snapshot."""
+    from .media_preview import image_response
+    row_id, index, key = payload.get('row'), payload.get('index'), payload.get('key')
+    digits = row_id.removeprefix('-') if isinstance(row_id, str) else ''
+    if (len(digits)>20 or not digits.isascii() or not digits.isdecimal() or type(index) is not int or not 0<=index<9
+            or not isinstance(key,str) or len(key)!=64):
+        raise ValueError('朋友圈图片定位无效。')
+
+    catalog = MomentsCatalog(library, archive.data.wxid, 'timeline')
+    with closing(catalog.posts(cancel, row_id=row_id)) as posts:
+        for post in posts:
+            if index >= len(post['media']):
+                continue
+            media = post['media'][index]
+            if media['kind'] == 'image' and MomentResources.media_key(media) == key:
+                break
+        else:
+            return {'notice': '朋友圈快照已变化，请刷新列表后重试。'}
+
+    limit = 32 * 1024 * 1024
+    with tempfile.TemporaryDirectory(prefix='moect-moments-image-') as temporary:
+        folder = Path(temporary).resolve()
+        with closing(ResourceStore(archive.data,'',folder,cancel,options={'includeAvatars':False})) as resources:
+            resolver = _local_moment_resolver(resources,library,index_seconds=4,max_image_bytes=limit)
+            resolved = resolver.resolve(media,True,False,allow_thumbnail=False)
+            for resource in resolved['resources']:
+                cancel()
+                if resource['kind'] != 'image':
+                    continue
+                path = (folder/resource['path']).resolve()
+                if not path.is_relative_to(folder) or not path.is_file():
+                    continue
+                with path.open('rb') as stream:
+                    blob = stream.read(limit+1)
+                if len(blob)>limit:
+                    return {'notice': '原图较大，当前显示缩略图。可导出后查看原图。'}
+                return image_response(blob,max_dimension=2560)
+    if resolved['status']=='encrypted':
+        return {'notice': '原图暂时无法解密，当前显示缩略图。可先恢复图片读取。'}
+    if resolved['status']=='unsupported':
+        return {'notice': '当前显示缩略图。可导出后查看原图。'}
+    return {'notice': '本机暂无可用高清图，当前显示缩略图。可在微信打开原图后重试。'}
 
 
 def export_moments(archive,library,payload,folder,assets,progress,cancel,status):

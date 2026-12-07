@@ -18,6 +18,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -27,11 +28,36 @@ from .game_emojis import describe_game
 
 try:
     import zstandard as zstd
-    _ZSTD = zstd.ZstdDecompressor()
 except ImportError:                                     # pragma: no cover
-    _ZSTD = None
+    zstd = None
+
+# zstandard 的解压器实例内部持有一个 ZSTD_DCtx，官方文档明确说明实例不是
+# 线程安全的；批量导出会开 2-4 个 worker 并发解压，因此每个线程各建一个。
+_ZSTD_LOCAL = threading.local()
+
+
+def zstd_decompressor():
+    if zstd is None:
+        return None
+    decoder = getattr(_ZSTD_LOCAL, "decoder", None)
+    if decoder is None:
+        decoder = _ZSTD_LOCAL.decoder = zstd.ZstdDecompressor()
+    return decoder
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def decompress_zstd(value, limit):
+    """Read a size-limited asset blob, including frames without a stored size."""
+    decoder = zstd_decompressor()
+    if decoder is None:
+        return None
+    try:
+        with decoder.stream_reader(value) as stream:
+            content = stream.read(limit + 1)
+        return content if len(content) <= limit else None
+    except zstd.ZstdError:
+        return None
 
 # ---------------------------------------------------------------------------
 # 消息类型表
@@ -176,10 +202,11 @@ def to_text(value) -> str:
     if isinstance(value, (bytes, bytearray)):
         b = bytes(value)
         if b[:4] == ZSTD_MAGIC:
-            if _ZSTD is None:
+            decoder = zstd_decompressor()
+            if decoder is None:
                 return ""
             try:
-                return _ZSTD.decompress(b, max_output_size=4 * 1024 * 1024).decode(
+                return decoder.decompress(b, max_output_size=4 * 1024 * 1024).decode(
                     "utf-8", "ignore")
             except Exception:                            # noqa: BLE001
                 return ""
@@ -529,7 +556,7 @@ class Wx4Data:
             timestamp = latest['create_time'] or 0
             kind = normalize_local_type(latest['local_type'])
             content = decode_content(latest['message_content'], latest['compress_content'])
-            summary = self._describe({'type': kind, 'raw_type': latest['local_type'], 'content': content})['text']
+            summary = self._describe({'type': kind, 'raw_type': latest['local_type'], 'content': content}, _xml(content))['text']
             display = self.session_display(username)
             if username.startswith('local-msg:'):
                 display = '本地会话 · ' + table[4:12]
@@ -584,7 +611,10 @@ class Wx4Data:
                     continue
                 if end and ct > end:
                     continue
-                out.append(self._build_msg(r, id2name, username, shard))
+                message = self._build_msg(r, id2name, username, shard)
+                packed = r['packed_info_data']
+                message['packed_hex'] = bytes(packed).hex() if packed else ''
+                out.append(message)
         out.sort(key=lambda m: (m["create_time"], m["shard"], m["local_id"]))
         if limit:
             out = out[-limit:] if ascending else out[:limit]
@@ -631,19 +661,17 @@ class Wx4Data:
             "is_sender": bool(sender) and sender == self.wxid,
             "content": content,
             "session": session,
-            "packed_hex": (bytes(r["packed_info_data"]).hex()
-                           if r["packed_info_data"] else ""),
         }
-        msg.update(self._describe(msg))
-        msg['_media']=self._media_hints(content,mtype)
+        root = _xml(content)
+        msg.update(self._describe(msg, root))
+        msg['_media'] = self._media_hints(root)
         # Keep source references internal. Binary protobuf fields often contain
         # ASCII hashes/relative filenames which are lost by hex-only matching.
-        packed = r['packed_info_data']
-        msg['_resource_source'] = content + '\n' + reference_text(packed)
+        msg['_resource_source'] = content + '\n' + reference_text(r['packed_info_data'])
         return msg
 
     # -- 按类型生成可读文本 ------------------------------------------------
-    def _describe(self, msg: dict) -> dict:
+    def _describe(self, msg: dict, root) -> dict:
         mtype = msg["type"]
         content = msg["content"]
         out = {"text": content, "extra": {}}
@@ -657,7 +685,6 @@ class Wx4Data:
             out["text"] = "[视频]"
         elif mtype == 34:
             out["kind"] = "voice"
-            root = _xml(content)
             sec = _txt(root, "voicelength")
             out["extra"]["voice_length"] = sec
             dur = ""
@@ -667,15 +694,14 @@ class Wx4Data:
         elif mtype in (47, 11000):
             out["kind"] = "emoji"
             out["text"] = "[动画表情]"
-            game=describe_game(_xml(content))
+            game=describe_game(root)
             if game:
                 out['extra']['game_emoji']=game;out['text']='['+game['label']+']'
         elif mtype == 42:
             out["kind"] = "card"
-            out["text"] = "[名片] %s" % _txt(_xml(content), "nickname")
+            out["text"] = "[名片] %s" % _txt(root, "nickname")
         elif mtype == 48:
             out["kind"] = "location"
-            root = _xml(content)
             out['extra'].update(location_details(root))
             out["text"] = "[位置] " + ' · '.join(v for v in (out['extra'].get('title'),out['extra'].get('description')) if v)
         elif mtype == 50:
@@ -683,17 +709,16 @@ class Wx4Data:
             out["text"] = "[音视频通话]"
         elif mtype in (10000,10002):
             out["kind"] = "system"
-            out["text"] = self._system_text(content, self.name_of)
+            out["text"] = self._system_text(root, content, self.name_of)
         elif mtype in (49,11001,11002) or (mtype!=1 and '<appmsg' in content):
-            return self._describe_appmsg(msg, out)
+            return self._describe_appmsg(msg, out, root)
         else:
             out["kind"] = "other"
             out["text"] = "[%s]" % (msg.get("type_name") or TYPE_NAMES.get(mtype, "其他(%s)" % mtype))
         return out
 
     @staticmethod
-    def _system_text(content: str, name_of=None) -> str:
-        root = _xml(content)
+    def _system_text(root, content: str, name_of=None) -> str:
         if root is None:
             if re.match(r'(?:<\?xml[^>]*>\s*)?<sysmsg\b', content.lstrip()):
                 return '[系统消息内容不完整]'
@@ -749,9 +774,8 @@ class Wx4Data:
             if value:return value
         return '[暂不支持的系统消息]'
 
-    def _describe_appmsg(self, msg: dict, out: dict) -> dict:
+    def _describe_appmsg(self, msg: dict, out: dict, root) -> dict:
         content = msg["content"]
-        root = _xml(content)
         if root is None:
             plain = bool(content.strip()) and not content.lstrip().startswith('<')
             out["kind"] = "text" if plain else "other"
@@ -796,7 +820,7 @@ class Wx4Data:
                 raw_quote=_txt(refer,'content')
                 try:quote_type=int(_txt(refer,'type') or 1)
                 except ValueError:quote_type=1
-                rtext=(self._system_text(raw_quote,self.name_of) if normalize_local_type(quote_type) in (10000,10002)
+                rtext=(self._system_text(_xml(raw_quote),raw_quote,self.name_of) if normalize_local_type(quote_type) in (10000,10002)
                        else self._refer_text(raw_quote))
                 msg['_quote']={'sender':rname,'sender_wxid':_txt(refer,'fromusr'),
                     'server_id':_txt(refer,'svrid') or _txt(refer,'msgid'),
@@ -817,11 +841,11 @@ class Wx4Data:
                 inner = _xml(payload)
                 if inner is not None:
                     listing=_find(inner,'datalist')
-                    for item in (listing.findall('dataitem') if listing is not None else inner.findall('dataitem')):
-                        items.append(_txt(item, "datadesc") or _txt(item, "sourcename"))
+                    items = (listing if listing is not None else inner).findall('dataitem')
             out["kind"] = "chatrecord"
             out['extra']['forward_count']=len(items)
-            out['extra']['forward_preview']=[i[:100] for i in items[:3] if i]
+            out['extra']['forward_preview'] = [label[:100] for item in items[:3]
+                                               if (label := _txt(item, "datadesc") or _txt(item, "sourcename"))]
             out["text"] = "[聊天记录] " + (title or '转发的聊天记录')
             return out
 
@@ -873,8 +897,7 @@ class Wx4Data:
         return out
 
     @staticmethod
-    def _media_hints(content,mtype):
-        root=_xml(content)
+    def _media_hints(root):
         hints={'hashes':[],'keys':[],'urls':[],'paths':[],'thumbnail_hashes':[],'main_hashes':[]}
         if root is None:return hints
         # Only media-specific XML nodes provide resource URLs. A web link's

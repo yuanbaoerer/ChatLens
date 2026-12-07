@@ -12,6 +12,7 @@ from pathlib import Path
 from contextlib import closing
 from unittest.mock import patch
 from xml.sax.saxutils import escape
+import zstandard
 
 from core.data import Archive
 from core.favorites import FavoriteCatalog,FavoriteResources,export_favorites,parse_favorite
@@ -84,6 +85,11 @@ class FavoriteTests(unittest.TestCase):
         self.assertEqual(result['count'],95);self.assertEqual(len(list((out/'Markdown').glob('*.md'))),95)
 
     def test_export_verifies_opaque_cache_hash_and_exports_image_voice_note_and_record_without_secrets(self):
+        database=Path(self.library['root'])/'favorite/favorite.db'
+        with closing(sqlite3.connect(database)) as con,con:
+            xml=con.execute('SELECT content FROM fav_db_item WHERE local_id=4').fetchone()[0]
+            compressed=zstandard.ZstdCompressor(write_content_size=False).compress(xml.encode())
+            con.execute('UPDATE fav_db_item SET content=? WHERE local_id=4',(compressed,))
         cache=Path(self.library['account_dir'])/'business/favorite/data/ab'
         (cache/('f'*32)).write_bytes(bytes(value ^ 0x63 for value in PNG))
         out,result=self.export(ids=['2','4','5','7'])

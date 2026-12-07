@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈。请先阅读[使用指南](https://github.com/mofan6/Moect/blob/main/docs/usage.md)和[贡献指南](https://github.com/mofan6/Moect/blob/main/CONTRIBUTING.md)，搜索包含已关闭项的已有 Issue。
+        感谢反馈。请先阅读[使用指南](https://github.com/mofan6/Moect/blob/main/docs/usage.md)和[贡献指南](https://github.com/mofan6/Moect/blob/main/.github/CONTRIBUTING.md)，搜索包含已关闭项的已有 Issue。
         这里是公开讨论区，请勿上传聊天数据库、聊天导出、真实媒体、密钥或账号凭据。截图、错误信息、本地路径和链接请先脱敏。
   - type: checkboxes
     id: checks

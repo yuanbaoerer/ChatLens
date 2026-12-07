@@ -126,7 +126,7 @@ export function TaskRow({task:t,compact=false,onAction,onDelete}:{task:any,compa
    </Popover.Trigger>
    <Popover.Portal>
     <Popover.Content aria-label="资源文件详情" align="start" sideOffset={8} collisionPadding={12} hideWhenDetached
-     className="task-resource-popover frosted-surface z-50 w-64 max-w-[var(--radix-popover-content-available-width)] max-h-[var(--radix-popover-content-available-height)] space-y-1 overflow-y-auto rounded-xl p-3 text-xs text-popover-foreground">
+     className="task-size-popover task-resource-popover frosted-surface z-50 w-64 max-w-[var(--radix-popover-content-available-width)] max-h-[var(--radix-popover-content-available-height)] space-y-1 overflow-y-auto rounded-xl p-3 text-xs text-popover-foreground">
      <p>导出文件 {formatBytes(t.size_info.bytes)}</p>
      {t.size_info.archive_bytes!==undefined&&<p>压缩包 {formatBytes(t.size_info.archive_bytes)}</p>}
      {Object.entries(t.size_info.resources||{}).map(([kind,bytes])=><p key={kind}>{({image:'图片 / 表情',video:'视频',audio:'语音',file:'文件',original:'原始资源'} as any)[kind]||kind} {formatBytes(Number(bytes))}</p>)}

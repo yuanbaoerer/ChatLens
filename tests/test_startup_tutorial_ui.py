@@ -221,6 +221,29 @@ class StartupTutorialUiTests(unittest.TestCase):
         self.assertEqual(page.locator('.update-dialog').count(),0)
         self.assertEqual(page.get_by_role('dialog').count(),1)
 
+    def test_startup_announcement_reuses_button_opening_animation(self):
+        page=self.page(seen=True,saved_account=False,online=self.online(notices=True),reduced_motion='no-preference')
+        page.add_init_script('''
+          window.__announcementAnimations=[];
+          document.addEventListener('transitionrun',event=>{
+            const dialog=event.target;
+            if(event.propertyName!=='scale'||!dialog.matches('.notice-dialog[data-state="open"]'))return;
+            const transition=dialog.getAnimations().find(animation=>animation.transitionProperty==='scale');
+            window.__announcementAnimations.push({duration:transition.effect.getTiming().duration,
+              keyframes:transition.effect.getKeyframes().map(({scale,easing})=>[scale,easing])});
+          });
+        ''')
+        page.reload()
+        page.wait_for_function('()=>window.__announcementAnimations.length===1')
+        dialog=page.get_by_role('dialog',name='Moect 公告',exact=True)
+        dialog.get_by_role('button',name='关闭',exact=True).click()
+        dialog.wait_for(state='detached')
+        page.get_by_role('button',name='公告',exact=True).click()
+        page.wait_for_function('()=>window.__announcementAnimations.length===2')
+        automatic,manual=page.evaluate('window.__announcementAnimations')
+        self.assertEqual(automatic,manual)
+        self.assertLess(float(automatic['keyframes'][0][0]),.95)
+
     def test_update_dot_follows_every_theme_and_footer_centers_remain_equidistant(self):
         page=self.page(seen=True,saved_account=False,online=self.online())
         page.wait_for_selector('.online-update-dot')

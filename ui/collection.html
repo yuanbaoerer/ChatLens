@@ -2,6 +2,23 @@
 <style>
 __ARCHIVE_SHELL_CSS__
 .sticker-archive{--archive-width:950px}
+.filter-actions{display:contents}
+.moments-archive .filters .search{flex:1 0 min(160px,100%);min-width:0}
+.moments-archive #group-filter{flex:0 0 min(136px,100%);min-width:0}
+.moments-archive #group{max-width:100%}
+.moments-archive .filter-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;max-width:100%}
+.moments-archive #time-filter{max-width:min(240px,100%)}
+.moments-archive .downloads{display:block;color:var(--muted-foreground);font-size:12px}
+.moments-archive .download{
+  margin-inline-start:.65em;padding:0;border:0;background:none;color:var(--primary);
+  text-decoration:underline;white-space:nowrap
+}
+.moments-archive #notice{margin:0 0 14px}
+@media(max-width:480px){
+  .moments-archive .filters .search{flex-basis:min(128px,100%)}
+  .moments-archive .filter-actions{width:100%}
+  .moments-archive #time-filter{flex-basis:100%;max-width:100%}
+}
 .muted{color:#7e718f;font-size:12px}.empty{text-align:center;color:var(--muted-foreground)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:15px}.sticker{text-align:center}.sticker img{width:100%;height:155px;object-fit:contain}.sticker .name{font-size:12px;margin-top:8px;color:#7e718f}.post{margin:0 0 20px;line-height:1.6}.post .body{white-space:pre-wrap;margin:13px 0}.post .media{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;width:min(100%,408px)}.post .media .photo-link{display:block;aspect-ratio:1;overflow:hidden}.post .media .photo{display:block;width:100%;height:100%;object-fit:cover;border-radius:3px;max-height:none}.post .media.single{display:block}.post .media.single .photo-link{aspect-ratio:auto}.post .media.single .photo{height:auto;max-height:480px;object-fit:contain}.post .media video{grid-column:1/-1}.post img,.post video{max-width:100%;max-height:440px;border-radius:10px;object-fit:contain}.tag{font-size:11px;color:#96711b;margin:5px 0}a{overflow-wrap:anywhere}.link{display:inline-flex;max-width:100%;padding:11px;background:#f5f1fb;border-radius:9px;text-decoration:none;margin-top:10px}
 @media(max-width:600px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -17,21 +34,24 @@ __ARCHIVE_GLASS__
     <div class="filters">
       <label class="search"><span id="search-label">搜索内容或表情名称</span><input id="query" type="search" placeholder="搜索这份归档"></label>
       <label id="group-filter"><span id="group-label">表情分类</span><select id="group"></select></label>
-      <div id="time-filter"><moect-date-range id="date-range"></moect-date-range></div>
       <input id="start" type="hidden"><input id="end" type="hidden">
-      <button id="go" type="button">筛选</button>
-      <button id="reset" type="button">显示全部</button>
-      <button id="print" type="button">打印 / 保存 PDF</button>
+      <div class="filter-actions">
+        <div id="time-filter"><moect-date-range id="date-range"></moect-date-range></div>
+        <button id="go" type="button">筛选</button>
+        <button id="reset" type="button">显示全部</button>
+        <button id="print" type="button">打印 / 保存 PDF</button>
+      </div>
     </div>
     <p class="archive-selection" id="status" role="status"></p>
     <div class="downloads">
+      <span id="resource-summary" hidden></span>
       <a class="download" href="data.json" download>下载归档 JSON</a>
       <a class="download" href="resource-report.jsonl" download>资源明细</a>
     </div>
     <p class="archive-note" id="notice"></p>
   </div></div></div>
 </header>
-<main id="items"></main>
+<main><div id="items"></div></main>
 <footer id="archive-pagination" class="archive-glass-bar"></footer>
 <script>__ARCHIVE_SHELL__</script>
 <script>__DATE_RANGE_PICKER__</script>
@@ -42,11 +62,20 @@ __ARCHIVE_GLASS__
 <script>
 const data=__COLLECTION__,size=60,$=s=>document.querySelector(s),local=MoectMedia.localPath;let page=0;
 const sticker=data.category==='stickers';$('#title').textContent=data.name;document.title=data.name+' · Moect';$('#notice').textContent=data.notice||'';$('#notice').hidden=!data.notice;
-document.documentElement.classList.toggle('sticker-archive',sticker);
+document.documentElement.classList.add(sticker?'sticker-archive':'moments-archive');
 MoectArchive.mountHeader();
 const pager=MoectArchive.mountPager({pageSize:size,label:sticker?'表情包分页':'朋友圈分页',
  onPage:index=>{page=index;render();scrollTo(0,0)}});
-const summary=data.resource_summary||{};$('#meta').textContent=data.owner.name+' · '+data.items.length+(sticker?' 张表情':' 条朋友圈')+' · 已保存 '+(summary.available||0)+' 个资源 · 缺失 '+(summary.missing||0)+' · 跳过 '+(summary.skipped||0)+' · '+data.exported_at;
+const summary=data.resource_summary||{};
+if(sticker){
+ $('#meta').textContent=data.owner.name+' · '+data.items.length+' 张表情 · 已保存 '+(summary.available||0)+' 个资源 · 缺失 '+(summary.missing||0)+' · 跳过 '+(summary.skipped||0)+' · '+data.exported_at;
+}else{
+ $('#meta').textContent=data.items.length+' 条朋友圈 · '+data.exported_at+' · Moect';
+ const resources=$('#resource-summary');
+ resources.hidden=false;
+ resources.textContent=`已保存 ${summary.available||0} 个资源 · 按设置跳过 ${summary.skipped||0} 项 · 缺失 ${summary.missing||0} · 未解密 ${summary.encrypted||0} · 不支持 ${summary.unsupported||0} · 校验失败 ${summary.corrupt||0}`;
+ $('#items').before($('#notice'));
+}
 function node(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=String(text);return el}
 function url(value){try{const u=new URL(value);return ['http:','https:'].includes(u.protocol)?u.href:''}catch{return ''}}
 function anchor(parent,value,label,isLocal=false){const href=isLocal?local(value):url(value);if(!href)return null;const a=node('a','',label);a.href=href;a.target='_blank';a.rel='noopener noreferrer';parent.append(a);return a}
@@ -98,7 +127,7 @@ function render(){
  page=MoectArchive.paginationModel(rows.length,page,size).selected;const box=$('#items');box.replaceChildren();box.className=sticker?'grid':'';
  for(const item of rows.slice(page*size,(page+1)*size))box.append(collectionCard(item));
  if(!rows.length)box.append(node('p','empty','没有符合条件的记录'));
- $('#status').textContent='匹配 '+rows.length+' / '+data.items.length;
+ $('#status').textContent=sticker?'匹配 '+rows.length+' / '+data.items.length:'匹配 '+rows.length+' 条 · 共 '+data.items.length+' 条';
  pager.update(rows.length,page);
 }
 async function printCollection(){

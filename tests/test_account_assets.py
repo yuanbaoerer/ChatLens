@@ -6,23 +6,25 @@ import sqlite3
 import shutil
 import random
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
+import zstandard
 
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
 from PIL import Image
 
 from core.account_assets import StickerCatalog,MomentsCatalog,moment_from_row
-from core.account_exporting import export_stickers,export_moments
+from core.account_exporting import cache_stickers,export_stickers,export_moments
 from core.data import Archive
 from core.exporting import export_folder_name,unused_folder
 from core.media_codec import MediaCodec
 from core.service import Service
-from core.sticker_cache import derive_emoticon_key
+from core.sticker_cache import StickerCache,derive_emoticon_key
 from core.themes import ACCENT_IDS,palette
 from core.sns_codec import Isaac64
 from core.account_exporting import MomentResources
@@ -91,9 +93,22 @@ class AccountAssetTests(unittest.TestCase):
 
     def test_album_export_decodes_package_offsets_preserves_animation_and_labels_thumbnails(self):
         catalog=StickerCatalog(self.library);destination=self.root/'albums';destination.mkdir()
-        with patch('core.resources.ResourceStore._download',side_effect=AssertionError('Local-only export performed a download')):
-            result=export_stickers(self.archive,self.library,{'groups':[g['id'] for g in catalog.groups],'download':False},destination,ASSETS,lambda *a:None,lambda:None,lambda _:None)
+        ready=threading.Barrier(2)
+        original=StickerCache.resolve
+        def resolve(cache,member,store,download):
+            if member['md5'] in (FAVORITE,THUMB):ready.wait(timeout=5)
+            return original(cache,member,store,download)
+        progress=[]
+        with patch('core.resources.ResourceStore._download',side_effect=AssertionError('Local-only export performed a download')), \
+             patch('core.account_exporting.export_worker_limit',return_value=2), \
+             patch('core.streaming.export_capacity',return_value=lambda _:True), \
+             patch.object(StickerCache,'resolve',resolve), \
+             patch('core.sticker_cache.discover_emoticon_key',return_value=self.key) as recovery:
+            result=export_stickers(self.archive,self.library,{'groups':[g['id'] for g in catalog.groups],'download':False},destination,ASSETS,lambda *a:progress.append(a),lambda:None,lambda _:None)
         data=json.loads((destination/'data.json').read_text(encoding='utf-8'))
+        self.assertEqual([item['md5'] for item in data['items']],[FAVORITE,MISSING,THUMB,MEMBER])
+        self.assertEqual(progress,[(i,4) for i in range(5)])
+        recovery.assert_called_once()
         self.assertEqual(result['count'],4);self.assertEqual(result['resource_summary']['missing'],1)
         self.assertEqual(result['resource_summary']['available'],3)
         member=next(row for row in data['items'] if row['md5']==MEMBER)
@@ -105,6 +120,32 @@ class AccountAssetTests(unittest.TestCase):
             for secret in ('secret-aes-value','secret-auth-value','secret-token','aes_key'):self.assertNotIn(secret,content)
         self.assertFalse(list(destination.rglob('*.db')));self.assertFalse(list(destination.rglob('*key*')))
 
+    def test_warming_stickers_only_stores_the_shared_cache_for_later_offline_export(self):
+        db=Path(self.library['root'])/'emoticon/emoticon.db'
+        with closing(sqlite3.connect(db)) as con,con:
+            con.execute('UPDATE kNonStoreEmoticonTable SET cdn_url=? WHERE md5=?',
+                        ('https://emoji.qpic.cn/synthetic-sticker',MISSING))
+        snapshot=self.root/'snapshot';snapshot.mkdir()
+        selection={'groups':['favorites']}
+        progress=[]
+        with patch('core.resources.urllib.request.build_opener') as opener:
+            opener.return_value.open.side_effect=lambda *args,**kwargs:io.BytesIO(PNG)
+            warmed=cache_stickers(self.archive,self.library,selection,snapshot,
+                                  lambda *value:progress.append(value),lambda:None,lambda _:None)
+            opener.return_value.open.assert_called_once()
+        self.assertEqual(warmed['available'],3)
+        self.assertEqual(progress,[(i,3) for i in range(4)])
+        self.assertEqual(list(snapshot.iterdir()),[])
+        destination=self.root/'offline';destination.mkdir()
+        with patch('core.resources.ResourceStore._download',side_effect=AssertionError('Offline export requested a download')):
+            exported=export_stickers(self.archive,self.library,{**selection,'download':False},destination,ASSETS,
+                                     lambda *_:None,lambda:None,lambda _:None)
+        self.assertEqual(warmed,exported['resource_summary'])
+        items=json.loads((destination/'data.json').read_text('utf-8'))['items']
+        recovered=next(item for item in items if item['md5']==MISSING)
+        self.assertEqual(recovered['quality'],'original')
+        self.assertEqual((destination/recovered['resources'][0]['path']).read_bytes(),PNG)
+
     def test_moments_are_exactly_owner_only_even_when_xml_author_disagrees(self):
         catalog=MomentsCatalog(self.library,USER);posts=list(catalog.posts())
         self.assertEqual({p['id'] for p in posts},{'100','103'})
@@ -114,6 +155,11 @@ class AccountAssetTests(unittest.TestCase):
 
     def test_moments_export_uses_verified_local_image_and_never_exports_media_credentials(self):
         destination=self.root/'moments';destination.mkdir()
+        db=Path(self.library['root'])/'sns/sns.db'
+        with closing(sqlite3.connect(db)) as con,con:
+            xml=con.execute('SELECT content FROM SnsTimeLine WHERE tid=100').fetchone()[0]
+            packed=zstandard.ZstdCompressor(write_content_size=False).compress(xml.encode())
+            con.execute('UPDATE SnsTimeLine SET content=? WHERE tid=100',(packed,))
         with patch('core.resources.ResourceStore._download',side_effect=AssertionError('Cached image should not download')):
             result=export_moments(self.archive,self.library,{'includeImages':True,'includeVideos':False},destination,ASSETS,lambda *a:None,lambda:None,lambda _:None)
         data=json.loads((destination/'data.json').read_text(encoding='utf-8'))

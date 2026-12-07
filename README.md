@@ -23,14 +23,15 @@
 [![系统](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-8771cf?labelColor=282333&style=flat-square)](docs/usage.md)
 [![许可证](https://img.shields.io/badge/license-GPL--3.0-8771cf?labelColor=282333&style=flat-square)](LICENSE)
 
-## 1.3.2 更新
+## 1.4.0 更新
 
-- 修复部分老微信语音无法播放的问题，会话和收藏都支持。
-- 朋友圈和收藏导出更快，HTML 归档和会话使用同样的版式。
-- 导出完成后可直接选中文件，附件缺失时可在任务里查看原因。
-- 常用弹窗、菜单和通知换成了磨砂玻璃样式。
+- 会话预览里选好的时间范围会带到导出窗口，预览、导出和图片放大共用磨砂弹窗。
+- 朋友圈图片点开后优先看本地原图，收藏卡片的来源和预览按钮固定在底部。
+- 朋友圈、收藏和表情包导出少做重复读取，缓存表情也少写一套临时归档。
+- 更新下载进度更容易看到，启动公告现在也有弹跳动画。修复清空任务后卡在多选的问题。
+- 启动组件加载失败时，会提示怎么检查文件、重新解压或试用安装版。
 
-[查看完整更新说明](docs/release-1.3.2.md)
+[查看完整更新说明](docs/release-1.4.0.md)
 
 ## 特性
 
@@ -90,13 +91,15 @@ python -m venv .venv
 pip install -r requirements.txt
 npm ci --prefix frontend
 npm run build --prefix frontend
-python build.py
+python scripts/build.py
 # 安装 Inno Setup 6.5+ 后生成一键安装包
-.\installer\build.ps1 -OutputDirectory .\release
+.\scripts\installer\build.ps1 -OutputDirectory .\release
 ```
 
-详细说明见 [构建指南](docs/build.md)，宣传图的可重复生成脚本在 `docs/tools/render_assets.py`。
+桌面界面在 `frontend/`，预编译界面在 `ui-qce/`，离线归档模板在 `ui/`。微信读取和导出逻辑位于 `wx4/` 与 `core/`，构建及发布工具集中在 `scripts/`。
+
+[构建指南](docs/build.md) · [贡献指南](.github/CONTRIBUTING.md)
 
 ## 许可证
 
-本项目按 [GPL-3.0](LICENSE) 发布。原始著作权与依赖许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)。Moect 是独立的社区项目，与微信、腾讯及相关开源项目不存在官方隶属关系。
+本项目按 [GPL-3.0](LICENSE) 发布。Moect 是独立社区项目，与微信、腾讯及相关开源项目不存在官方隶属关系。[原始著作权声明](THIRD_PARTY_LICENSES/Moect-NOTICES.txt) · [第三方许可证](THIRD_PARTY_LICENSES)

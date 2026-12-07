@@ -22,6 +22,7 @@ from core.resources import ResourceStore
 from core.sticker_cache import StickerCache
 from core.favorites import FavoriteResources
 from wx4.game_emojis import DICE,RPS,result,describe_game
+from wx4.reader import _xml
 from tests.test_resources import media_fixture,ASSETS,PNG
 from tests.test_core import SESSION
 
@@ -67,7 +68,7 @@ class GameEmojiTests(unittest.TestCase):
             xml=f'<msg><emoji md5="{"a"*32}"/><gameext type="{typ}" content="{content}"/></msg>'
             self.assertIsNone(describe_game(ET.fromstring(xml)))
         for typ,xml in ((11000,game_xml('rps',1)),(49,game_xml('dice',4).replace('<emoji','<appmsg><type>8</type><emoji').replace('/><gameext','/></appmsg><gameext'))):
-            message=self.archive.data._describe({'type':typ,'raw_type':typ,'content':xml})
+            message=self.archive.data._describe({'type':typ,'raw_type':typ,'content':xml}, _xml(xml))
             self.assertEqual(message['kind'],'emoji')
             self.assertIn('game_emoji',message['extra'])
 

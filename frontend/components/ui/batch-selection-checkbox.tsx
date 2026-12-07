@@ -1,6 +1,6 @@
 "use client"
 
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion"
+import { cn } from "@/lib/utils"
 import { Check } from "lucide-react"
 
 interface SelectionCheckboxProps {
@@ -35,21 +35,13 @@ export function SelectionCheckbox({ checked, label, disabled, title, showLabel, 
   )
 }
 
-export function BatchSelectionCheckbox({ visible, ...props }: SelectionCheckboxProps & { visible: boolean }) {
-  const reducedMotion = useReducedMotion()
+export function BatchSelectionCheckbox({ visible, className, ...props }: SelectionCheckboxProps & {
+  visible: boolean
+  className?: string
+}) {
   return (
-    <AnimatePresence initial={false}>
-      {visible && (
-        <motion.div
-          initial={{ width: 0, opacity: 0 }}
-          animate={{ width: 36, opacity: 1 }}
-          exit={{ width: 0, opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0 : 0.18, ease: "easeOut" }}
-          className="shrink-0 overflow-hidden"
-        >
-          <SelectionCheckbox {...props} />
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div className={cn("batch-selection-slot", className)} data-visible={visible} inert={!visible}>
+      <SelectionCheckbox {...props} />
+    </div>
   )
 }

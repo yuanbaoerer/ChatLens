@@ -57,7 +57,7 @@ def build_forward(data,parent,limit=5000,depth=0,budget=None):
             'create_time':timestamp,'time_str':display_time,'sender':name,'sender_wxid':user,
             'avatar_url':_txt(item,'sourceheadurl'),'is_sender':bool(user) and user==data.wxid,
             'session':parent.get('session',''),'text':content,'extra':{},
-            '_resource_source':source,'_media':data._media_hints(source,base),
+            '_resource_source':source,'_media':data._media_hints(_xml(source)),
             '_forward_item':True,'_forward_id':hashlib.sha256((str(identifier)+str(index)).encode()).hexdigest()[:20]}
         if item.attrib.get('dataid'):child['_media']['paths'].append(item.attrib['dataid'])
         heading=_txt(item,'datatitle') or _txt(item,'title')
@@ -91,8 +91,9 @@ def build_forward(data,parent,limit=5000,depth=0,budget=None):
         # Some record variants embed the original appmsg, including replies.
         if kind!='text' and content.lstrip().startswith(('<msg','<appmsg')) and '<appmsg' in content:
             child['content']=content
-            child.update(data._describe_appmsg(child,{'text':content,'extra':{}}))
-            embedded=data._media_hints(content,base)
+            appmsg=_xml(content)
+            child.update(data._describe_appmsg(child,{'text':content,'extra':{}},appmsg))
+            embedded=data._media_hints(appmsg)
             for key,values in embedded.items():
                 child['_media'].setdefault(key,[])
                 for value in values:

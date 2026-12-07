@@ -20,7 +20,7 @@ python scripts/windows_acceptance.py --output windows-acceptance.json
 Optional flags:
 
 - `--skip-tests`, `--skip-frontend`, `--skip-build`: omit stages while iterating.
-- `--include-installer`: run `installer/build.ps1` when Inno Setup 6.5+ is installed; otherwise the step is skipped.
+- `--include-installer`: run `scripts/installer/build.ps1` when Inno Setup 6.5+ is installed; otherwise the step is skipped.
 - `--dry-run`: print the exact planned commands without touching the host. This is the only mode accepted on non-Windows hosts.
 
 The runner does not install dependencies, read chat data, call providers, or
@@ -35,10 +35,10 @@ JSON files. Exit code is non-zero when any executed check fails.
 | `moect-baseline-tests` | cross-platform Moect baseline tests |
 | `frontend-build` | `npm run build --prefix frontend`, including `tsc --noEmit` |
 | `host-self-check` | `edge_app.py --self-check` -> `windows-selfcheck.json` with `ok: true` |
-| `package-build` | `python build.py`; verifies `Moect.exe`, `MoectUpdater.exe`, `program-files.json` |
+| `package-build` | `python scripts/build.py`; verifies `Moect.exe`, `MoectUpdater.exe`, `program-files.json` |
 | `packaged-self-check` | frozen `dist\Moect\Moect.exe --self-check` -> `dist-selfcheck.json` |
 | `installer-build` | optional Inno Setup output and WebView2 bootstrap signature check |
-| `license-files` | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES/`, upstream source URL |
+| `license-files` | `LICENSE`, `THIRD_PARTY_LICENSES/Moect-NOTICES.txt`, `THIRD_PARTY_LICENSES/`, upstream source URL |
 
 `ok` means every executed check passed. `complete` additionally requires that no
 required stage was skipped; it does not replace the manual checks below.

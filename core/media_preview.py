@@ -6,10 +6,31 @@ import json
 from pathlib import Path
 from PIL import Image
 
-from .data import FIELDS
+from .data import message_projection
 from .resources import ResourceStore
 from .avatars import image_type
 from .media_codec import is_flac_message
+
+
+def image_response(blob, max_dimension=1200):
+    kind = image_type(blob)
+    if not kind:
+        return {'notice': '该图片暂时无法预览。'}
+    mime, notice = kind[1], ''
+    with Image.open(io.BytesIO(blob)) as image:
+        animated = getattr(image, 'is_animated', False)
+        if (not animated and max(image.size) > max_dimension) or len(blob) > 8 * 1024 * 1024:
+            image.seek(0)
+            image.thumbnail((max_dimension, max_dimension))
+            output = io.BytesIO()
+            image.convert('RGB').save(output, format='JPEG', quality=85)
+            blob, mime = output.getvalue(), 'image/jpeg'
+            if animated:
+                notice = '动画较大，预览显示首帧。'
+    if len(blob) > 8 * 1024 * 1024:
+        return {'notice': '该资源较大，请导出后查看。'}
+    return {'url': 'data:' + mime + ';base64,' + base64.b64encode(blob).decode('ascii'),
+            'kind': 'image', 'notice': notice}
 
 
 def preview(archive, library, payload, destination, cancel):
@@ -23,8 +44,7 @@ def preview(archive, library, payload, destination, cancel):
     table = archive.data.msg_table_for(session)
     if table not in archive.data.tables_of(connection):
         raise ValueError('消息不存在。')
-    columns = {row[1] for row in connection.execute('PRAGMA table_info("' + table + '")')}
-    select = ','.join('"' + name + '"' if name in columns else 'NULL AS "' + name + '"' for name in FIELDS)
+    _, select = message_projection(connection, table)
     row = connection.execute('SELECT ' + select + ' FROM "' + table + '" WHERE local_id=? LIMIT 1', (local_id,)).fetchone()
     if row is None or str(row['server_id'] or '') != str(payload.get('server_id') or ''):
         raise ValueError('消息已变化，请刷新预览。')
@@ -82,25 +102,10 @@ def preview(archive, library, payload, destination, cancel):
     if path.stat().st_size > (8 if result['kind'] == 'audio' else 32) * 1024**2:
         return {'notice': '该资源较大，请导出后查看。'}
     blob = path.read_bytes()
-    notice = ''
     if result['kind'] == 'image':
-        kind = image_type(blob)
-        if not kind:
-            return {'notice': '该图片暂时无法预览。'}
-        mime = kind[1]
-        with Image.open(io.BytesIO(blob)) as image:
-            animated = getattr(image, 'is_animated', False)
-            if (not animated and (image.width > 1200 or image.height > 1200)) or len(blob) > 8 * 1024 * 1024:
-                image.seek(0)
-                image.thumbnail((1200, 1200))
-                output = io.BytesIO()
-                image.convert('RGB').save(output, format='JPEG', quality=85)
-                blob, mime = output.getvalue(), 'image/jpeg'
-                if animated:
-                    notice = '动画较大，预览显示首帧。'
-    else:
-        mime = 'audio/flac' if result.get('mime') == 'audio/flac' else 'audio/wav'
+        return image_response(blob)
+    mime = 'audio/flac' if result.get('mime') == 'audio/flac' else 'audio/wav'
     if len(blob) > 8 * 1024 * 1024:
         return {'notice': '该资源较大，请导出后查看。'}
     return {'url': 'data:' + mime + ';base64,' + base64.b64encode(blob).decode('ascii'),
-            'kind': result['kind'], 'notice': notice}
+            'kind': result['kind'], 'notice': ''}

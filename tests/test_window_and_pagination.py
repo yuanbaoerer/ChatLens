@@ -102,6 +102,25 @@ class WindowStateTests(unittest.TestCase):
                     self.assertEqual(len(edges),8)
             finally:service.shutdown()
 
+    def test_startup_loader_failure_has_native_help_and_other_errors_propagate(self):
+        import edge_app
+
+        dll_error = RuntimeError('Failed to resolve Python.Runtime.Loader.Initialize from Python.Runtime.dll')
+        with patch('sys.argv', ['edge_app.py']), patch.object(edge_app, 'Service') as service, \
+                patch.object(edge_app.webview, 'create_window'), \
+                patch.object(edge_app.webview, 'start', side_effect=dll_error) as start, \
+                patch.object(edge_app.ctypes.windll, 'user32') as user32:
+            self.assertEqual(edge_app.main(), 1)
+            service.return_value.shutdown.assert_called_once()
+            user32.MessageBoxW.assert_called_once()
+            self.assertIn('解除锁定', user32.MessageBoxW.call_args.args[1])
+
+            user32.MessageBoxW.reset_mock()
+            start.side_effect = RuntimeError('unrelated startup error')
+            with self.assertRaisesRegex(RuntimeError, 'unrelated startup error'):
+                edge_app.main()
+            user32.MessageBoxW.assert_not_called()
+
 
 class ArchivePaginationTests(unittest.TestCase):
     def test_actual_query_loads_latest_keeps_numbered_jump_and_filters_bounded(self):

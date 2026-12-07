@@ -5,6 +5,7 @@
  * @repository github.com/shuakami/toast
  */
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react"
+import { createPortal } from "react-dom"
 import { AnimatePresence, motion } from "framer-motion"
 import { X } from "lucide-react"
 import "./toast.css"
@@ -280,7 +281,7 @@ export const themes: Record<string, { name: string; light: ToastTheme; dark: Toa
   },
 }
 
-export const defaultAnimation: ToastAnimation = {
+const defaultAnimation: ToastAnimation = {
   name: "Default (Spring)",
   initial: ({ sign }) => ({ opacity: 0, y: -30 * sign, scale: 0.95, filter: "none" }),
   animate: ({ opacity, offset, sign, scale }) => ({ opacity, y: offset * sign, scale, filter: "none" }),
@@ -288,60 +289,11 @@ export const defaultAnimation: ToastAnimation = {
   transition: { type: "spring", stiffness: 350, damping: 35, mass: 1 },
 }
 
-export const slideAnimation: ToastAnimation = {
-  name: "Slide",
-  initial: ({ sign }) => ({ opacity: 0, y: -60 * sign }),
-  animate: ({ opacity, offset, sign, scale }) => ({ opacity, y: offset * sign, scale }),
-  exit: ({ sign }) => ({ opacity: 0, y: -60 * sign, transition: { duration: 0.2 } }),
-  transition: { type: "spring", stiffness: 400, damping: 40 },
-}
-
-export const fadeAnimation: ToastAnimation = {
-  name: "Fade",
-  initial: ({ sign, offset }) => ({ opacity: 0, y: offset * sign, scale: 0.95 }),
-  animate: ({ opacity, offset, sign, scale }) => ({ opacity, y: offset * sign, scale }),
-  exit: ({ sign, offset }) => ({ opacity: 0, y: offset * sign, scale: 0.95, transition: { duration: 0.2 } }),
-  transition: { duration: 0.2, ease: "easeOut" },
-}
-
-export const bounceAnimation: ToastAnimation = {
-  name: "Bounce",
-  initial: ({ sign }) => ({ opacity: 0, y: -150 * sign }),
-  animate: ({ opacity, offset, sign, scale }) => ({ opacity, y: offset * sign, scale }),
-  exit: ({ sign }) => ({ opacity: 0, y: 150 * sign, transition: { duration: 0.2 } }),
-  transition: { type: "spring", stiffness: 500, damping: 15, mass: 1 },
-}
-
-export const zoomAnimation: ToastAnimation = {
-  name: "Zoom",
-  initial: ({ sign, offset }) => ({ opacity: 0, y: offset * sign, scale: 0.5 }),
-  animate: ({ opacity, offset, sign, scale }) => ({ opacity, y: offset * sign, scale }),
-  exit: ({ sign, offset }) => ({ opacity: 0, y: offset * sign, scale: 0.5, transition: { duration: 0.2 } }),
-  transition: { type: "spring", stiffness: 400, damping: 30 },
-}
-
-export const flipAnimation: ToastAnimation = {
-  name: "Flip 3D",
-  initial: ({ sign, offset }) => ({ opacity: 0, y: offset * sign, rotateX: 90 }),
-  animate: ({ opacity, offset, sign, scale }) => ({ opacity, y: offset * sign, scale, rotateX: 0 }),
-  exit: ({ sign, offset }) => ({ opacity: 0, y: offset * sign, rotateX: -90, transition: { duration: 0.2 } }),
-  transition: { type: "spring", stiffness: 300, damping: 30 },
-}
-
-export const animations = [
-  defaultAnimation,
-  slideAnimation,
-  fadeAnimation,
-  bounceAnimation,
-  zoomAnimation,
-  flipAnimation,
-]
-
 let toasts: ToastData[] = []
 let listeners: ((toasts: ToastData[]) => void)[] = []
 let toastCounter = 0
 
-export const toastStore = {
+const toastStore = {
   subscribe(listener: (items: ToastData[]) => void) {
     listeners.push(listener)
     return () => {
@@ -359,9 +311,6 @@ export const toastStore = {
   updateToast(id: string, data: Partial<ToastData>) {
     toasts = toasts.map((item) => item.id === id ? { ...item, ...data } : item)
     listeners.forEach((listener) => listener(toasts))
-  },
-  getSnapshot() {
-    return toasts
   },
 }
 
@@ -830,9 +779,11 @@ export const Toaster: React.FC<ToasterProps> = ({
     }
   }, [items, heights])
 
-  return (
+  // Keep notifications above modal portals even when #root is filtered.
+  return createPortal(
     <div
       data-qce-toaster=""
+      aria-live="polite"
       className={`fixed ${positionClasses[position]} w-[calc(100vw-32px)] sm:w-[360px] z-[1000] pointer-events-none`}
       style={{ height: items.length > 0 ? (isHovered ? totalHeight : 80) : 0 }}
       onMouseEnter={handleMouseEnter}
@@ -857,20 +808,7 @@ export const Toaster: React.FC<ToasterProps> = ({
           ))}
         </AnimatePresence>
       </div>
-    </div>
+    </div>,
+    document.body
   )
-}
-
-export function useToast() {
-  const [items, setItems] = useState<ToastData[]>([])
-
-  useEffect(() => {
-    return toastStore.subscribe(setItems)
-  }, [])
-
-  return {
-    toasts: items,
-    toast,
-    dismiss: toast.dismiss,
-  }
 }

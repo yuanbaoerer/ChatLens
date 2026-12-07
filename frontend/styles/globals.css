@@ -38,6 +38,204 @@ html[data-theme-reveal]::view-transition-new(root) {
 
 [data-window-drag]{app-region:drag;-webkit-app-region:drag;user-select:none}
 
+.moect-centered-dialog,
+.moect-centered-overlay,
+#moect-dialog-background-blur {
+  --dialog-fade-duration: 225ms;
+  --dialog-exit-duration: 240ms;
+  --dialog-fade-easing: cubic-bezier(.22,.78,.24,1);
+  --dialog-exit-easing: cubic-bezier(.32,0,.44,1);
+}
+
+.moect-centered-dialog {
+  --dialog-spatial-duration: 420ms;
+  --dialog-content-start-scale: .98;
+  --dialog-spring: cubic-bezier(.22,1.23,.42,1);
+  scale: 1;
+  /* Keep the same compositing layer after scale reaches 1 so text does not snap. */
+  will-change: transform;
+  transition: scale var(--dialog-spatial-duration) var(--dialog-spring);
+}
+:is(
+  .moect-centered-dialog[data-dialog-trigger-shape],
+  .moect-centered-overlay[data-dialog-trigger-shape],
+  body:has(> .moect-page-blur[data-dialog-trigger-shape]) #moect-dialog-background-blur
+) {
+  --dialog-enter-duration-scale: calc(4 / 3);
+  --dialog-exit-duration-scale: calc(35 / 32);
+  --dialog-fade-duration: calc(225ms * var(--dialog-enter-duration-scale));
+  --dialog-exit-duration: calc(320ms * var(--dialog-exit-duration-scale));
+}
+:is(
+  .moect-centered-overlay[data-dialog-trigger-shape],
+  body:has(> .moect-page-blur[data-dialog-trigger-shape]) #moect-dialog-background-blur
+) {
+  --dialog-fade-easing: cubic-bezier(.32,.12,.3,1);
+}
+.moect-centered-dialog[data-dialog-trigger-shape] {
+  --dialog-start-scale: .15;
+  --dialog-content-start-scale: .91;
+  --dialog-surface-fade-duration: 120ms;
+  --dialog-spatial-duration: calc(360ms * var(--dialog-enter-duration-scale));
+  --dialog-radius-easing: cubic-bezier(.2,.86,.29,1);
+  --dialog-spring: cubic-bezier(.24,.92,.36,1.045);
+}
+@supports (transition-timing-function: linear(0, 1)) {
+  .moect-centered-dialog {
+    /* Step response of a damped spring, with one visible rebound. */
+    --dialog-spring: linear(0, .079 4%, .262 8%, .482 12%, .693 16%, .868 20%,
+      .995 24%, 1.074 28%, 1.112 32%, 1.119 36%, 1.106 40%, 1.069 46%,
+      1.032 52%, 1.010 58%, 1 66%, 1);
+  }
+  .moect-centered-dialog[data-dialog-trigger-shape] {
+    /* Scale overshoots by about 3% and then returns to its final size. */
+    --dialog-radius-easing: linear(0, .0842 4%, .2495 8%, .4219 12%, .572 16%, .6916 20%,
+      .8009 25%, .8744 30%, .9293 36%, .9523 40%, .9712 45%, .9765 47%, .9844 51%,
+      .9908 56%, .9951 62%, .998 70%, .999 76%, .9998 90%, 1);
+    --dialog-spring: linear(0, .062 4%, .204 8%, .374 12%, .541 16%, .688 20%,
+      .831 25%, .929 30%, .997 36%, 1.020 40%, 1.029 43%, 1.033 47%, 1.030 53%,
+      1.025 57%, 1.018 62%, 1.010 68%, 1.003 74%, 1 80%, 1);
+    /* Reveal the content during the expansion, before the spring settles. */
+    --dialog-text-duration: var(--dialog-spatial-duration);
+    --dialog-text-easing: linear(0, .05 14%, .39 27%, .78 40%, 1 56%, 1);
+  }
+}
+
+/* The content moves as a group; the glass plane also expands from the button's proportions. */
+.moect-dialog-surface-frame {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  margin: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.moect-dialog-surface {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transition: opacity var(--dialog-surface-fade-duration, var(--dialog-fade-duration)) var(--dialog-fade-easing),
+    scale var(--dialog-spatial-duration) var(--dialog-spring),
+    border-radius var(--dialog-spatial-duration) var(--dialog-radius-easing, var(--dialog-spring));
+}
+/* The page supplies the blur. The moving panel only paints its tint and outline. */
+.moect-dialog-surface.frosted-dialog {
+  backdrop-filter: none;
+  box-shadow:
+    inset 0 0 0 1px var(--frosted-highlight),
+    inset 0 2px 3px -2px var(--frosted-highlight);
+}
+.moect-workspace-dialog {
+  --workspace-inset: 1rem;
+  inset-inline: var(--workspace-inset);
+}
+.moect-workspace-titlebar {
+  inset-inline: calc(-1 * var(--workspace-inset));
+  background-color: var(--background);
+  background-color: color-mix(in srgb, var(--background) 48%, transparent);
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .moect-workspace-titlebar { background-color: var(--background); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .moect-chat-preview {
+    /* Retain the layer without locking its raster scale while the first page loads. */
+    transform: translateZ(0);
+    will-change: auto;
+  }
+}
+.moect-workspace-dialog .frosted-dialog { --frosted-density: 70%; }
+.dark .moect-workspace-dialog .frosted-dialog { --frosted-density: 78%; }
+@supports (scale: calc(1px / 1px)) and (container-type: size) {
+  .moect-centered-dialog[data-dialog-trigger-shape] .moect-dialog-surface-frame { container-type: size; }
+  .moect-centered-dialog[data-dialog-trigger-shape] .moect-dialog-surface {
+    --dialog-scale-x: calc(var(--dialog-trigger-width) / max(1px, 100cqw));
+    --dialog-scale-y: calc(var(--dialog-trigger-height) / max(1px, 100cqh));
+    --dialog-start-scale: var(--dialog-scale-x) var(--dialog-scale-y);
+    --dialog-start-opacity: .78;
+    --dialog-start-radius: calc(var(--dialog-trigger-radius) / var(--dialog-scale-x)) /
+      calc(var(--dialog-trigger-radius) / var(--dialog-scale-y));
+  }
+}
+.moect-centered-dialog > :where(:not(.moect-dialog-surface-frame)) {
+  transition: opacity var(--dialog-text-duration, 225ms) var(--dialog-text-easing, var(--dialog-fade-easing));
+}
+.moect-centered-overlay {
+  transition: opacity var(--dialog-fade-duration) var(--dialog-fade-easing);
+}
+
+@supports selector(body:has(> .moect-centered-overlay)) {
+  .moect-page-blur { backdrop-filter: none; }
+  /* Blend the fixed-radius blur with the sharp page. The dialog portal stays outside the filter. */
+  body:has(> .moect-page-blur) > #root {
+    filter: url("#moect-dialog-background-blur");
+  }
+  #moect-dialog-background-blur feFlood {
+    transition: flood-opacity var(--dialog-exit-duration) var(--dialog-exit-easing);
+  }
+  body:has(> .moect-page-blur[data-state="open"]) #moect-dialog-background-blur feFlood {
+    flood-opacity: 1;
+    transition-duration: var(--dialog-fade-duration);
+    transition-timing-function: var(--dialog-fade-easing);
+  }
+  @media (prefers-reduced-transparency: reduce), (forced-colors: active), print {
+    body:has(> .moect-page-blur) > #root { filter: none; }
+  }
+}
+
+@starting-style {
+  .moect-centered-dialog[data-state="open"] { scale: var(--dialog-content-start-scale); }
+  .moect-centered-overlay[data-state="open"],
+  .moect-centered-dialog[data-state="open"] > :where(:not(.moect-dialog-surface-frame)) { opacity: 0; }
+  .moect-centered-dialog[data-state="open"] .moect-dialog-surface {
+    opacity: var(--dialog-start-opacity, 0);
+    scale: var(--dialog-start-scale, .945);
+    border-radius: var(--dialog-start-radius, inherit);
+  }
+}
+
+.moect-centered-overlay[data-state="closed"] {
+  opacity: 0;
+  transition-duration: var(--dialog-exit-duration);
+  transition-timing-function: var(--dialog-exit-easing);
+}
+.moect-centered-dialog[data-state="closed"] {
+  scale: .985;
+  transition-duration: var(--dialog-exit-duration);
+  transition-timing-function: var(--dialog-exit-easing);
+}
+.moect-centered-dialog[data-state="closed"] > :where(:not(.moect-dialog-surface-frame)) {
+  opacity: 0;
+  transition: opacity calc(130ms * var(--dialog-exit-duration-scale, 1)) ease-in;
+}
+.moect-centered-dialog[data-state="closed"] :where(.moect-dialog-surface) {
+  opacity: 0;
+  scale: var(--dialog-start-scale, .972);
+  border-radius: var(--dialog-start-radius, inherit);
+  transition: opacity calc(var(--dialog-exit-duration) - 50ms * var(--dialog-exit-duration-scale, 1))
+      var(--dialog-exit-easing) calc(35ms * var(--dialog-exit-duration-scale, 1)),
+    scale var(--dialog-exit-duration) var(--dialog-exit-easing),
+    border-radius var(--dialog-exit-duration) var(--dialog-exit-easing);
+}
+
+/* Radix keeps these nodes mounted until their exit animation ends. */
+.moect-centered-dialog[data-state="closed"],
+.moect-centered-overlay[data-state="closed"] {
+  animation: moect-dialog-dismiss var(--dialog-exit-duration) step-end both;
+}
+@keyframes moect-dialog-dismiss { to { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .moect-centered-dialog { will-change: auto; }
+  .moect-centered-dialog[data-state],
+  .moect-centered-overlay[data-state],
+  #moect-dialog-background-blur feFlood,
+  .moect-centered-dialog[data-state] > *,
+  .moect-centered-dialog[data-state] .moect-dialog-surface {
+    animation: none;
+    transition: none;
+  }
+}
+
 :root {
   --background: #f7f5fb;
   --foreground: #1d1b20;
@@ -172,6 +370,8 @@ html.qce-inter body {
 ::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
 ::-webkit-scrollbar-thumb{background:var(--scrollbar-thumb);border-radius:99px}
 ::-webkit-scrollbar-thumb:hover{background:var(--primary)}
+.overview-scroll { scrollbar-width: none; }
+.overview-scroll::-webkit-scrollbar { display: none; }
 
 @keyframes shimmer {
   0% {
@@ -194,6 +394,30 @@ html.qce-inter body {
 
 .dark .task-resource-popover {
   --frosted-density: 66%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .task-size-popover[data-state="open"] {
+    transform-origin: var(--radix-popover-content-transform-origin);
+    animation: var(--dropdown-enter);
+  }
+
+  .task-size-popover[data-side="top"] { --dropdown-enter-offset: 8px; }
+}
+
+.batch-selection-slot {
+  flex: none;
+  width: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  transition: width 180ms ease-out, opacity 180ms ease-out, visibility 180ms;
+}
+
+.batch-selection-slot[data-visible="true"] {
+  width: calc(36px + var(--batch-selection-gap, 0px));
+  opacity: 1;
+  visibility: visible;
 }
 
 .selection-checkbox {
@@ -232,7 +456,7 @@ html.qce-inter body {
 .selection-checkbox:focus-visible .selection-checkbox-mark { outline: 2px solid var(--ring); outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .selection-checkbox-mark, .selection-checkbox-mark svg { transition: none; }
+  .batch-selection-slot, .selection-checkbox-mark, .selection-checkbox-mark svg { transition: none; }
 }
 
 .export-date-segment moect-date-range::part(trigger),

@@ -546,6 +546,7 @@ class OfflinePrintingTests(unittest.TestCase):
                                         create_time=1800000000+n)
                                    for n in range(20*page_size)])
                 if category == 'moments':
+                    data['items'][0].update(author='other_author', author_name='很长的朋友圈作者显示名称')
                     write_collection(folder, ASSETS, data)
                 else:
                     template = archive_viewer_template(ASSETS, 'favorites.html', data['theme'])
@@ -561,6 +562,16 @@ class OfflinePrintingTests(unittest.TestCase):
                 title_x = self.page.locator('#title').bounding_box()['x']
                 entry_x = self.page.locator('#items article').first.bounding_box()['x']
                 self.assertAlmostEqual(title_x, entry_x, delta=1)
+                if category == 'moments':
+                    centers = self.page.locator('#query, #group, moect-date-range .trigger, #go, #reset, #print').evaluate_all(
+                        'nodes => nodes.map(node => {const rect = node.getBoundingClientRect(); return rect.y + rect.height / 2})')
+                    self.assertEqual(len(centers), 6)
+                    self.assertLess(max(centers) - min(centers), 4)
+                    self.assertTrue(self.page.locator('main #notice').is_visible())
+                    self.assertEqual(header.get_by_text('资源明细').get_attribute('href'), 'resource-report.jsonl')
+                    self.page.locator('#group').select_option('other_author')
+                    self.assertEqual(self.page.locator('#items article').count(), 1)
+                    self.page.locator('#reset').click()
                 self.page.locator('#toggle-header').click()
                 self.assertEqual(self.page.locator('#toggle-header').get_attribute('aria-expanded'), 'false')
                 jump = self.page.locator('#page-jump')
@@ -576,6 +587,10 @@ class OfflinePrintingTests(unittest.TestCase):
                 self.page.set_viewport_size({'width': 390, 'height': 800})
                 self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
                 self.page.locator('#toggle-header').click()
+                if category == 'moments':
+                    self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                    self.assertGreater(self.page.locator('#time-filter').bounding_box()['y'],
+                                       self.page.locator('#query').bounding_box()['y'])
                 self.page.locator('#query').fill(f'样例 {20*page_size-1}')
                 self.assertEqual(footer.locator('#page').inner_text(), '第 1 / 1 页')
                 self.assertTrue(footer.locator('#page-jump-controls').is_hidden())

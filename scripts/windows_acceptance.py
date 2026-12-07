@@ -171,7 +171,7 @@ def build_steps(
     if not skip_build:
         steps.append(Step(
             "package-build",
-            (python, "build.py"),
+            (python, "scripts/build.py"),
             note="PyInstaller Windows onedir and updater",
         ))
         steps.append(Step(
@@ -188,7 +188,7 @@ def build_steps(
                     "-ExecutionPolicy",
                     "Bypass",
                     "-File",
-                    "installer/build.ps1",
+                    "scripts/installer/build.ps1",
                     "-OutputDirectory",
                     "release",
                 ),
@@ -286,7 +286,7 @@ def validate_selfcheck(path: Path) -> tuple[bool, str | None]:
 def required_license_files(root: Path = ROOT) -> dict[str, bool]:
     return {
         "license": (root / "LICENSE").is_file(),
-        "third_party_notices": (root / "THIRD_PARTY_NOTICES.md").is_file(),
+        "third_party_notices": (root / "THIRD_PARTY_LICENSES" / "Moect-NOTICES.txt").is_file(),
         "third_party_licenses": (root / "THIRD_PARTY_LICENSES").is_dir(),
         "upstream_source_url": "https://github.com/mofan6/Moect" in (root / "core" / "version.py").read_text(
             encoding="utf-8",
@@ -298,7 +298,7 @@ def required_license_files(root: Path = ROOT) -> dict[str, bool]:
 def release_identity(root: Path = ROOT) -> dict[str, bool]:
     """Check fork-specific installer identity and disabled upstream channel."""
     try:
-        installer = (root / "installer" / "Moect.iss").read_text(encoding="utf-8")
+        installer = (root / "scripts" / "installer" / "Moect.iss").read_text(encoding="utf-8")
         config = json.loads((root / "ui" / "online-config.json").read_text(encoding="utf-8"))
         package_script = (root / "scripts" / "package_release.py").read_text(encoding="utf-8")
         publish_script = (root / "scripts" / "publish_release.py").read_text(encoding="utf-8")

@@ -6,6 +6,7 @@ Key derivation and package offsets are implemented independently here.
 import hashlib
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -79,6 +80,8 @@ class StickerCache:
         token=hashlib.sha256((str(self.account)+'\0'+data.wxid).encode()).hexdigest()
         self.key_path=Path(getattr(data,'cache_root',None) or app_data_root())/'media-cache'/token/'emoticon-key.bin'
         self.key=None;self.scanned=False;self.scan_timeout=20;self.packages=OrderedDict()
+        self.key_lock=threading.Lock()
+        self.package_lock=threading.Lock()
         try:
             value=self.key_path.read_bytes()
             if len(value)==16:self.key=value
@@ -94,14 +97,20 @@ class StickerCache:
     def plain(self,raw):
         if not raw:return None
         if image_prefix(raw):return raw
-        plain=decrypt_cache(raw,self.key)
+        tried_key=self.key
+        plain=decrypt_cache(raw,tried_key)
         if plain and image_prefix(plain):return plain
         if len(raw)%16:return None
-        if self.scanned or self.scan_timeout<=0:return None
-        self.scanned=True;self.status('正在获取当前账号的表情缓存解密材料…')
-        key=discover_emoticon_key(raw,self.data.wxid,self.cancel,timeout=self.scan_timeout,
-                                  validate=lambda value:self.codec.sticker(value) is not None)
-        if key:
+        with self.key_lock:
+            self.cancel()
+            if self.key != tried_key:
+                plain=decrypt_cache(raw,self.key)
+                if plain and image_prefix(plain):return plain
+            if self.scanned or self.scan_timeout<=0:return None
+            self.scanned=True;self.status('正在获取当前账号的表情缓存解密材料…')
+            key=discover_emoticon_key(raw,self.data.wxid,self.cancel,timeout=self.scan_timeout,
+                                      validate=lambda value:self.codec.sticker(value) is not None)
+            if not key:return None
             plain=decrypt_cache(raw,key)
             if plain is None or self.codec.sticker(plain) is None:return None
             self.key=key
@@ -110,7 +119,6 @@ class StickerCache:
                 atomic_write_bytes(self.key_path, key)
             except OSError:pass
             return plain
-        return None
 
     def render(self,raw,keys=()):
         if not raw:return None
@@ -127,15 +135,17 @@ class StickerCache:
         if not package:return None
         digest=hashlib.md5(package.encode()).hexdigest();kind='ThumbStore' if thumbnail else 'PersistStore'
         marker=(kind,digest)
-        if marker in self.packages:
-            plain=self.packages.pop(marker);self.packages[marker]=plain
-        else:
-            raw=self.safe_read(self.base/kind/digest[:2]/digest)
-            plain=self.plain(raw) if raw else None
-            # A package is one CBC stream; database offsets point into plaintext.
-            if plain is not None:
-                self.packages[marker]=plain
-                while len(self.packages)>2:self.packages.popitem(last=False)
+        with self.package_lock:
+            if marker in self.packages:
+                plain=self.packages[marker]
+                self.packages.move_to_end(marker)
+            else:
+                raw=self.safe_read(self.base/kind/digest[:2]/digest)
+                plain=self.plain(raw) if raw else None
+                # A package is one CBC stream; offsets point into plaintext.
+                if plain is not None:
+                    self.packages[marker]=plain
+                    if len(self.packages)>2:self.packages.popitem(last=False)
         if plain is None:return None
         offset=member.get('thumb_offset' if thumbnail else 'offset',-1)
         size=member.get('thumb_size' if thumbnail else 'size',0)
@@ -171,18 +181,23 @@ class StickerCache:
             path=resources.keys.path.parent/'downloads'/(hashlib.sha256(url.encode()).hexdigest()+'.media')
             try:return path if path.is_file() and not path.is_symlink() and path.stat().st_size<=limit else None
             except OSError:return None
+        def cached_image(url,limit):
+            self.cancel()
+            path=source(url,limit)
+            if path is None:return None
+            try:
+                with path.open('rb') as stream:
+                    raw=stream.read(limit+1)
+            except OSError:return None
+            return self.render(raw,keys) if len(raw)<=limit else None
         for field in ('cdn_url','tp_url','encrypt_url','extern_url'):
             url=text(info.get(field))
             if not url:continue
-            path=source(url,24*1024*1024)
-            if path:
-                image=self.render(path.read_bytes(),keys)
-                if image:return image,'original'
+            image=cached_image(url,24*1024*1024)
+            if image:return image,'original'
         image=self.local(member,thumbnail=True)
         if image:return image,'thumbnail'
         if info.get('thumb_url'):
-            path=source(text(info['thumb_url']),8*1024*1024)
-            if path:
-                image=self.render(path.read_bytes(),keys)
-                if image:return image,'thumbnail'
+            image=cached_image(text(info['thumb_url']),8*1024*1024)
+            if image:return image,'thumbnail'
         return None,'unavailable'

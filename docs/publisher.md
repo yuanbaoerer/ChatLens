@@ -30,7 +30,7 @@
 
 ## 构建与验证
 
-在 frontend 目录执行 `npx tsc --noEmit` 和 `npx vite build --config vite.publisher.config.ts`，再使用开发 Python 执行 `build_publisher.py`。生成程序不含作者凭据与微信读取器。
+在 `frontend` 目录执行 `npx tsc --noEmit` 和 `npx vite build --config vite.publisher.config.ts`，再回到仓库根目录执行 `python scripts/build_publisher.py`。生成程序不含作者凭据与微信读取器。
 
 `--self-check REPORT` 执行只读身份、授权及公网清单检查；`--gui-check REPORT` 同时验证真实界面就绪。验证模式可附 `--gui-fault reload` 或 `--gui-fault recreate` 检查恢复，并禁止发布、撤回和删除。
 

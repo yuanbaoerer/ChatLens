@@ -1,6 +1,8 @@
 """Synthetic social data, local previews, manual snapshots and offline media."""
 import json
+import base64
 import hashlib
+import io
 import shutil
 import sqlite3
 import subprocess
@@ -10,6 +12,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
+from PIL import Image
 
 from core.account_assets import MomentsCatalog,moment_from_row
 from core.account_exporting import export_moments,local_moments_previews,MomentResources
@@ -17,7 +20,7 @@ from core.data import Archive
 from core.service import Service
 from core.resources import ResourceStore
 from core.sticker_cache import StickerCache
-from tests.test_account_assets import asset_fixture
+from tests.test_account_assets import FAVORITE, asset_fixture
 from tests.test_core import USER
 from tests.test_resources import ASSETS,PNG
 
@@ -125,6 +128,45 @@ class SocialExportTests(unittest.TestCase):
                 service.export_account({'kind':'moments'});service.pool.shutdown(wait=True)
             self.assertEqual(service.state()['tasks'][0]['status'],'completed')
         finally:service.shutdown()
+
+    def test_moments_enlargement_reads_the_matched_original_even_with_a_prepared_thumbnail(self):
+        database = Path(self.library['root'])/'sns/sns.db'
+        with closing(sqlite3.connect(database)) as con, con:
+            content = con.execute('SELECT content FROM SnsTimeLine WHERE tid=100').fetchone()[0]
+            missing = '<media><type>2</type><url>https://example.invalid/no-image</url></media>'
+            content = content.replace('<id>100</id>', '<id>9001</id>').replace('<mediaList>', '<mediaList>'+missing)
+            con.execute('UPDATE SnsTimeLine SET content=? WHERE tid=100', (content,))
+
+        media = next(MomentsCatalog(self.library, USER).posts(row_id='100'))['media'][1]
+        prepared = Path(self.library['root'])/'preview'
+        prepared.mkdir()
+        (prepared/'cached.png').write_bytes(PNG)
+        (prepared/'media.json').write_text(json.dumps({
+            MomentResources.media_key(media): {'kind':'image','status':'thumbnail','resources':[
+                {'kind':'image','path':'cached.png','role':'thumbnail'},
+            ]},
+        }), encoding='utf-8')
+        original = Path(self.library['account_dir'])/'cache/2026-11/Sns/Img'/FAVORITE[:2]/FAVORITE
+        Image.new('RGB', (960, 540), (20, 110, 180)).save(original, format='PNG')
+
+        service = Service(ASSETS, self.root/'image-state')
+        self.addCleanup(service.shutdown)
+        service.library = self.library
+        with patch('core.resources.ResourceStore._download',side_effect=AssertionError('Preview must stay offline')):
+            preview = service.account_assets({'kind':'moments'})
+            post = next(post for post in preview['posts'] if post['id']=='9001')
+            self.assertEqual(len(post['thumbnails']), 1)
+            location = post['thumbnail_refs'][0]
+            self.assertEqual((location['row'], location['index']), ('100', 1))
+            payload = {'kind':'moment_image', **location}
+            enlarged = service.preview_media(payload)
+            with Image.open(io.BytesIO(base64.b64decode(enlarged['url'].split(',',1)[1]))) as picture:
+                self.assertEqual(picture.size, (960, 540))
+            self.assertNotIn('url', service.preview_media({**payload, 'index':0}))
+            original.unlink()
+            fallback = service.preview_media(payload)
+            self.assertNotIn('url', fallback)
+            self.assertIn('当前显示缩略图', fallback['notice'])
 
     def test_manual_refresh_updates_snapshot_without_dates_or_automation(self):
         service=Service(ASSETS,self.root/'manual');service.library=service.config['library']=self.library

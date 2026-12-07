@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        请先阅读[贡献指南](https://github.com/mofan6/Moect/blob/main/CONTRIBUTING.md)，搜索已有讨论。
+        请先阅读[贡献指南](https://github.com/mofan6/Moect/blob/main/.github/CONTRIBUTING.md)，搜索已有讨论。
         大功能、新平台、核心重写、重要依赖或联网行为变更，请先讨论范围与方案，再投入开发。提出建议不代表已经排期或承诺实现。
         文本、截图和样例请使用虚构数据，不要公开聊天记录、账号信息、密钥或其他个人信息。
   - type: checkboxes

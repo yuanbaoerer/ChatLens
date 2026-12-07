@@ -1,14 +1,13 @@
 """Python adaptation of QCE's bounded buffered writer and batch source design.
 
 Based on shuakami/qq-chat-exporter, qq-chat-export-core/src/stream_utils.rs
-and text_exporter.rs (GPL-3.0). See THIRD_PARTY_NOTICES.md.
+and text_exporter.rs (GPL-3.0). See THIRD_PARTY_LICENSES/Moect-NOTICES.txt.
 """
 import json
 import os
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from pathlib import Path
 
 import psutil
 
@@ -17,7 +16,10 @@ JSON_LINE_SEPARATORS = {0x85: '\\u0085', 0x2028: '\\u2028', 0x2029: '\\u2029'}
 
 
 def json_line(record):
-    return json.dumps(record, ensure_ascii=False).translate(JSON_LINE_SEPARATORS) + '\n'
+    line = json.dumps(record, ensure_ascii=False)
+    if '\x85' in line or '\u2028' in line or '\u2029' in line:
+        line = line.translate(JSON_LINE_SEPARATORS)
+    return line + '\n'
 
 
 def export_worker_limit():
@@ -42,7 +44,7 @@ def export_capacity():
     return available
 
 
-def run_export_workers(items, work, check, on_wait, *, ordered=False, limit=None, capacity=None):
+def run_export_workers(items, work, check, on_wait, *, ordered=False, limit=None):
     """Bound queued work and completed results, including in output order."""
     limit = limit or export_worker_limit()
     active = deque()
@@ -51,7 +53,7 @@ def run_export_workers(items, work, check, on_wait, *, ordered=False, limit=None
     item = next(items, end)
     if item is end:
         return
-    capacity = capacity or export_capacity()
+    capacity = export_capacity()
     with ThreadPoolExecutor(max_workers=limit, thread_name_prefix='export') as pool:
         try:
             while item is not end or active:
@@ -106,12 +108,10 @@ def write_archive_data(folder, template, marker, data, cancel):
 
 class BufferedTextWriter:
     def __init__(self, path, threshold=DEFAULT_FLUSH_THRESHOLD, encoding='utf-8'):
-        self.path = Path(path)
-        self.file = open(self.path, 'w', encoding=encoding, newline='')
+        self.file = open(path, 'w', encoding=encoding, newline='')
         self.parts = []
         self.size = 0
         self.threshold = threshold
-        self.bytes_written = 0
 
     def write(self, text):
         if not text:
@@ -124,7 +124,6 @@ class BufferedTextWriter:
     def flush(self):
         if self.parts:
             self.file.write(''.join(self.parts))
-            self.bytes_written += self.size
             self.parts.clear()
             self.size = 0
 

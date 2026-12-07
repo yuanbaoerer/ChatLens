@@ -24,7 +24,7 @@ from .avatars import AvatarStore, image_type, avatar_host, snapshot_avatar
 from .media_codec import is_flac_message
 from .resources import BatchMediaIndex
 from .version import VERSION,APP_NAME,TUTORIAL_REVISION
-from .paths import app_data_root
+from .paths import app_data_root, atomic_write_bytes
 from .export_options import export_preferences,is_system_message
 from .themes import ACCENT_IDS,palette,accent_choices
 from .archive_packaging import archive_files, public_options, update_options, export_options, package_folder, folder_sizes
@@ -76,12 +76,7 @@ class Cancelled(Exception):
 
 
 def atomic_json(path, data):
-    tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_bytes(path, json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8'))
 
 
 def options_from(payload):
@@ -730,7 +725,11 @@ class Service:
                 if epoch != self._library_epoch or self._closed:
                     raise Cancelled()
         with self.read_archive(library) as archive:
-            result = preview(archive, library, payload, self.storage_root/'previews', check)
+            if payload.get('kind') == 'moment_image':
+                from .account_exporting import local_moment_image
+                result = local_moment_image(archive, library, payload, check)
+            else:
+                result = preview(archive, library, payload, self.storage_root/'previews', check)
             check()
             return result
 
@@ -1153,15 +1152,12 @@ class Service:
                             if table not in tables(con):raise ValueError('资源数据库结构暂不受支持，请重新连接微信。')
                         finally:con.close()
                 if prepare_stickers:
-                    from .account_exporting import export_stickers
-                    cache_folder=destination/'sticker-cache';cache_folder.mkdir()
-                    archive=self.archive(candidate)
-                    try:
-                        cached=export_stickers(archive,candidate,{**payload,'download':True},cache_folder,self.assets,
+                    from .account_exporting import cache_stickers
+                    with closing(self.archive(candidate)) as archive:
+                        summary=cache_stickers(archive,candidate,payload,destination,
                             lambda n,total:self._update(job,count=n,progress=20+int(75*n/max(1,total))),check,
                             lambda msg:self._update(job,detail=msg))
-                        self._update(job,resource_summary=cached['resource_summary'])
-                    finally:archive.close()
+                        self._update(job,resource_summary=summary)
                 with self.lock:
                     check();self.library={**self.library,'assets_root':str(destination),'assets_revision':job['id']}
                     self._moments_preview_cache.clear()

@@ -81,6 +81,29 @@ class OnlineTests(unittest.TestCase):
         with patch.object(self.online,'_bytes',side_effect=AssertionError('Untrusted images must never fetch')):
             self.assertEqual(self.online.image({'url':'https://tracker.example.invalid/test'}),{'url':''})
 
+    def test_corrupt_announcement_image_is_replaced_with_verified_bytes(self):
+        url, digest = next(iter(self.feed['announcements'][0]['assets'].items()))
+        cached = self.online.root/'images'/digest
+        cached.parent.mkdir()
+        cached.write_bytes(b'incomplete image')
+        with patch.object(self.online, '_bytes', return_value=PNG) as fetch:
+            first = self.online.image({'url':url})
+            self.assertTrue(first['url'].startswith('data:image/png;base64,'))
+            self.assertEqual(cached.read_bytes(), PNG)
+            self.assertEqual(self.online.image({'url':url}), first)
+            fetch.assert_called_once()
+
+    def test_invalid_local_channel_config_leaves_offline_app_available(self):
+        for config in ([], {**self.config, 'hosts':None}, {**self.config, 'public_key':True}):
+            with self.subTest(config=config):
+                channel = OnlineChannel(self.service, config)
+                try:
+                    state = channel.check(startup=True)
+                    self.assertFalse(state['configured'])
+                    self.assertTrue(state['initial_check_done'])
+                finally:
+                    channel.close()
+
     def test_download_bytes_and_hash_are_verified_and_source_cannot_apply(self):
         response=io.BytesIO(b'MZ'+b'x'*18)
         with patch.object(self.online,'_opener') as opener:
@@ -173,6 +196,28 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(self.online.prepare_apply(),{'ready':True})
             helper=Path(process.call_args.args[0][0]);self.assertFalse(helper.is_relative_to(app));self.assertTrue(helper.is_file())
         with self.assertRaisesRegex(ValueError,'更新'):self.service._new_job('export','Synthetic blocked export')
+
+    def test_apply_waits_for_background_cache_scan_before_and_after_fetch(self):
+        app = self.ready_installer()
+        self.service._maintenance = True
+        with patch('core.online.current_feed') as fetch:
+            with self.assertRaisesRegex(ValueError, '任务结束'):
+                self.online.prepare_apply()
+            fetch.assert_not_called()
+        self.service._maintenance = False
+
+        def start_cache_scan(*args, **kwargs):
+            self.service._maintenance = True
+            return self.online.download_envelope, self.feed
+
+        with (patch.object(self.online, 'install_mode', return_value='installer'),
+              patch('core.online.sys.executable', str(app/'Moect.exe')),
+              patch('core.online.current_feed', side_effect=start_cache_scan),
+              patch('core.online.subprocess.Popen') as process):
+            with self.assertRaisesRegex(ValueError, '任务结束'):
+                self.online.prepare_apply()
+            process.assert_not_called()
+        self.assertFalse(self.service._updating)
 
     def test_helper_launch_failure_allows_jobs_again(self):
         app=self.ready_installer()

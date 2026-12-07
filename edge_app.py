@@ -160,8 +160,21 @@ def main():
             if not window.events._pywebviewready.wait(30):return
             from tests.edge_smoke import run
             run(window,api,Path(args.smoke))
-    webview.start(launch,gui='edgechromium',private_mode=True,http_server=False,
-                  storage_path=str(service.root/'webview2'))
+    try:
+        webview.start(launch,gui='edgechromium',private_mode=True,http_server=False,
+                      storage_path=str(service.root/'webview2'))
+    except RuntimeError as error:
+        if not str(error).startswith('Failed to resolve Python.Runtime.Loader.Initialize from '):
+            raise
+        service.shutdown()
+        ctypes.windll.user32.MessageBoxW(None,
+            '无法加载 Moect 的界面组件 Python.Runtime.dll。\n\n'
+            '如果使用便携版，请右键官方下载的 ZIP，打开「属性」。如果有「解除锁定」，勾选并应用后，'
+            '再完整解压到一个新文件夹。也可以试试安装版。\n\n'
+            '如果仍无法启动，请检查 _internal\\pythonnet\\runtime\\Python.Runtime.dll 是否存在，'
+            '并在反馈时附上 Windows 版本和安装版或便携版。',
+            'Moect 启动失败', 0x10)
+        return 1
     return 0
 
 

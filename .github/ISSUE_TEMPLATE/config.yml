@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/mofan6/Moect/blob/main/docs/usage.md
     about: 查看安装、连接微信、预览和导出的操作说明。
   - name: 贡献指南
-    url: https://github.com/mofan6/Moect/blob/main/CONTRIBUTING.md
+    url: https://github.com/mofan6/Moect/blob/main/.github/CONTRIBUTING.md
     about: 查看反馈要求、PR 流程、基本验证和许可证要求。

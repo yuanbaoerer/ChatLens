@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { call } from "./native";
 import { Button } from "@/components/ui/button";
+import { ImagePreview } from "@/components/ui/image-preview";
 
 let queue: Promise<any> = Promise.resolve();
 
 export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint: any;onRefresh?:()=>Promise<boolean|void>;refreshing?:boolean }) {
-  const holder = useRef<HTMLDivElement>(null),
-    dialog = useRef<HTMLDialogElement>(null);
+  const holder = useRef<HTMLDivElement>(null);
   const [result, setResult] = useState<any>(null),
     [attempt, setAttempt] = useState(0),
     [recoveryRevision, setRecoveryRevision] = useState(0);
@@ -66,47 +66,12 @@ export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint:
         </div>
       )}
       {result?.url && result.kind === "image" && (
-        <>
-          <button
-            type="button"
-            className="block max-w-full rounded-xl overflow-hidden"
-            title="放大图片"
-            aria-label="放大图片"
-            onClick={() => dialog.current?.showModal()}
-          >
-            <img
-              src={result.url}
-              alt={hint.kind === "emoji" ? "微信表情" : "微信图片"}
-              className={
-                hint.kind === "emoji"
-                  ? "max-w-40 max-h-40 object-contain"
-                  : "max-w-full max-h-80 object-contain"
-              }
-            />
-          </button>
-          <dialog
-            ref={dialog}
-            className="m-auto rounded-2xl border border-border bg-card text-foreground p-4 max-w-[94vw] max-h-[94vh] backdrop:bg-black/70"
-            onClick={(event) => {
-              if (event.target === event.currentTarget) dialog.current?.close();
-            }}
-          >
-            <div className="flex justify-end mb-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => dialog.current?.close()}
-              >
-                关闭
-              </Button>
-            </div>
-            <img
-              src={result.url}
-              alt="放大预览"
-              className="max-w-[86vw] max-h-[80vh] object-contain"
-            />
-          </dialog>
-        </>
+        <ImagePreview
+          src={result.url}
+          alt={hint.kind === "emoji" ? "微信表情" : "微信图片"}
+          thumbnailClassName={hint.kind === "emoji" ? "max-w-40 max-h-40 object-contain" : "max-w-full max-h-80 object-contain"}
+          nested
+        />
       )}
       {result?.url && result.kind === "audio" && (
         <audio

@@ -3,8 +3,10 @@ import hashlib
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +16,7 @@ import zstandard
 from core.data import Archive, validate_root
 from core.exporting import export_session, safe_name, csv_cell
 from core.service import Service, options_from
+from wx4 import reader
 from wx4.forward import build_forward
 
 USER='wxid_fixture'; SESSION='fixture@chatroom'
@@ -45,6 +48,39 @@ def fixture(root, count=1050):
     return dict(root=str(root),wxid=USER,name='fixture')
 
 
+class ZstdDecoderTests(unittest.TestCase):
+    def test_parallel_workers_reuse_distinct_decoders_and_preserve_text(self):
+        workers = 4
+        barrier = threading.Barrier(workers)
+        decoders = [None] * workers
+        compressor = zstandard.ZstdCompressor()
+        samples = [f'压缩消息 {index} ' * (index * 64 + 1) for index in range(16)]
+        frames = [compressor.compress(text.encode('utf-8')) for text in samples]
+
+        def decode(index):
+            decoder = reader.zstd_decompressor()
+            decoders[index] = decoder
+            barrier.wait(timeout=10)
+            self.assertIsNotNone(decoder)
+            self.assertEqual(len({id(item) for item in decoders}), workers)
+            for offset in range(256):
+                sample = (offset + index) % len(frames)
+                self.assertEqual(reader.to_text(frames[sample]), samples[sample])
+                self.assertIs(reader.zstd_decompressor(), decoder)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(decode, range(workers)))
+
+    def test_bad_frames_and_missing_decoder_preserve_fallback(self):
+        frame = zstandard.ZstdCompressor().compress('压缩消息'.encode('utf-8'))
+        self.assertEqual(reader.to_text(bytearray(frame)), '压缩消息')
+        self.assertEqual(reader.to_text(frame[:8]), '')
+        self.assertEqual(reader.decode_content(frame[:8], frame), '压缩消息')
+        with patch.object(reader, 'zstd', None):
+            self.assertEqual(reader.to_text(frame), '')
+            self.assertEqual(reader.decode_content(frame, '备用正文'), '备用正文')
+
+
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
@@ -69,6 +105,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(rows),1)
         rows=list(self.archive.messages(SESSION,{'start':1800000001,'end':1800000001}))
         self.assertEqual(len(rows),4)
+
+    def test_packed_hex_is_only_generated_for_the_legacy_reader(self):
+        packed = b'\x0a\x20' + b'a' * 32
+        table = self.archive.data.msg_table_for(SESSION)
+        with closing(sqlite3.connect(self.root/'db/message/message_0.db')) as con, con:
+            con.execute(f'UPDATE "{table}" SET packed_info_data=? WHERE local_id=1', (packed,))
+        legacy = self.archive.data.messages(SESSION, limit=1, ascending=False)[0]
+        self.assertEqual(legacy['packed_hex'], packed.hex())
+        with closing(self.archive.messages(SESSION)) as messages:
+            current = next(messages)
+        self.assertNotIn('packed_hex', current)
+        self.assertEqual(current['_resource_source'], legacy['_resource_source'])
 
     def test_export_formats_and_safe_html_chunks(self):
         out=self.root/'out';out.mkdir()

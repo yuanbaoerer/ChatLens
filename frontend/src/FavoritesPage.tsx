@@ -2,7 +2,7 @@ import {useEffect,useState} from 'react'
 import {Bookmark,BookOpen,Download,KeyRound,RefreshCw,Search} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
-import {Dialog,DialogContent,DialogTitle} from '@/components/ui/dialog'
+import {Dialog,DialogContent,DialogTitle,useDialogTriggerShape} from '@/components/ui/dialog'
 import {DateRangePicker} from '@/components/ui/date-range-picker'
 import {Loader} from '@/components/ui/loader'
 import {PillDropdown} from '@/components/ui/pill-dropdown'
@@ -36,11 +36,14 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
   const [articles,setArticles]=useState(true),[submitting,setSubmitting]=useState(false)
   const [more,setMore]=useState(false),[saving,setSaving]=useState(false),[preview,setPreview]=useState<any>(null)
   const [previewId,setPreviewId]=useState(''),[previewError,setPreviewError]=useState('')
+  const [settingsTriggerShape,recordSettingsTriggerShape]=useDialogTriggerShape()
+  const [previewTriggerShape,recordPreviewTriggerShape]=useDialogTriggerShape()
   const overlayOpen=tutorial.open||!!previewId||more
   useEffect(()=>{onOverlayChange(overlayOpen);return()=>onOverlayChange(false)},[overlayOpen,onOverlayChange])
   useEffect(()=>{
+    if(!previewId)return
     let stopped=false;setPreview(null);setPreviewError('')
-    if(previewId)void call('favorite_preview',{id:previewId}).then(item=>{if(!stopped)setPreview(item)}).catch(e=>{if(!stopped)setPreviewError(e.message)})
+    void call('favorite_preview',{id:previewId}).then(item=>{if(!stopped)setPreview(item)}).catch(e=>{if(!stopped)setPreviewError(e.message)})
     return()=>{stopped=true}
   },[previewId,library?.data_revision])
   const connected=library&&!library.demo
@@ -99,7 +102,7 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
               </DismissibleHelp>}
           <div className="flex flex-wrap items-center gap-3">
             <Button className="rounded-full" onClick={exportSelected} disabled={busy||submitting||loading||!selected||!data?.available||!packaging.loaded}><Download className="w-4 h-4 mr-2"/>导出所选收藏</Button>
-            <Button variant="outline" className="rounded-full shrink-0" onClick={()=>setMore(true)} disabled={!packaging.loaded||busy||submitting}>更多设置</Button>
+            <Button variant="outline" className="rounded-full shrink-0" onClick={event=>{recordSettingsTriggerShape(event);setMore(true)}} disabled={!packaging.loaded||busy||submitting}>更多设置</Button>
             <div className="min-w-0 ps-2 text-[13px]">
               <SelectionCheckbox label="保存公众号文章正文和图片（需要联网）" showLabel checked={articles} onCheckedChange={setArticles}/>
             </div>
@@ -112,21 +115,21 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
           <span className="text-muted-foreground">已选 {selected} / {data?.count||0} 条</span>
           {loading&&<Loader size={14}/>}
         </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">{data?.items?.map((item:any)=><article key={item.id} className="rounded-2xl border border-border bg-card p-5 min-w-0 space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">{data?.items?.map((item:any)=><article key={item.id} className="flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-card p-5">
           <div className="flex items-start gap-2">
             <SelectionCheckbox label={'选择收藏 '+item.title} checked={all?!chosen.has(item.id):chosen.has(item.id)}
               disabled={loading} onCheckedChange={()=>toggle(item.id)}/>
             <div className="min-w-0 flex-1 space-y-1"><p className="text-xs text-muted-foreground">{item.type_name} · {item.create_time?new Date(item.create_time*1000).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'}):'未知日期'}</p><h3 className="text-sm font-medium break-words line-clamp-2">{item.title}</h3></div>
           </div>
           {item.text&&item.text!==item.title&&<p className="text-[13px] text-muted-foreground whitespace-pre-wrap break-words line-clamp-3"><WeChatText text={item.text}/></p>}
-          <div className="flex items-center justify-between gap-3"><span className="truncate text-xs text-muted-foreground">{item.source}</span><Button size="sm" variant="ghost" className="rounded-full shrink-0" onClick={()=>setPreviewId(item.id)}>预览内容</Button></div>
+          <div className="mt-auto flex items-center justify-between gap-3"><span className="truncate text-xs text-muted-foreground">{item.source}</span><Button size="sm" variant="ghost" className="rounded-full shrink-0" onClick={event=>{recordPreviewTriggerShape(event);setPreview(null);setPreviewError('');setPreviewId(item.id)}}>预览内容</Button></div>
         </article>)}</div>
         {!loading&&data?.available&&!data?.count&&<p className="py-10 text-center text-sm text-muted-foreground">这个范围没有本地收藏。可先在微信打开收藏，再刷新资源快照。</p>}
         {data?.count>80&&<div className="flex items-center justify-center gap-4 text-xs text-muted-foreground"><Button size="sm" variant="ghost" disabled={!offset||loading} onClick={()=>setOffset(Math.max(0,offset-80))}>上一页</Button><span>{Math.floor(offset/80)+1} / {Math.ceil(data.count/80)}</span><Button size="sm" variant="ghost" disabled={offset+80>=data.count||loading} onClick={()=>setOffset(offset+80)}>下一页</Button></div>}
       </>}
     </div>
     <Dialog open={!!previewId} onOpenChange={open=>{if(!open)setPreviewId('')}}>
-      <DialogContent frosted className="p-6 max-w-2xl max-h-[80vh] overflow-y-auto space-y-4">
+      <DialogContent frosted triggerShape={previewTriggerShape} className="max-w-2xl max-h-[80vh]" scrollAreaClassName="p-6 space-y-4">
         <DialogTitle>{preview?.title||'收藏内容预览'}</DialogTitle>
         {!preview&&!previewError&&<div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader size={16}/>正在读取本地内容…</div>}
         {previewError&&<p role="alert" className="text-sm text-destructive">{previewError}</p>}
@@ -138,7 +141,7 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
       </DialogContent>
     </Dialog>
     <Dialog open={more} onOpenChange={open=>{if(!open&&!saving)void closeMore()}}>
-      <DialogContent frosted className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+      <DialogContent frosted triggerShape={settingsTriggerShape} className="max-h-[80vh]" scrollAreaClassName="p-6 space-y-5">
         <DialogTitle>更多设置</DialogTitle>
         <ArchiveOptions model={packaging} disabled={submitting||busy||saving}/>
         <div className="flex justify-end"><Button className="rounded-full" disabled={saving} onClick={()=>void closeMore()}>完成</Button></div>

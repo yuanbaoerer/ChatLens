@@ -5,14 +5,17 @@ import subprocess
 import sys
 from pathlib import Path
 from PyInstaller.utils.win32.versioninfo import VSVersionInfo,FixedFileInfo,StringFileInfo,StringTable,StringStruct,VarFileInfo,VarStruct
-from core.version import VERSION
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from core.version import VERSION  # noqa: E402
 
 
 def main():
-    root=Path(__file__).resolve().parent
+    root=ROOT
     ui=root/'ui-publisher'
     if not (ui/'publisher.html').is_file():raise SystemExit('Build frontend/vite.publisher.config.ts first.')
-    shutil.copy2(root/'ui/icon.svg',ui/'icon.svg');shutil.copy2(root/'icon.ico',ui/'icon.ico')
+    icon=root/'scripts/icon.ico'
+    shutil.copy2(root/'ui/icon.svg',ui/'icon.svg');shutil.copy2(icon,ui/'icon.ico')
     support=root/'build-support/publisher';support.mkdir(parents=True,exist_ok=True)
     version=support/'publisher-version.txt'
     info=VSVersionInfo(ffi=FixedFileInfo(filevers=(1,0,0,0),prodvers=(1,0,0,0),mask=0x3f,flags=0,OS=0x40004,fileType=1,subtype=0,date=(0,0)),kids=[
@@ -27,11 +30,10 @@ def main():
     env=os.environ.copy();windows=Path(env.get('SystemRoot',r'C:\Windows'))
     env['PATH']=os.pathsep.join([str(Path(sys.executable).parent),str(Path(sys.base_prefix)),str(windows/'System32'),str(windows)])
     command=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--windowed','--onefile','--name','Moect发布中心',
-        '--icon',str(root/'icon.ico'),'--manifest',str(root/'windows.manifest'),'--version-file',str(version),
+        '--icon',str(icon),'--manifest',str(root/'scripts/windows.manifest'),'--version-file',str(version),
         '--distpath',str(output),'--workpath',str(support/'build'),'--specpath',str(support),
         '--add-data',str(ui)+';ui-publisher','--add-data',str(root/'ui/online-config.json')+';ui',
         '--add-data',str(root/'LICENSE')+';.',
-        '--add-data',str(root/'THIRD_PARTY_NOTICES.md')+';.',
         '--add-data',str(root/'THIRD_PARTY_LICENSES')+';THIRD_PARTY_LICENSES',
         '--exclude-module','PySide6','--exclude-module','PyQt5','--exclude-module','PyQt6','--exclude-module','tkinter',
         '--exclude-module','wx4','--exclude-module','core.service',

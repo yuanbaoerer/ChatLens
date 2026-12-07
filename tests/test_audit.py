@@ -35,6 +35,29 @@ class AuditTests(unittest.TestCase):
         self.service = Service(ASSETS, self.root/'state')
         self.addCleanup(self.service.shutdown)
 
+    def test_later_shard_failure_closes_open_message_cursor(self):
+        archive = Archive.__new__(Archive)
+        first, second = Mock(), Mock()
+        first_schema = Mock()
+        first_schema.__iter__ = Mock(return_value=iter([
+            (0, 'local_id'), (1, 'create_time'), (2, 'message_content'),
+        ]))
+        second_schema = Mock()
+        second_schema.__iter__ = Mock(return_value=iter([(0, 'local_id')]))
+        messages = Mock()
+        first.execute.side_effect = [first_schema, messages]
+        second.execute.return_value = second_schema
+        archive.data = Mock(msg_dbs=[first, second])
+        archive.data.msg_table_for.return_value = 'Msg_sample'
+        archive.data.tables_of.return_value = {'Msg_sample'}
+
+        with self.assertRaisesRegex(ValueError, '消息表结构不受支持'):
+            next(archive._raw(SESSION))
+
+        messages.close.assert_called_once_with()
+        first_schema.close.assert_called_once_with()
+        second_schema.close.assert_called_once_with()
+
     def test_failed_job_creation_and_history_save_leave_no_phantom_state(self):
         with patch('core.service.atomic_json', side_effect=OSError('Synthetic disk failure')):
             with self.assertRaises(OSError):

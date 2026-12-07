@@ -41,8 +41,3 @@ export async function call(action:string,payload:any={}){
   drain()
  })
 }
-export async function nativeFetch(_url:string,options:any):Promise<any>{
-  const payload=JSON.parse(options.body)
-  const data=await call('qce_preview',payload)
-  return {ok:true,status:200,json:async()=>({success:true,data})}
-}

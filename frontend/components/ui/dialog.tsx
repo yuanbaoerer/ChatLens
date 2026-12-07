@@ -3,12 +3,42 @@
 import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { cn } from "@/lib/utils"
+import { WindowControls, WindowDragRegion } from "@/components/ui/window-controls"
 
 export const Dialog = DialogPrimitive.Root
 export const DialogTrigger = DialogPrimitive.Trigger
 export const DialogClose = DialogPrimitive.Close
 
 const DialogPortal = DialogPrimitive.Portal
+
+export type DialogTriggerShape = {
+  width: number
+  height: number
+  radius: number
+}
+
+export function useDialogTriggerShape() {
+  const [triggerShape, setTriggerShape] = React.useState<DialogTriggerShape>()
+  const recordTriggerShape = React.useCallback((event?: React.SyntheticEvent<HTMLElement>) => {
+    if (!event) {
+      setTriggerShape(undefined)
+      return
+    }
+    const trigger = event.currentTarget
+    const { width, height } = trigger.getBoundingClientRect()
+    const shortSide = Math.min(width, height)
+    const cssRadius = getComputedStyle(trigger).borderTopLeftRadius
+    const radius = cssRadius.includes("infinity")
+      ? shortSide / 2
+      : Math.min(shortSide / 2, (Number.parseFloat(cssRadius) || 0) * (cssRadius.endsWith("%") ? shortSide / 100 : 1))
+    setTriggerShape({
+      width: Math.max(1, width),
+      height: Math.max(1, height),
+      radius,
+    })
+  }, [])
+  return [triggerShape, recordTriggerShape] as const
+}
 
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
@@ -20,8 +50,6 @@ const DialogOverlay = React.forwardRef<
     className={cn(
       "fixed inset-0 z-[100]",
       frosted ? "frosted-dialog-overlay" : "bg-black/25 dark:bg-black/50",
-      "data-[state=open]:animate-in data-[state=closed]:animate-out",
-      "data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
       className
     )}
     {...props}
@@ -30,8 +58,10 @@ const DialogOverlay = React.forwardRef<
 DialogOverlay.displayName = DialogPrimitive.Overlay.displayName
 
 type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
-  overlayClassName?: string
-  fullScreen?: boolean
+  triggerShape?: DialogTriggerShape
+  scrollAreaClassName?: string
+  workspace?: boolean
+  nested?: boolean
   frosted?: boolean
 }
 
@@ -48,9 +78,13 @@ export const DialogContent = React.forwardRef<
     {
       className,
       children,
-      overlayClassName,
-      fullScreen = false,
+      triggerShape,
+      style,
+      scrollAreaClassName,
+      workspace = false,
+      nested = false,
       frosted = false,
+      onEscapeKeyDown,
       onInteractOutside,
       onPointerDownOutside,
       ...props
@@ -58,28 +92,36 @@ export const DialogContent = React.forwardRef<
     ref
   ) => (
     <DialogPortal>
-      <DialogOverlay frosted={frosted && !fullScreen} className={overlayClassName} />
+      <DialogOverlay frosted={frosted} data-dialog-trigger-shape={triggerShape ? "" : undefined}
+        className={cn("moect-centered-overlay", nested ? "z-[102]" : frosted && "moect-page-blur")} />
       <DialogPrimitive.Content
         ref={ref}
+        data-dialog-trigger-shape={triggerShape ? "" : undefined}
+        style={triggerShape ? {
+          ...style,
+          "--dialog-trigger-width": `${triggerShape.width}px`,
+          "--dialog-trigger-height": `${triggerShape.height}px`,
+          "--dialog-trigger-radius": `${triggerShape.radius}px`,
+        } as React.CSSProperties : style}
         className={cn(
-          fullScreen
-            ? [
-                "fixed inset-0 z-[101]",
-                "w-full h-full bg-card dark:bg-card",
-              ]
-            : [
-                "fixed left-1/2 top-1/2 z-[101]",
-                "-translate-x-1/2 -translate-y-1/2",
-                "w-full max-w-lg rounded-xl",
-                frosted ? "frosted-surface frosted-dialog" : "bg-card dark:bg-card shadow-[0_8px_30px_rgba(0,0,0,0.08)]",
-              ],
-          "data-[state=open]:animate-in data-[state=closed]:animate-out",
-          "data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0",
-          "data-[state=open]:zoom-in-[0.97] data-[state=closed]:zoom-out-[0.97]",
-          "data-[state=open]:duration-300 data-[state=closed]:duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]",
-          "outline-none",
+          "moect-centered-dialog fixed outline-none",
+          nested ? "z-[103]" : "z-[101]",
+          workspace
+            ? "moect-workspace-dialog top-14 bottom-4 flex flex-col rounded-2xl"
+            : "inset-0 m-auto h-fit w-full max-w-lg rounded-xl",
           className
         )}
+        onEscapeKeyDown={(event) => {
+          // Native dialogs inside this modal handle Escape in their own top layer.
+          if (event.composedPath().some(target => target instanceof HTMLDialogElement && target.open)) event.preventDefault()
+          onEscapeKeyDown?.(event)
+        }}
+        onOpenAutoFocus={workspace ? event => {
+          if (event.currentTarget instanceof HTMLElement) {
+            event.preventDefault()
+            event.currentTarget.focus({preventScroll: true})
+          }
+        } : undefined}
         onPointerDownOutside={(event) => {
           if (isInsideQceToaster(event.target)) {
             event.preventDefault()
@@ -94,20 +136,26 @@ export const DialogContent = React.forwardRef<
         }}
         {...props}
       >
-        {children}
+        <span aria-hidden="true" className="moect-dialog-surface-frame">
+          <span className={cn(
+            "moect-dialog-surface",
+            frosted ? "frosted-surface frosted-dialog" : "bg-card shadow-[0_8px_30px_rgba(0,0,0,0.08)]",
+          )} />
+        </span>
+        {workspace && (
+          <div className="moect-workspace-titlebar absolute -top-14 flex h-12 items-center pr-4">
+            <WindowDragRegion />
+            <WindowControls />
+          </div>
+        )}
+        {scrollAreaClassName ? (
+          <div className={cn("relative max-h-[inherit] overflow-y-auto rounded-[inherit]", scrollAreaClassName)}>{children}</div>
+        ) : children}
       </DialogPrimitive.Content>
     </DialogPortal>
   )
 )
 DialogContent.displayName = DialogPrimitive.Content.displayName
-
-export const DialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div className={cn("px-5 py-4 border-b border-black/[0.06] dark:border-white/[0.06]", className)} {...props} />
-)
-
-export const DialogFooter = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div className={cn("px-5 py-3 border-t border-black/[0.06] dark:border-white/[0.06]", className)} {...props} />
-)
 
 export const DialogTitle = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Title>,

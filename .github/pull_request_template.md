@@ -1,7 +1,7 @@
 <!-- 一个 PR 集中解决一个问题。大功能、核心重写或重要依赖变更请先开 Issue 讨论。
 请使用虚构数据，不要提交真实聊天记录、数据库、媒体、密钥、账号凭据或未脱敏截图。
 请按实际情况填写，不适用项注明“不适用”；无需为了勾选所有项目而作出不实声明。
-贡献指南：https://github.com/mofan6/Moect/blob/main/CONTRIBUTING.md -->
+贡献指南：https://github.com/mofan6/Moect/blob/main/.github/CONTRIBUTING.md -->
 
 ## 解决的问题与关联讨论
 

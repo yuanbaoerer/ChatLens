@@ -27,6 +27,7 @@ from .streaming import json_line, write_archive_data
 from .game_emojis import game_image
 from wx4.game_emojis import from_hash
 from wx4.media import SIG_V1, SIG_V2, decode_dat, image_prefix
+from wx4.reader import ZSTD_MAGIC, decompress_zstd
 
 TYPES = {1:'文本',2:'图片',3:'语音',4:'视频',5:'链接 / 文章',6:'位置',7:'音乐',8:'文件',
          14:'聊天记录',16:'商品',18:'笔记',19:'小程序',20:'视频号',37:'表情'}
@@ -72,12 +73,16 @@ def parse_favorite(row, name_of=lambda uid:uid):
             'create_time':integer(row['update_time']), 'title':'', 'text':'', 'link':'', 'blocks':[], 'status':'available'}
     origin = text(row['realchatname'] or row['fromusr'])
     item['source'] = name_of(origin) if origin else ''
-    raw = text(row['content'])
+    content = row['content']
+    compressed = isinstance(content, bytes) and content.startswith(ZSTD_MAGIC)
+    if compressed:
+        content = decompress_zstd(content, 16*1024*1024)
+    raw = text(content)
     root = xml_root(raw)
     if root is not None and root.tag!='favitem':
         root=root.find('.//favitem')
     if root is None:
-        if typ == 1 and not raw.lstrip().startswith('<'):
+        if typ == 1 and (raw or not compressed) and not raw.lstrip().startswith('<'):
             item['text'] = raw
         else:
             item.update(status='unsupported',text='这条收藏的本地结构暂未解析。')

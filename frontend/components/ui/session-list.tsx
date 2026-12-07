@@ -19,7 +19,7 @@ import {
   Filter,
 } from "lucide-react"
 import { PillDropdown } from "./pill-dropdown"
-import type { CreateTaskForm, Group, Friend } from "@/types/api"
+import type { Group, Friend } from "@/types/api"
 import {
   useSessionFilter,
   PAGE_SIZE_OPTIONS,
@@ -116,14 +116,11 @@ export interface SessionListProps {
    * 不传时会退化成逐项调用 onToggleItem，行为不变。
    */
   onSelectMany?: (ids: Set<string>, mode: 'add' | 'remove') => void
-  onOpenBatchExportDialog?: () => void
+  onOpenBatchExportDialog?: (event: React.MouseEvent<HTMLButtonElement>) => void
   canRestoreLastExport?: boolean
   onRestoreLastExport?: () => Promise<boolean>
-  onPreviewChat?: (type: 'group' | 'friend', id: string, name: string, peer: { chatType: number, peerUid: string }) => void
-  onOpenTaskWizard?: (
-    preset: Pick<CreateTaskForm, "chatType" | "peerUid" | "sessionName"> &
-      Partial<Pick<CreateTaskForm, "peerUin" | "historySource">>
-  ) => void
+  onPreviewChat?: (id: string, event: React.SyntheticEvent<HTMLElement>) => void
+  onExportChat?: (id: string, event: React.MouseEvent<HTMLElement>) => void
 }
 
 
@@ -145,7 +142,7 @@ function SessionListComponent({
   canRestoreLastExport,
   onRestoreLastExport,
   onPreviewChat,
-  onOpenTaskWizard,
+  onExportChat,
 }: SessionListProps) {
   const {
     search,
@@ -297,13 +294,12 @@ function SessionListComponent({
     const isGroup = item.type === 'group'
     const group = isGroup ? (item.raw as Group) : null
     const friend = !isGroup ? (item.raw as Friend) : null
-    const chatType = isGroup ? 2 : friend?.chatType ?? 1
 
     return (
       <div
         key={`${item.type}_${item.id}`}
         className={[
-          "group flex items-center gap-3 px-3 py-3 transition-colors text-sm",
+          "group flex items-center px-3 py-3 transition-colors text-sm",
           batchMode
             ? isSelected
               ? "bg-black/[0.045] dark:bg-white/[0.075] cursor-pointer"
@@ -316,25 +312,26 @@ function SessionListComponent({
         role={batchMode ? undefined : 'button'}
         tabIndex={batchMode ? undefined : 0}
         aria-label={batchMode ? undefined : `预览会话 ${item.name}`}
-        onClick={(e: React.MouseEvent) => {
+        onClick={e => {
           if (batchMode) handleRowClick(e, item)
-          else onPreviewChat?.(item.type, item.id, item.name, {chatType,peerUid:item.id})
+          else onPreviewChat?.(item.id, e)
         }}
         onKeyDown={e => {
           if (!batchMode && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
             e.preventDefault()
-            onPreviewChat?.(item.type,item.id,item.name,{chatType,peerUid:item.id})
+            onPreviewChat?.(item.id, e)
           }
         }}
       >
         <BatchSelectionCheckbox
           visible={batchMode}
+          className="[--batch-selection-gap:0.75rem]"
           checked={isSelected}
           label={`选择会话 ${item.name}`}
           onCheckedChange={() => onToggleItem?.(item.type, item.id)}
         />
 
-        <Avatar className="w-10 h-10 rounded-full overflow-hidden flex-shrink-0">
+        <Avatar className="w-10 h-10 rounded-full overflow-hidden flex-shrink-0 mr-3">
           <AvatarImage src={item.avatarUrl} alt={item.name} />
           <AvatarFallback className="rounded-full text-xs">
             {item.name.charAt(0).toUpperCase()}
@@ -351,15 +348,12 @@ function SessionListComponent({
         </div>
 
         {!batchMode && (
-          <div className="flex items-center gap-1.5 flex-shrink-0">
+          <div className="ml-3 flex items-center gap-1.5 flex-shrink-0">
             <button
               className="inline-flex items-center justify-center h-7 px-3 text-[12px] font-medium text-muted-foreground bg-transparent hover:text-foreground rounded-full transition-colors opacity-0 group-hover:opacity-100"
-              onClick={(e: React.MouseEvent) => {
+              onClick={e => {
                 e.stopPropagation()
-                onPreviewChat?.(item.type, item.id, item.name, {
-                  chatType,
-                  peerUid: item.id,
-                })
+                onPreviewChat?.(item.id, e)
               }}
             >
               预览
@@ -367,14 +361,9 @@ function SessionListComponent({
             <button
               type="button"
               className="theme-control inline-flex items-center justify-center h-7 px-3 text-[12px] font-medium text-neutral-700 bg-white border border-black/5 shadow-[0_1px_2px_rgba(0,0,0,0.04)] hover:border-black/10 hover:bg-neutral-50 hover:text-neutral-900 rounded-full transition-colors"
-              onClick={(e: React.MouseEvent) => {
+              onClick={e => {
                 e.stopPropagation()
-                onOpenTaskWizard?.({
-                  chatType,
-                  peerUid: item.id,
-                  peerUin: isGroup ? item.id : String((item.raw as Friend).uin || ""),
-                  sessionName: item.name,
-                })
+                onExportChat?.(item.id, e)
               }}
             >
               导出
@@ -383,7 +372,7 @@ function SessionListComponent({
         )}
       </div>
     )
-  }, [batchMode, selectedItems, onToggleItem, onPreviewChat, onOpenTaskWizard, handleRowClick])
+  }, [batchMode, selectedItems, onToggleItem, onPreviewChat, onExportChat, handleRowClick])
 
   return (
     <div className="space-y-0">

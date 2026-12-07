@@ -15,7 +15,7 @@ from core.account_assets import MomentsCatalog,moment_selection
 from core.account_exporting import export_moments
 from core.data import Archive
 from core.service import Service
-from wx4.reader import Wx4Data
+from wx4.reader import Wx4Data, _xml
 from tests.test_account_assets import asset_fixture
 from tests.test_core import USER,SESSION
 from tests.test_resources import ASSETS
@@ -101,7 +101,7 @@ class MomentsScopeTests(unittest.TestCase):
 
     def test_recall_xml_and_preview_flag_are_separate_from_ordinary_text(self):
         xml='<sysmsg type="revokemsg"><revokemsg><newmsgid>123456</newmsgid><replacemsg><![CDATA[<a href="weixin://test">合成用户</a>撤回了一条消息]]></replacemsg></revokemsg></sysmsg>'
-        self.assertEqual(Wx4Data._system_text(xml),'合成用户撤回了一条消息')
+        self.assertEqual(Wx4Data._system_text(_xml(xml), xml),'合成用户撤回了一条消息')
         table='Msg_'+hashlib.md5(SESSION.encode()).hexdigest()
         database=Path(self.library['root'])/'message/message_0.db'
         with closing(sqlite3.connect(database)) as con,con:

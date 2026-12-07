@@ -1,6 +1,6 @@
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\..\..\outputs'))
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\..\..\..\outputs'))
 $ErrorActionPreference = 'Stop'
-$project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $compiler = Join-Path $env:LOCALAPPDATA 'Programs\InnoSetup\ISCC.exe'
 if (-not (Test-Path -LiteralPath $compiler)) {
@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 }
 if (-not (Test-Path -LiteralPath $compiler)) { throw 'Install Inno Setup 6.5+ first.' }
 $exe = Join-Path $project 'dist\Moect\Moect.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw 'Run python build.py first.' }
+if (-not (Test-Path -LiteralPath $exe)) { throw 'Run python scripts/build.py first.' }
 $version = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 $support = Join-Path $project 'build-support'
 New-Item -ItemType Directory -Path $support -Force | Out-Null

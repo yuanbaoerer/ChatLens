@@ -16,9 +16,11 @@ import urllib.request
 import urllib.error
 from itertools import chain
 from contextlib import ExitStack, closing
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlparse
 from .avatars import AvatarStore,image_type
+from .data import message_projection
 from .media_codec import ImageKeys,MediaCodec,media_type,encrypted_media_variants,is_flac_message
 from wx4.reader import reference_text,_xml,normalize_local_type
 from wx4.game_emojis import describe_game,from_hash
@@ -138,14 +140,6 @@ class ResourceStore:
         with ExitStack() as handles:
             self.tmp=tempfile.TemporaryDirectory(prefix='wce-resource-')
             handles.callback(self.tmp.cleanup)
-            self.index=sqlite3.connect((Path(self.tmp.name)/'index.db').as_uri(), uri=True)
-            handles.callback(self.index.close)
-            self.index.executescript(FILE_INDEX + '''
-                CREATE TABLE refs (server TEXT,local TEXT,kind INTEGER,ctime INTEGER,source TEXT);
-                CREATE INDEX ref_server ON refs(server); CREATE INDEX ref_local ON refs(local,kind,ctime);
-                CREATE TABLE messages (server TEXT,shard INTEGER,row_key INTEGER,mode TEXT);
-                CREATE INDEX message_server ON messages(server);
-            ''')
             self.indexed=False;self.refs_indexed=False;self.messages_indexed=False;self.forward_indexed=False;self.forward_remaining=5000
             self.codec=MediaCodec(cancel);self.keys=ImageKeys(data,cancel,self.codec,status)
             if preview:self.keys.scan_remaining=0
@@ -154,6 +148,23 @@ class ResourceStore:
             self.download_outcomes={};self.prefer_direct=False
             self.report=handles.enter_context(open(self.out/'resource-report.jsonl','w',encoding='utf-8')) if report else None
             self._handles = handles.pop_all()
+
+    @cached_property
+    def index(self):
+        connection = sqlite3.connect((Path(self.tmp.name)/'index.db').as_uri(), uri=True)
+        try:
+            connection.executescript('BEGIN;' + FILE_INDEX + '''
+                CREATE TABLE refs (server TEXT,local TEXT,kind INTEGER,ctime INTEGER,source TEXT);
+                CREATE INDEX ref_server ON refs(server); CREATE INDEX ref_local ON refs(local,kind,ctime);
+                CREATE TABLE messages (server TEXT,shard INTEGER,row_key INTEGER,mode TEXT);
+                CREATE INDEX message_server ON messages(server);
+                COMMIT;
+            ''')
+        except BaseException:
+            connection.close()
+            raise
+        self._handles.callback(connection.close)
+        return connection
 
     def close(self):
         self._handles.close()
@@ -476,9 +487,7 @@ class ResourceStore:
         found=self.index.execute('SELECT shard,row_key,mode FROM messages WHERE server=? LIMIT 1',(str(server),)).fetchone()
         if not found:return None
         shard,row_key,mode=found;con=self.data.msg_dbs[shard]
-        from .data import FIELDS
-        cols={r[1] for r in con.execute('PRAGMA table_info('+q(table)+')')}
-        select=','.join(q(c) if c in cols else 'NULL AS '+q(c) for c in FIELDS)
+        _,select=message_projection(con,table)
         row=con.execute('SELECT '+select+' FROM '+q(table)+' WHERE '+q(mode)+'=? LIMIT 1',(row_key,)).fetchone()
         return self.data._build_msg(row,self.data._name2id(con),self.session,shard) if row else None
 

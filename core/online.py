@@ -16,7 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 from pathlib import Path
 
+from PIL import Image
+
 from .online_protocol import MAX_FEED,file_hash,timestamp,verify_feed,version,web_url
+from .paths import atomic_write_bytes
 from .version import VERSION
 from .channel_control import release_key,current_feed,require_current_release
 from .windows_version import require_windows_build
@@ -39,10 +42,14 @@ class OnlineChannel:
         self.initial_check_done=False;self.download_cancel=threading.Event();self.download_epoch=0
         try:self.config=config if config is not None else json.loads((service.assets/'online-config.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):self.config={}
-        self.hosts=set(self.config.get('hosts',[]));self.configured=False
+        if not isinstance(self.config,dict):self.config={}
+        hosts=self.config.get('hosts')
+        self.hosts={host for host in hosts if isinstance(host,str)} if isinstance(hosts,(list,tuple,set)) else set()
+        self.configured=False
         try:
             web_url(self.config.get('endpoint'),self.hosts)
-            self.configured=bool(self.config.get('public_key'))
+            key=self.config.get('public_key')
+            self.configured=isinstance(key,str) and bool(key.strip())
         except (ValueError,TypeError):pass
         try:self.saved=json.loads((self.root/'state.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):self.saved={}
@@ -57,7 +64,7 @@ class OnlineChannel:
     def _save(self):
         self.root.mkdir(parents=True,exist_ok=True)
         state={'sequence':self.sequence,'read':sorted(self.read)[-5000:],'envelope':self.envelope}
-        temporary=self.root/'state.tmp';temporary.write_text(json.dumps(state,ensure_ascii=False),encoding='utf-8');os.replace(temporary,self.root/'state.json')
+        atomic_write_bytes(self.root/'state.json',json.dumps(state,ensure_ascii=False).encode('utf-8'))
 
     def _accept(self,envelope,persist=True):
         data=verify_feed(envelope,self.config['public_key'],self.hosts,minimum_sequence=self.sequence)
@@ -184,18 +191,30 @@ class OnlineChannel:
                 if url in notice.get('assets',{}):expected=notice['assets'][url];break
         if not expected:return {'url':''}
         target=self.root/'images'/expected
+        limit=5*1024*1024
         try:
-            blob=target.read_bytes() if target.is_file() else self._bytes(url,5*1024*1024)
-            if hashlib.sha256(blob).hexdigest()!=expected:raise ValueError('公告图片校验失败')
-            from PIL import Image
+            with target.open('rb') as cached_file:
+                blob=cached_file.read(limit+1)
+        except OSError:
+            blob=b''
+        cached=len(blob)<=limit and hashlib.sha256(blob).hexdigest()==expected
+        try:
+            if not cached:
+                blob=self._bytes(url,limit)
+                if hashlib.sha256(blob).hexdigest()!=expected:raise ValueError('公告图片校验失败')
             with Image.open(io.BytesIO(blob)) as picture:
                 if picture.width*picture.height>24_000_000 or picture.format not in ('PNG','JPEG','WEBP','GIF'):raise ValueError('公告图片格式无效')
                 mime=Image.MIME[picture.format];picture.verify()
             with self.lock:
                 if not any(n.get('assets',{}).get(url)==expected for n in self._active_notices()):return {'url':''}
-                if not target.exists():target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(blob)
+                if not cached:
+                    try:
+                        target.parent.mkdir(parents=True,exist_ok=True)
+                        atomic_write_bytes(target,blob)
+                    except OSError:
+                        pass
             return {'url':'data:'+mime+';base64,'+base64.b64encode(blob).decode()}
-        except (OSError,ValueError):return {'url':''}
+        except (OSError,ValueError,Image.DecompressionBombError):return {'url':''}
 
     def download_update(self):
         with self.lock:
@@ -251,9 +270,14 @@ class OnlineChannel:
         self.pool.submit(work)
         return self.status()
 
+    def _require_idle(self):
+        if (self.service._maintenance or self.service._cache_readers
+                or any(t['status'] in ('queued','running') for t in self.service.config['tasks'])):
+            raise ValueError('请等待当前任务结束、预览加载完成后再更新。')
+
     def prepare_apply(self):
         with self.service.lock:
-            if getattr(self.service, '_cache_readers', 0) or any(t['status'] in ('queued','running') for t in self.service.config['tasks']):raise ValueError('请等待当前任务结束、预览加载完成后再更新。')
+            self._require_idle()
         with self.lock:
             if self.install_mode()=='source':raise ValueError('当前从源码运行；安装版或便携版支持更新并重启。')
             if self.apply_pending:raise ValueError('更新已准备启动，请稍候。')
@@ -264,7 +288,7 @@ class OnlineChannel:
             self._accept(envelope)
             require_current_release(expected_release,latest.get('release'))
         with self.service.lock:
-            if getattr(self.service, '_cache_readers', 0) or any(t['status'] in ('queued','running') for t in self.service.config['tasks']):raise ValueError('请等待当前任务结束、预览加载完成后再更新。')
+            self._require_idle()
             with self.lock:
                 if self.install_mode()=='source':raise ValueError('当前从源码运行；安装版或便携版支持更新并重启。')
                 if self.apply_pending:raise ValueError('更新已准备启动，请稍候。')

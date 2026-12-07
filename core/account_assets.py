@@ -8,10 +8,11 @@ import hashlib
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
 
-from wx4.reader import sqlite_text
+from wx4.reader import ZSTD_MAGIC, decompress_zstd, sqlite_text
 
 HASH=re.compile(r'^[a-fA-F0-9]{32}$')
 
@@ -54,12 +55,16 @@ def tables(con):return {r[0] for r in con.execute("SELECT name FROM sqlite_maste
 
 
 def table_rows(con,name,available,limit=100000):
-    if name not in available:return []
+    if name not in available:return
     # Table names here are fixed source-code constants, never bridge inputs.
-    return [fields(row) for row in con.execute('SELECT * FROM "'+name+'" LIMIT ?', (limit,))]
+    with closing(con.execute('SELECT * FROM "'+name+'" LIMIT ?', (limit,))) as rows:
+        for row in rows:
+            yield fields(row)
 
 
 class StickerCatalog:
+    notice = '按微信本地收藏顺序和已安装的表情专辑分类。未缓存或缺少解密材料的表情会单独记录，缩略图不会冒充原图。'
+
     def __init__(self,library,cancel=lambda:None):
         self.groups=[];self.available=False
         con=open_asset_db(library,'emoticon/emoticon.db')
@@ -103,7 +108,19 @@ class StickerCatalog:
     def summary(self):
         return {'available':self.available,'total':sum(len(g['members']) for g in self.groups),
                 'groups':[{'id':g['id'],'name':g['name'],'count':len(g['members'])} for g in self.groups],
-                'notice':'按微信本地收藏顺序和已安装的表情专辑分类。未缓存或缺少解密材料的表情会单独记录，缩略图不会冒充原图。'}
+                'notice':self.notice}
+
+    def select(self, wanted):
+        if not isinstance(wanted, list) or not all(isinstance(key, str) for key in wanted):
+            raise ValueError('请选择需要导出的表情分类。')
+        wanted = set(wanted)
+        if not wanted or not wanted.issubset(group['id'] for group in self.groups):
+            raise ValueError('表情分类已变化，请刷新后重新选择。')
+        selected = [group for group in self.groups if group['id'] in wanted]
+        total = sum(len(group['members']) for group in selected)
+        if not total:
+            raise ValueError('所选分类中没有可导出的表情。')
+        return selected, total
 
 
 def tag(node,name):
@@ -130,13 +147,9 @@ def sns_url(value,node):
 
 def decode_xml(value):
     if isinstance(value,bytes):
-        if value.startswith(b'\x28\xb5\x2f\xfd'):
-            import zstandard
-            import io
-            try:
-                with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(value)) as reader:value=reader.read(8*1024*1024+1)
-            except zstandard.ZstdError:return None
-            if len(value)>8*1024*1024:return None
+        if value.startswith(ZSTD_MAGIC):
+            value=decompress_zstd(value,8*1024*1024)
+            if value is None:return None
         try:value=value.decode('utf-8')
         except UnicodeError:return None
     if not isinstance(value,str) or len(value)>8*1024*1024:return None
@@ -242,7 +255,8 @@ def moment_from_row(row,owner=None):
     if root is not None:
         timeline=next((n for n in root.iter() if n.tag.rsplit('}',1)[-1].lower()=='timelineobject'),None)
     else:timeline=None
-    result={'id':str(integer(row['tid'])%(1<<64)),'author':author_id,'text':'','create_time':0,'media':[],'status':'unsupported'}
+    result={'id':str(integer(row['tid'])%(1<<64)),'_row_id':text(row['tid']),
+            'author':author_id,'text':'','create_time':0,'media':[],'status':'unsupported'}
     if timeline is None:return result
     author=tag_text(timeline,'username')
     if author and author!=author_id:return None
@@ -305,7 +319,7 @@ class MomentsCatalog:
         self.library=library;self.owner=owner;self.scope=scope;self.author_id=author_id
         self.available=False
 
-    def posts(self,cancel=lambda:None, *, start=None, end=None):
+    def posts(self,cancel=lambda:None, *, start=None, end=None, row_id=None):
         con=open_asset_db(self.library,'sns/sns.db')
         if con is None:return
         try:
@@ -317,8 +331,14 @@ class MomentsCatalog:
             if self.scope=='account' and not self.author_id:return
             target=self.owner if self.scope=='self' else self.author_id if self.scope=='account' else None
             query='SELECT tid,user_name,content'+(',pack_info_buf' if 'pack_info_buf' in columns else '')+' FROM SnsTimeLine'
-            if target is not None:query+=' WHERE user_name=?'
-            for row in con.execute(query+' ORDER BY tid DESC',(target,) if target is not None else ()):
+            where, args = [], []
+            if target is not None:
+                where.append('user_name=?'); args.append(target)
+            if row_id is not None:
+                where.append('tid=?'); args.append(row_id)
+            if where:
+                query += ' WHERE ' + ' AND '.join(where)
+            for row in con.execute(query+' ORDER BY tid DESC',args):
                 cancel();post=moment_from_row(row,target)
                 if post is None:continue
                 if (start is not None and post['create_time']<start) or (end is not None and post['create_time']>end):continue
