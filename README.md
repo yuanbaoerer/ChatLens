@@ -31,7 +31,7 @@
 - **本地只读、不改写数据**：微信数据库、缓存媒体与导入快照均只读访问，绝不修改或删除任何微信消息，也不包含任何用于收集聊天记录的远端服务器。
 - **云端调用默认关闭且可预览**：仅在用户主动启用 AI 阶段并在分析预览页确认目标主机（`endpoint_host`）、联网状态、预计请求数与 token 估算后，才会向外发送经过本地脱敏与 prompt 转义的受限内容。
 - **凭据本机隔离**：Windows 环境下 API Key 使用当前用户 DPAPI（`CryptProtectData`）加密存储于私有工作区；非 Windows 宿主下仅存于当前进程内存，或通过环境变量读取，绝不明文写入磁盘。
-- **Fork 发行身份隔离**：安装包标识为独立 `Moect ChatLens`（独立 `AppId`、互斥锁与默认安装目录），且已清空 `ui/online-config.json` 以禁用上游在线更新通道，不会覆盖或误升上游 Moect 安装版。
+- **Fork 发行身份隔离**：安装包标识为独立 `Moect ChatLens`（独立 `AppId`、互斥锁与默认安装目录），且已清空 `ui/online-config.json` 以禁用上游在线更新通道，不会覆盖或误升上游 Moect 安装版（注：因保留上游 `core/paths.py`，运行时应用数据目录仍共用 `%LOCALAPPDATA%\Moect`）。
 
 ---
 
@@ -49,8 +49,8 @@ pip install -r requirements.txt
 npm ci --prefix frontend
 npm run build --prefix frontend
 
-# 3. 启动桌面端
-python app.py
+# 3. 启动桌面端（WebView2 宿主；app.py 为保留的旧 Qt 宿主）
+python edge_app.py
 ```
 
 ### 测试与打包
