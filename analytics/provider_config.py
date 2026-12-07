@@ -1,11 +1,11 @@
 """Desktop provider configuration store with Windows DPAPI credential protection.
 
-Stores endpoint, profile, model and timeout preferences in ``providers.json``
-under the private ChatLens analysis workspace. On Windows, API keys are
-encrypted using current-user DPAPI (``CryptProtectData``). On non-Windows hosts
-without a custom secret protector, GUI-supplied keys remain in process memory
-only and are never written in plaintext to disk; environment variables remain
-supported everywhere.
+Stores endpoint, profile, model, session and timeout preferences in
+``providers.json`` under the private ChatLens analysis workspace. On Windows, API
+keys are encrypted using current-user DPAPI (``CryptProtectData``). On
+non-Windows hosts without a custom secret protector, GUI-supplied keys remain in
+process memory only and are never written in plaintext to disk; environment
+variables remain supported everywhere.
 """
 from __future__ import annotations
 
@@ -15,33 +15,63 @@ import json
 import os
 import re
 import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
 from collections.abc import Callable, Mapping
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from analytics.privacy import ensure_private_directory, ensure_private_file
 from analytics.providers.decision import (
     DEFAULT_API_KEY_ENV as DEFAULT_JEV_API_KEY_ENV,
     DEFAULT_MODEL as DEFAULT_JEV_MODEL,
     JEV_PROVIDER_PROFILES,
+    DecisionCandidate,
     DecisionConfigurationError,
+    DecisionError,
+    DecisionHTTPError,
     DecisionProvider,
+    DecisionQuestion,
     create_jev_provider,
 )
 from analytics.providers.generation import (
     DEFAULT_API_KEY_ENV as DEFAULT_GENERATION_API_KEY_ENV,
     GENERATION_PROVIDER_PROFILES,
     GenerationConfigurationError,
+    GenerationError,
+    GenerationHTTPError,
+    GenerationMessage,
     GenerationProvider,
+    GenerationRequest,
+    _NoRedirectHandler,
+    _validate_endpoint,
     create_generation_provider,
 )
 
 _PROVIDERS_FILE = "providers.json"
 _DPAPI_ENTROPY = b"ChatLens provider credential v1"
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _DEFAULT_GENERATION_MODEL = "gpt-4o-mini"
+_MAX_MODELS_RESPONSE_BYTES = 1_000_000
+_MAX_MODELS_COUNT = 200
+_GENERATION_PROFILE_MODELS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "openai-compatible": ("gpt-4o-mini", ("gpt-4o-mini", "gpt-4.1-mini", "deepseek-chat")),
+    "opencode-go": ("glm-5", ("glm-5", "kimi-k2.5", "minimax-m2.5", "qwen3.5-plus", "glm-5.3-flash")),
+    "opencode-zen": ("qwen3-coder", ("qwen3-coder", "glm-5", "kimi-k2.5")),
+}
+_DECISION_PROFILE_MODELS: dict[str, tuple[str, ...]] = {
+    "typesafe": ("jev-latest", "jev-1.14"),
+    "opencode-go": ("jev-1.14", "jev-latest"),
+    "opencode-zen": ("jev-1.14", "jev-latest"),
+    "opencode-console": ("jev-1.14", "jev-latest"),
+    "custom": ("jev-latest", "jev-1.14"),
+}
 
 SecretProtector = Callable[[bytes, bool], bytes]
 
@@ -106,6 +136,7 @@ def _default_generation_config() -> dict[str, Any]:
         "model": _DEFAULT_GENERATION_MODEL,
         "api_key_env": DEFAULT_GENERATION_API_KEY_ENV,
         "timeout_seconds": 60.0,
+        "session_id": None,
         "protected_api_key": None,
     }
 
@@ -118,8 +149,14 @@ def _default_decision_config() -> dict[str, Any]:
         "model": DEFAULT_JEV_MODEL,
         "api_key_env": DEFAULT_JEV_API_KEY_ENV,
         "timeout_seconds": 30.0,
+        "session_id": None,
         "protected_api_key": None,
     }
+
+
+def _generation_default_model(profile: str) -> str:
+    entry = _GENERATION_PROFILE_MODELS.get(profile)
+    return entry[0] if entry is not None else _DEFAULT_GENERATION_MODEL
 
 
 def _generation_presets() -> list[dict[str, Any]]:
@@ -133,7 +170,10 @@ def _generation_presets() -> list[dict[str, Any]]:
             "id": key,
             "label": labels.get(key, key),
             "endpoint": preset["endpoint"],
-            "default_model": _DEFAULT_GENERATION_MODEL,
+            "default_model": _generation_default_model(key),
+            "suggested_models": list(
+                (_GENERATION_PROFILE_MODELS.get(key) or (_DEFAULT_GENERATION_MODEL, ()))[1]
+            ),
             "api_key_env": preset["api_key_env"],
             "requires_endpoint": preset["endpoint"] is None,
         }
@@ -155,6 +195,7 @@ def _decision_presets() -> list[dict[str, Any]]:
             "label": labels.get(key, key),
             "endpoint": preset["endpoint"],
             "default_model": preset["model"],
+            "suggested_models": list(_DECISION_PROFILE_MODELS.get(key, (preset["model"],))),
             "api_key_env": preset["api_key_env"],
             "requires_endpoint": preset["endpoint"] is None,
         }
@@ -165,13 +206,91 @@ def _decision_presets() -> list[dict[str, Any]]:
 def _is_local_http(endpoint: str | None) -> bool:
     if not isinstance(endpoint, str) or not endpoint.strip():
         return False
-    from urllib.parse import urlsplit
-
     try:
         parsed = urlsplit(endpoint.strip())
     except ValueError:
         return False
     return parsed.scheme.lower() == "http" and (parsed.hostname or "").lower() in _LOCAL_HOSTS
+
+
+def _normalize_generation_endpoint(profile: str, endpoint: str | None) -> str | None:
+    if endpoint is None or not isinstance(endpoint, str):
+        return None
+    cleaned = endpoint.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned
+    path = parsed.path.rstrip("/")
+    new_path: str | None = None
+    if path.endswith("/inference/go"):
+        new_path = f"{path}/openai/v1/chat/completions"
+    elif path.endswith(("/openai/v1", "/zen/go/v1", "/zen/v1", "/v1")):
+        new_path = f"{path}/chat/completions"
+    elif not path and profile == "opencode-go" and (parsed.hostname or "").lower() == "opencode.ai":
+        new_path = "/inference/go/openai/v1/chat/completions"
+    if new_path is None:
+        return cleaned
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
+
+
+def _models_urls(endpoint: str) -> tuple[str, ...]:
+    parsed = urlsplit(endpoint.strip())
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        base = path[:-len("/chat/completions")]
+    elif path.endswith("/responses"):
+        base = path[:-len("/responses")]
+    elif path.endswith("/systemone"):
+        base = path[:-len("/systemone")]
+    else:
+        base = path
+    prefixes = [base]
+    if base.endswith("/openai/v1"):
+        prefixes.append(f"{base[:-len('/openai/v1')]}/v1")
+    elif not base:
+        prefixes[0] = "/v1"
+    urls: list[str] = []
+    for prefix in prefixes:
+        candidate = urlunsplit((parsed.scheme, parsed.netloc, f"{prefix}/models", "", ""))
+        if candidate not in urls:
+            urls.append(candidate)
+    return tuple(urls)
+
+
+def _normalize_session_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ProviderSettingsError("session_id must be a string or None")
+    clean = value.strip()
+    if not clean:
+        return None
+    if len(clean) > 128 or _CONTROL_CHAR_RE.search(clean):
+        raise ProviderSettingsError("session_id must be at most 128 characters without control characters")
+    return clean
+
+
+def _http_error_hint(kind: str, profile: str, status: int) -> str:
+    if status in (401, 403):
+        return (
+            f"鉴权失败（HTTP {status}）：请检查 API Key、环境变量或 OpenCode Session 是否有效。"
+        )
+    if status == 404:
+        if kind == "generation" and profile == "opencode-go":
+            return (
+                "接口或模型未找到（HTTP 404）：请核对模型名称是否包含在当前 OpenCode Go 套餐内，"
+                "或尝试将 Endpoint 切换为 https://opencode.ai/zen/go/v1/chat/completions "
+                "或 https://opencode.ai/inference/go/v1/chat/completions。"
+            )
+        return "接口地址或模型未找到（HTTP 404）：请检查 Endpoint 完整路径与模型名称。"
+    if status == 429:
+        return "请求频率受限（HTTP 429）：请稍后重试或检查套餐额度。"
+    return f"服务端返回 HTTP {status}"
 
 
 class ProviderSettingsStore:
@@ -193,6 +312,7 @@ class ProviderSettingsStore:
         self._env = env if env is not None else os.environ
         self._lock = threading.RLock()
         self._session_keys: dict[str, str] = {}
+        self._default_opencode_session = f"ses_chatlens_{uuid.uuid4().hex[:16]}"
         self._generation = _default_generation_config()
         self._decision = _default_decision_config()
         self._loaded = False
@@ -232,25 +352,39 @@ class ProviderSettingsStore:
         endpoint = data.get("endpoint")
         if endpoint is not None and (not isinstance(endpoint, str) or not endpoint.strip()):
             endpoint = preset["endpoint"]
-        model = str(data.get("model") or "").strip() or (
-            preset.get("model") or _DEFAULT_GENERATION_MODEL
+        if isinstance(endpoint, str):
+            endpoint = endpoint.strip()
+            if kind == "generation":
+                endpoint = _normalize_generation_endpoint(profile, endpoint)
+        else:
+            endpoint = preset["endpoint"]
+        default_model = (
+            _generation_default_model(profile)
+            if kind == "generation"
+            else (preset.get("model") or DEFAULT_JEV_MODEL)
         )
+        model = str(data.get("model") or "").strip() or default_model
         api_key_env = str(data.get("api_key_env") or "").strip()
         if not _ENV_NAME_RE.match(api_key_env):
             api_key_env = preset["api_key_env"]
         timeout = data.get("timeout_seconds", defaults["timeout_seconds"])
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 5.0 <= float(timeout) <= 180.0:
             timeout = defaults["timeout_seconds"]
+        try:
+            session_id = _normalize_session_id(data.get("session_id"))
+        except ProviderSettingsError:
+            session_id = None
         protected = data.get("protected_api_key")
         if not isinstance(protected, str) or not protected.strip():
             protected = None
         return {
             "enabled": bool(data.get("enabled") is True),
             "profile": profile,
-            "endpoint": endpoint.strip() if isinstance(endpoint, str) else preset["endpoint"],
+            "endpoint": endpoint,
             "model": model,
             "api_key_env": api_key_env,
             "timeout_seconds": float(timeout),
+            "session_id": session_id,
             "protected_api_key": protected,
         }
 
@@ -290,6 +424,14 @@ class ProviderSettingsStore:
             return env_val.strip(), "env", None
         return None, "none", None
 
+    def _effective_session_id(self, cfg: Mapping[str, Any]) -> str | None:
+        configured = cfg.get("session_id")
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+        if str(cfg.get("profile") or "").startswith("opencode-"):
+            return self._default_opencode_session
+        return None
+
     def _validate_section(self, kind: str, cfg: Mapping[str, Any], api_key: str | None) -> str:
         profile = cfg["profile"]
         endpoint = cfg.get("endpoint")
@@ -297,6 +439,7 @@ class ProviderSettingsStore:
         api_key_env = cfg["api_key_env"]
         timeout = cfg["timeout_seconds"]
         enabled = bool(cfg.get("enabled"))
+        session_id = self._effective_session_id(cfg)
         try:
             if kind == "generation":
                 provider = create_generation_provider(
@@ -307,6 +450,7 @@ class ProviderSettingsStore:
                     api_key_env=api_key_env,
                     timeout=timeout,
                     enabled=enabled,
+                    session_id=session_id,
                     max_retries=2,
                 )
                 return provider.endpoint_host
@@ -318,6 +462,7 @@ class ProviderSettingsStore:
                 api_key_env=api_key_env,
                 timeout=timeout,
                 enabled=enabled,
+                session_id=session_id,
                 max_retries=2,
             )
             return provider.endpoint_host
@@ -329,6 +474,8 @@ class ProviderSettingsStore:
         kind: str,
         current: Mapping[str, Any],
         patch: Mapping[str, Any],
+        *,
+        allow_persist_encrypt: bool = True,
     ) -> tuple[dict[str, Any], str | None, bool]:
         allowed_keys = {
             "enabled",
@@ -337,6 +484,7 @@ class ProviderSettingsStore:
             "model",
             "api_key_env",
             "timeout_seconds",
+            "session_id",
             "api_key",
             "clear_api_key",
         }
@@ -373,14 +521,22 @@ class ProviderSettingsStore:
             endpoint = new_preset["endpoint"]
         else:
             endpoint = current.get("endpoint")
+        if kind == "generation" and isinstance(endpoint, str):
+            endpoint = _normalize_generation_endpoint(profile, endpoint)
 
+        old_default_model = (
+            _generation_default_model(old_profile) if kind == "generation" else old_preset.get("model")
+        )
+        new_default_model = (
+            _generation_default_model(profile) if kind == "generation" else new_preset.get("model")
+        )
         if "model" in patch:
             raw_model = patch["model"]
             if not isinstance(raw_model, str) or not raw_model.strip():
                 raise ProviderSettingsError("model must be a non-empty string")
             model = raw_model.strip()
-        elif profile != old_profile and kind == "decision" and current.get("model") == old_preset.get("model"):
-            model = new_preset["model"]
+        elif profile != old_profile and current.get("model") == old_default_model and new_default_model:
+            model = new_default_model
         else:
             model = current["model"]
 
@@ -403,6 +559,11 @@ class ProviderSettingsStore:
         ):
             raise ProviderSettingsError(f"timeout_seconds must be between 5 and {int(max_timeout)}")
 
+        if "session_id" in patch:
+            session_id = _normalize_session_id(patch["session_id"])
+        else:
+            session_id = _normalize_session_id(current.get("session_id"))
+
         clear_key = patch.get("clear_api_key", False)
         if not isinstance(clear_key, bool):
             raise ProviderSettingsError("clear_api_key must be a boolean")
@@ -417,14 +578,15 @@ class ProviderSettingsStore:
                 new_api_key = stripped_key
 
         protected = current.get("protected_api_key")
-        if clear_key:
-            protected = None
-        elif new_api_key is not None:
-            if self._protector is not None:
-                encrypted = self._protector(new_api_key.encode("utf-8"), False)
-                protected = base64.b64encode(encrypted).decode("ascii")
-            else:
+        if allow_persist_encrypt:
+            if clear_key:
                 protected = None
+            elif new_api_key is not None:
+                if self._protector is not None:
+                    encrypted = self._protector(new_api_key.encode("utf-8"), False)
+                    protected = base64.b64encode(encrypted).decode("ascii")
+                else:
+                    protected = None
 
         next_cfg = {
             "enabled": enabled,
@@ -433,6 +595,7 @@ class ProviderSettingsStore:
             "model": model,
             "api_key_env": api_key_env,
             "timeout_seconds": float(timeout),
+            "session_id": session_id,
             "protected_api_key": protected,
         }
 
@@ -443,6 +606,39 @@ class ProviderSettingsStore:
             self._validate_section(kind, next_cfg, validation_key)
 
         return next_cfg, new_api_key, clear_key
+
+    def _effective_config_and_key(
+        self,
+        kind: str,
+        draft: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        if kind not in ("generation", "decision"):
+            raise ProviderSettingsError("kind must be 'generation' or 'decision'")
+        with self._lock:
+            self._ensure_loaded()
+            current = dict(self._generation if kind == "generation" else self._decision)
+            if draft is not None:
+                if not isinstance(draft, Mapping):
+                    raise ProviderSettingsError("config must be a mapping")
+                merged, new_key, clear_key = self._merge_section(
+                    kind,
+                    current,
+                    draft,
+                    allow_persist_encrypt=False,
+                )
+            else:
+                merged = current
+                new_key, clear_key = None, False
+
+            if new_key is not None:
+                resolved_key = new_key
+            elif clear_key:
+                env_name = str(merged.get("api_key_env") or "")
+                env_val = self._env.get(env_name) if env_name else None
+                resolved_key = env_val.strip() if isinstance(env_val, str) and env_val.strip() else None
+            else:
+                resolved_key, _src, _err = self._resolve_key(kind, current)
+            return merged, resolved_key
 
     def update(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Validate and update generation and/or decision provider configuration."""
@@ -488,6 +684,197 @@ class ProviderSettingsStore:
             self._write_locked()
             return self.public_status()
 
+    def fetch_models(
+        self,
+        kind: str,
+        draft: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Query an OpenAI-compatible ``/models`` endpoint without persisting secrets."""
+        cfg, resolved_key = self._effective_config_and_key(kind, draft)
+        endpoint = cfg.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise ProviderSettingsError(f"endpoint is required for profile: {cfg.get('profile')}")
+        normalized_ep, host = _validate_endpoint(endpoint, ProviderSettingsError, label=kind)
+        if not resolved_key and not _is_local_http(normalized_ep):
+            raise ProviderSettingsError("请先填写 API Key 或配置环境变量，再拉取模型列表")
+
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": "ChatLens/1.0",
+        }
+        if resolved_key:
+            headers["Authorization"] = f"Bearer {resolved_key}"
+        session_id = self._effective_session_id(cfg)
+        if session_id is not None:
+            headers["x-opencode-session"] = session_id
+
+        timeout = min(float(cfg.get("timeout_seconds", 60.0)), 15.0)
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        candidates = _models_urls(normalized_ep)
+        raw: bytes | None = None
+        selected_url = candidates[0]
+        last_http_error: int | None = None
+
+        for idx, candidate_url in enumerate(candidates):
+            selected_url = candidate_url
+            request = urllib.request.Request(candidate_url, headers=headers, method="GET")
+            try:
+                with opener.open(request, timeout=timeout) as response:
+                    raw = response.read(_MAX_MODELS_RESPONSE_BYTES + 1)
+                break
+            except urllib.error.HTTPError as error:
+                last_http_error = int(error.code)
+                if error.code == 404 and idx + 1 < len(candidates):
+                    continue
+                raise ProviderSettingsError(
+                    _http_error_hint(kind, str(cfg.get("profile") or ""), int(error.code))
+                ) from error
+            except TimeoutError as error:
+                raise ProviderSettingsError("拉取模型列表超时") from error
+            except (urllib.error.URLError, OSError) as error:
+                raise ProviderSettingsError("无法连接模型列表接口") from error
+
+        if raw is None:
+            status_code = last_http_error or 404
+            raise ProviderSettingsError(
+                _http_error_hint(kind, str(cfg.get("profile") or ""), status_code)
+            )
+        if len(raw) > _MAX_MODELS_RESPONSE_BYTES:
+            raise ProviderSettingsError("模型列表响应体积超出限制")
+
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ProviderSettingsError("模型列表返回不是有效的 JSON") from error
+
+        items: Any = None
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, Mapping):
+            items = payload.get("data")
+            if items is None:
+                items = payload.get("models")
+        if not isinstance(items, list):
+            raise ProviderSettingsError("模型列表响应缺少 data/models 数组")
+
+        models: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            model_id: Any = None
+            if isinstance(item, str):
+                model_id = item
+            elif isinstance(item, Mapping):
+                model_id = item.get("id") or item.get("name")
+            if isinstance(model_id, str):
+                cleaned_id = model_id.strip()
+                if cleaned_id and cleaned_id not in seen and len(models) < _MAX_MODELS_COUNT:
+                    seen.add(cleaned_id)
+                    models.append(cleaned_id)
+        models.sort()
+        return {
+            "models": models,
+            "endpoint_host": host,
+            "models_url": selected_url,
+        }
+
+    def test_provider(
+        self,
+        kind: str,
+        draft: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a tiny, synthetic connectivity probe using saved or unsaved settings."""
+        cfg, resolved_key = self._effective_config_and_key(kind, draft)
+        profile = str(cfg.get("profile") or "")
+        endpoint = cfg.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise ProviderSettingsError(f"endpoint is required for profile: {profile}")
+        normalized_ep, host = _validate_endpoint(endpoint, ProviderSettingsError, label=kind)
+
+        require_key = kind == "decision" or not _is_local_http(normalized_ep)
+        if require_key and not resolved_key:
+            raise ProviderSettingsError("请先填写 API Key 或配置环境变量，再测试连接")
+
+        session_id = self._effective_session_id(cfg)
+        timeout = min(float(cfg.get("timeout_seconds", 60.0)), 20.0)
+        started = time.monotonic()
+
+        if kind == "generation":
+            try:
+                provider = create_generation_provider(
+                    profile,
+                    model=str(cfg["model"]),
+                    endpoint=normalized_ep,
+                    api_key=resolved_key,
+                    api_key_env=str(cfg["api_key_env"]),
+                    timeout=timeout,
+                    enabled=True,
+                    session_id=session_id,
+                    max_retries=0,
+                )
+                probe = provider.generate(GenerationRequest(
+                    messages=(
+                        GenerationMessage("system", "Return compact JSON only."),
+                        GenerationMessage("user", 'Reply with {"ok": true}.'),
+                    ),
+                    response_schema={
+                        "type": "object",
+                        "required": ["ok"],
+                        "additionalProperties": False,
+                        "properties": {"ok": {"type": "boolean"}},
+                    },
+                    max_output_tokens=24,
+                    temperature=0.0,
+                ))
+            except GenerationHTTPError as error:
+                raise ProviderSettingsError(_http_error_hint(kind, profile, error.status)) from error
+            except GenerationError as error:
+                raise ProviderSettingsError(str(error)) from error
+            latency_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+            return {
+                "ok": True,
+                "kind": kind,
+                "endpoint_host": host,
+                "model_id": probe.model_id,
+                "latency_ms": latency_ms,
+                "used_session_header": session_id is not None,
+            }
+
+        try:
+            jev = create_jev_provider(
+                profile,
+                model=str(cfg["model"]),
+                endpoint=normalized_ep,
+                api_key=resolved_key,
+                api_key_env=str(cfg["api_key_env"]),
+                timeout=timeout,
+                enabled=True,
+                session_id=session_id,
+                max_retries=0,
+            )
+            probe = jev.evaluate(
+                DecisionCandidate(
+                    candidate_id="probe",
+                    older_text="Meeting starts at 3pm.",
+                    newer_text="Meeting starts at 3pm.",
+                ),
+                (DecisionQuestion.equivalent_claims,),
+                timeout=timeout,
+            )
+        except DecisionHTTPError as error:
+            raise ProviderSettingsError(_http_error_hint(kind, profile, error.status)) from error
+        except DecisionError as error:
+            raise ProviderSettingsError(str(error)) from error
+
+        latency_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+        return {
+            "ok": True,
+            "kind": kind,
+            "endpoint_host": host,
+            "model_id": probe.model_id,
+            "latency_ms": latency_ms,
+            "used_session_header": session_id is not None,
+        }
+
     def _section_status(self, kind: str, cfg: Mapping[str, Any]) -> dict[str, Any]:
         resolved_key, key_source, key_error = self._resolve_key(kind, cfg)
         endpoint = cfg.get("endpoint")
@@ -521,6 +908,7 @@ class ProviderSettingsStore:
             "model": cfg.get("model"),
             "api_key_env": env_name,
             "timeout_seconds": float(cfg.get("timeout_seconds", 60.0)),
+            "session_id": cfg.get("session_id"),
             "has_saved_key": has_saved,
             "has_session_key": has_session,
             "has_env_key": has_env,
@@ -569,6 +957,7 @@ class ProviderSettingsStore:
                     api_key_env=self._decision["api_key_env"],
                     timeout=self._decision["timeout_seconds"],
                     enabled=True,
+                    session_id=self._effective_session_id(self._decision),
                     max_retries=2,
                 )
 
@@ -583,6 +972,7 @@ class ProviderSettingsStore:
                     api_key_env=self._generation["api_key_env"],
                     timeout=self._generation["timeout_seconds"],
                     enabled=True,
+                    session_id=self._effective_session_id(self._generation),
                     max_retries=2,
                 )
 

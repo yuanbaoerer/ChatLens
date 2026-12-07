@@ -435,6 +435,18 @@ class AnalyticsBridge:
                 raise WorkflowError(str(error)) from error
             self._close_workflow()
             return status
+        if action in ("chatlens_providers_models", "chatlens_providers_test"):
+            values = self._payload(payload)
+            kind = values.get("kind")
+            if not isinstance(kind, str):
+                raise WorkflowError("kind must be 'generation' or 'decision'")
+            config = values.get("config")
+            try:
+                if action == "chatlens_providers_models":
+                    return store.fetch_models(kind, config)
+                return store.test_provider(kind, config)
+            except ProviderSettingsError as error:
+                raise WorkflowError(str(error)) from error
         raise WorkflowError("unsupported action")
 
     def _ensure_workflow(self) -> None:

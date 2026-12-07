@@ -1,12 +1,18 @@
 import {useEffect,useId,useState} from 'react'
-import {KeyRound,Loader,Sparkles,Trash2} from 'lucide-react'
+import {CheckCircle2,KeyRound,Loader,RefreshCw,Sparkles,Trash2,Zap} from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {PillDropdown} from '@/components/ui/pill-dropdown'
 import {Switch} from '@/components/ui/switch'
 import {toast} from '@/components/ui/toast'
-import type {ChatlensProviderPreset,ChatlensProviderSectionStatus,ChatlensProvidersStatus} from '@/types/chatlens'
+import type {
+  ChatlensProviderModelsResult,
+  ChatlensProviderPreset,
+  ChatlensProviderSectionStatus,
+  ChatlensProviderTestResult,
+  ChatlensProvidersStatus,
+} from '@/types/chatlens'
 import {call} from './native'
 
 interface SectionDraft{
@@ -16,6 +22,7 @@ interface SectionDraft{
   model:string
   api_key_env:string
   timeout_seconds:string
+  session_id:string
   api_key:string
   clear_api_key:boolean
 }
@@ -28,8 +35,23 @@ function toDraft(status:ChatlensProviderSectionStatus):SectionDraft{
     model:status.model||'',
     api_key_env:status.api_key_env||'',
     timeout_seconds:String(status.timeout_seconds||60),
+    session_id:status.session_id||'',
     api_key:'',
     clear_api_key:false,
+  }
+}
+
+function buildSectionPatch(draft:SectionDraft,timeout:number){
+  return {
+    enabled:draft.enabled,
+    profile:draft.profile,
+    endpoint:draft.endpoint.trim()||null,
+    model:draft.model.trim(),
+    api_key_env:draft.api_key_env.trim(),
+    timeout_seconds:timeout,
+    session_id:draft.session_id.trim()||null,
+    clear_api_key:draft.clear_api_key,
+    ...(draft.api_key.trim()?{api_key:draft.api_key.trim()}:{}),
   }
 }
 
@@ -44,8 +66,9 @@ function keyBadge(section:ChatlensProviderSectionStatus,persistenceMode:'dpapi'|
 }
 
 function ProviderCard({
-  title,subtitle,draft,status,presets,persistenceMode,onChange,onClearKey,
+  kind,title,subtitle,draft,status,presets,persistenceMode,onChange,onClearKey,
 }:{
+  kind:'generation'|'decision'
   title:string
   subtitle:string
   draft:SectionDraft
@@ -58,6 +81,24 @@ function ProviderCard({
   const baseId=useId()
   const badge=keyBadge(status,persistenceMode)
   const selectedPreset=presets.find(item=>item.id===draft.profile)
+  const [fetchedModels,setFetchedModels]=useState<string[]>([])
+  const [probing,setProbing]=useState<'models'|'test'|null>(null)
+  const [probeNotice,setProbeNotice]=useState('')
+  const [probeError,setProbeError]=useState('')
+
+  const modelChoices=fetchedModels.length>0?fetchedModels:(selectedPreset?.suggested_models||[])
+  const isOpencode=draft.profile.startsWith('opencode-')
+  const maxTimeout=kind==='generation'?180:120
+  const defaultTimeout=kind==='generation'?60:30
+
+  const validatedTimeout=()=>{
+    const parsed=Number(draft.timeout_seconds||defaultTimeout)
+    if(!Number.isFinite(parsed)||parsed<5||parsed>maxTimeout){
+      throw new Error(`超时时间需在 5 到 ${maxTimeout} 秒之间`)
+    }
+    return parsed
+  }
+
   const handleProfile=(nextProfile:string)=>{
     const prevPreset=presets.find(item=>item.id===draft.profile)
     const targetPreset=presets.find(item=>item.id===nextProfile)
@@ -71,6 +112,9 @@ function ProviderCard({
     const nextEnv=(!draft.api_key_env||draft.api_key_env===(prevPreset?.api_key_env||''))
       ? targetPreset.api_key_env
       : draft.api_key_env
+    setFetchedModels([])
+    setProbeNotice('')
+    setProbeError('')
     onChange({
       ...draft,
       profile:nextProfile,
@@ -78,6 +122,52 @@ function ProviderCard({
       model:nextModel,
       api_key_env:nextEnv,
     })
+  }
+
+  const fetchModels=async()=>{
+    setProbeError('');setProbeNotice('');setProbing('models')
+    try{
+      const timeout=validatedTimeout()
+      const result:ChatlensProviderModelsResult=await call('chatlens_providers_models',{
+        kind,
+        config:buildSectionPatch(draft,timeout),
+      })
+      setFetchedModels(result.models||[])
+      if(!draft.model.trim()&&result.models?.length){
+        onChange({...draft,model:result.models[0]})
+      }
+      const msg=result.models?.length
+        ? `已从 ${result.endpoint_host} 拉取 ${result.models.length} 个模型，可在右侧快捷选择`
+        : `连接 ${result.endpoint_host} 成功，但未返回可用模型 ID`
+      setProbeNotice(msg)
+      toast.success('模型列表已更新',{description:msg})
+    }catch(reason){
+      const msg=(reason as Error).message
+      setProbeError(msg)
+      toast.error('拉取模型失败',{description:msg})
+    }finally{
+      setProbing(null)
+    }
+  }
+
+  const testConnection=async()=>{
+    setProbeError('');setProbeNotice('');setProbing('test')
+    try{
+      const timeout=validatedTimeout()
+      const result:ChatlensProviderTestResult=await call('chatlens_providers_test',{
+        kind,
+        config:buildSectionPatch(draft,timeout),
+      })
+      const msg=`连接正常 · 模型 ${result.model_id} · ${result.latency_ms} ms`
+      setProbeNotice(msg)
+      toast.success(`${title} 连接测试通过`,{description:msg})
+    }catch(reason){
+      const msg=(reason as Error).message
+      setProbeError(msg)
+      toast.error(`${title} 连接测试失败`,{description:msg})
+    }finally{
+      setProbing(null)
+    }
   }
 
   return <div className="rounded-2xl border border-border bg-muted/25 p-4 space-y-3">
@@ -112,28 +202,41 @@ function ProviderCard({
         />
       </div>
       <div className="space-y-1.5">
-        <label htmlFor={`${baseId}-model`} className="block text-muted-foreground">模型名称</label>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={`${baseId}-model`} className="block text-muted-foreground">模型名称</label>
+          {modelChoices.length>0&&<PillDropdown
+            frosted
+            align="end"
+            ariaLabel={fetchedModels.length>0?'已拉取模型':'推荐模型'}
+            value={modelChoices.includes(draft.model)?draft.model:''}
+            onChange={model=>{setProbeError('');onChange({...draft,model})}}
+            options={modelChoices.map(item=>({value:item,label:item}))}
+          />}
+        </div>
         <Input
           id={`${baseId}-model`}
           className="h-9 rounded-xl bg-card text-[13px]"
           value={draft.model}
           placeholder={selectedPreset?.default_model||''}
-          onChange={event=>onChange({...draft,model:event.target.value})}
+          onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,model:event.target.value})}}
         />
       </div>
     </div>
 
     <div className="space-y-1.5 text-xs">
       <label htmlFor={`${baseId}-endpoint`} className="block text-muted-foreground">
-        Endpoint 地址{selectedPreset?.requires_endpoint?'（必填；本地支持 http://localhost，远端须 https://）':'（预设地址，可自定义）'}
+        Endpoint 地址{selectedPreset?.requires_endpoint?'（必填；本地支持 http://localhost，远端须 https://）':'（预设地址，支持仅填基础前缀自动补全）'}
       </label>
       <Input
         id={`${baseId}-endpoint`}
         className="h-9 rounded-xl bg-card text-[13px]"
         value={draft.endpoint}
         placeholder={selectedPreset?.endpoint||'https://api.example.com/v1/chat/completions'}
-        onChange={event=>onChange({...draft,endpoint:event.target.value})}
+        onChange={event=>{setFetchedModels([]);setProbeNotice('');setProbeError('');onChange({...draft,endpoint:event.target.value})}}
       />
+      {kind==='generation'&&draft.profile==='opencode-go'&&<p className="text-[11px] text-muted-foreground leading-relaxed">
+        OpenCode Go 常用模型如 glm-5、kimi-k2.5、minimax-m2.5、qwen3.5-plus；若网关提示 404，可改用 https://opencode.ai/zen/go/v1/chat/completions 或先点下方「拉取模型」核对清单。
+      </p>}
     </div>
 
     <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_140px] gap-3 text-xs">
@@ -158,7 +261,7 @@ function ProviderCard({
                   ? '已设置，输入新密钥可覆盖'
                   : '留空则读取环境变量'
             }
-            onChange={event=>onChange({...draft,api_key:event.target.value,clear_api_key:false})}
+            onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,api_key:event.target.value,clear_api_key:false})}}
           />
           {(status.has_saved_key||status.has_session_key)&&!draft.clear_api_key&&(
             <Button
@@ -187,6 +290,48 @@ function ProviderCard({
       </div>
     </div>
 
+    {isOpencode&&<div className="space-y-1.5 text-xs">
+      <label htmlFor={`${baseId}-session`} className="block text-muted-foreground">
+        OpenCode Session ID（请求头 x-opencode-session，留空自动生成）
+      </label>
+      <Input
+        id={`${baseId}-session`}
+        className="h-9 rounded-xl bg-card text-[13px] font-mono"
+        value={draft.session_id}
+        placeholder="留空将在请求时自动附带 ses_chatlens_..."
+        onChange={event=>onChange({...draft,session_id:event.target.value})}
+      />
+    </div>}
+
+    <div className="flex flex-wrap items-center gap-2 pt-1">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="h-8 rounded-full text-xs"
+        disabled={probing!==null}
+        onClick={()=>void fetchModels()}
+      >
+        {probing==='models'?<Loader size={13}/>:<RefreshCw className="w-3.5 h-3.5"/>}
+        拉取模型
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="h-8 rounded-full text-xs"
+        disabled={probing!==null}
+        onClick={()=>void testConnection()}
+      >
+        {probing==='test'?<Loader size={13}/>:<Zap className="w-3.5 h-3.5"/>}
+        测试连接
+      </Button>
+    </div>
+
+    {probeNotice&&<p className="flex items-center gap-1.5 text-xs text-green-600 dark:text-green-400">
+      <CheckCircle2 className="w-3.5 h-3.5 shrink-0"/><span>{probeNotice}</span>
+    </p>}
+    {probeError&&<p className="text-xs text-red-600 dark:text-red-300">{probeError}</p>}
     {status.error&&<p className="text-xs text-red-600 dark:text-red-300">{status.error}</p>}
   </div>
 }
@@ -222,26 +367,8 @@ export function ProviderSettings({demo=false}:{demo?:boolean}){
     setBusy(true);setError('')
     try{
       const payload:Record<string,unknown>={
-        generation:{
-          enabled:gen.enabled,
-          profile:gen.profile,
-          endpoint:gen.endpoint.trim()||null,
-          model:gen.model.trim(),
-          api_key_env:gen.api_key_env.trim(),
-          timeout_seconds:genTimeout,
-          clear_api_key:gen.clear_api_key,
-          ...(gen.api_key.trim()?{api_key:gen.api_key.trim()}:{}),
-        },
-        decision:{
-          enabled:dec.enabled,
-          profile:dec.profile,
-          endpoint:dec.endpoint.trim()||null,
-          model:dec.model.trim(),
-          api_key_env:dec.api_key_env.trim(),
-          timeout_seconds:decTimeout,
-          clear_api_key:dec.clear_api_key,
-          ...(dec.api_key.trim()?{api_key:dec.api_key.trim()}:{}),
-        },
+        generation:buildSectionPatch(gen,genTimeout),
+        decision:buildSectionPatch(dec,decTimeout),
       }
       const next:ChatlensProvidersStatus=await call('chatlens_providers_set',payload)
       apply(next)
@@ -272,6 +399,7 @@ export function ProviderSettings({demo=false}:{demo?:boolean}){
     </p>
     {!status||!gen||!dec?<div className="flex items-center gap-2 text-xs text-muted-foreground py-2"><Loader size={14}/>正在读取模型配置…</div>:<div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <ProviderCard
+        kind="generation"
         title="LLM 总结与多风格打趣"
         subtitle="用于客观总结、热门话题归纳，以及多风格复读群友打趣。"
         draft={gen}
@@ -282,6 +410,7 @@ export function ProviderSettings({demo=false}:{demo?:boolean}){
         onClearKey={()=>setGen({...gen,api_key:'',clear_api_key:true})}
       />
       <ProviderCard
+        kind="decision"
         title="Jev 语义判重引擎"
         subtitle="基于局部向量检索候选，辨别同义复述、事件更新与前后矛盾。"
         draft={dec}

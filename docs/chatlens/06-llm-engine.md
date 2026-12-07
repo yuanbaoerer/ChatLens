@@ -49,7 +49,7 @@ Prompts versioned under analytics/prompts; separate facts and style. Example roa
 
 ## OpenCode Go / Zen generation preset and retries
 
-- `analytics.providers.generation` adds `create_generation_provider(profile=..., model=...)` and `GENERATION_PROVIDER_PROFILES` supporting `openai-compatible`, `opencode-go` (`https://opencode.ai/inference/go/v1/chat/completions`, `OPENCODE_API_KEY`), and `opencode-zen` (`https://opencode.ai/zen/v1/chat/completions`, `OPENCODE_API_KEY`).
+- `analytics.providers.generation` adds `create_generation_provider(profile=..., model=...)` and `GENERATION_PROVIDER_PROFILES` supporting `openai-compatible`, `opencode-go` (`https://opencode.ai/inference/go/openai/v1/chat/completions`, default model `glm-5`, `OPENCODE_API_KEY`), and `opencode-zen` (`https://opencode.ai/zen/v1/chat/completions`, default model `qwen3-coder`, `OPENCODE_API_KEY`).
 - `OpenAICompatibleGenerationProvider` supports `session_id` (`x-opencode-session`), validated `extra_headers` (cannot override reserved auth/host headers), `endpoint_host` for safe consent preview, and opt-in retries (`max_retries`, `retry_backoff`) on `429`/`529`/transient `5xx` with `Retry-After` and cooperative cancellation.
 
 ## CL-16 exact quotes and style regeneration

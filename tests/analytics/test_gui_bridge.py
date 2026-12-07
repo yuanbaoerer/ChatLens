@@ -368,6 +368,10 @@ class AnalyticsBridgeTests(unittest.TestCase):
         self.addCleanup(bridge.close)
         with self.assertRaisesRegex(WorkflowError, "演示归档"):
             bridge.dispatch("chatlens_providers_status")
+        with self.assertRaisesRegex(WorkflowError, "演示归档"):
+            bridge.dispatch("chatlens_providers_models", {"kind": "generation"})
+        with self.assertRaisesRegex(WorkflowError, "演示归档"):
+            bridge.dispatch("chatlens_providers_test", {"kind": "generation"})
         self.assertFalse(workspace.exists())
 
     def test_png_export_save_and_banter_cache_through_bridge(self):
@@ -411,10 +415,29 @@ class AnalyticsBridgeTests(unittest.TestCase):
             def log_message(self, format, *args):
                 return
 
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    encoded = json.dumps({"data": [{"id": "mock-banter"}, {"id": "glm-5"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 calls.append(body)
+                if body.get("response_format", {}).get("type") == "json_object" and body.get("max_tokens") == 24:
+                    content_obj: dict[str, object] = {"ok": True}
+                else:
+                    content_obj = {
+                        "banter": "火星救援快讯：本群暂无高频重复，请继续保持克制交流。",
+                    }
                 payload = {
                     "id": "chatcmpl-1",
                     "model": "mock-banter",
@@ -424,9 +447,7 @@ class AnalyticsBridgeTests(unittest.TestCase):
                             "finish_reason": "stop",
                             "message": {
                                 "role": "assistant",
-                                "content": json.dumps({
-                                    "banter": "火星救援快讯：本群暂无高频重复，请继续保持克制交流。",
-                                }, ensure_ascii=False),
+                                "content": json.dumps(content_obj, ensure_ascii=False),
                             },
                         }
                     ],
@@ -458,6 +479,13 @@ class AnalyticsBridgeTests(unittest.TestCase):
             },
         )
         self.assertEqual(status["available_ai_stages"], ["objective_roast", "topics"])
+
+        models_info = self.bridge.dispatch("chatlens_providers_models", {"kind": "generation"})
+        self.assertEqual(models_info["models"], ["glm-5", "mock-banter"])
+        test_info = self.bridge.dispatch("chatlens_providers_test", {"kind": "generation"})
+        self.assertTrue(test_info["ok"])
+        self.assertEqual(test_info["model_id"], "mock-banter")
+        calls.clear()
 
         first = self.bridge.dispatch(
             "chatlens_banter_generate",

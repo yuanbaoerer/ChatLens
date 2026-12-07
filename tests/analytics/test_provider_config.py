@@ -5,7 +5,9 @@ import json
 import os
 import stat
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from analytics.provider_config import ProviderSettingsError, ProviderSettingsStore
@@ -146,6 +148,191 @@ class ProviderSettingsStoreTests(unittest.TestCase):
             store.update({"generation": {"api_key_env": "123BAD ENV"}})
         with self.assertRaises(ProviderSettingsError):
             store.update({"unknown": {}})
+
+    def test_opencode_go_defaults_endpoint_normalization_and_session_header(self):
+        store = ProviderSettingsStore(self.workspace, env={"OPENCODE_API_KEY": "oc-env-key"})
+        initial = store.public_status()
+        presets = {item["id"]: item for item in initial["presets"]["generation"]}
+        self.assertEqual(presets["opencode-go"]["default_model"], "glm-5")
+        self.assertIn("glm-5", presets["opencode-go"]["suggested_models"])
+        self.assertIn("kimi-k2.5", presets["opencode-go"]["suggested_models"])
+
+        # Switching profile without supplying model picks the new profile's default model,
+        # and short base URLs normalize cleanly to /chat/completions.
+        status = store.update({
+            "generation": {
+                "enabled": True,
+                "profile": "opencode-go",
+                "endpoint": "https://opencode.ai/inference/go",
+            },
+            "decision": {
+                "enabled": True,
+                "profile": "opencode-go",
+            },
+        })
+        self.assertEqual(status["generation"]["model"], "glm-5")
+        self.assertEqual(
+            status["generation"]["endpoint"],
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        )
+        self.assertIsNone(status["generation"]["session_id"])
+
+        dec, gen = store.build_providers()
+        self.assertIsNotNone(dec)
+        self.assertIsNotNone(gen)
+        gen_headers = {k.lower(): v for k, v in gen._extra_headers}
+        dec_headers = {k.lower(): v for k, v in dec._extra_headers}
+        self.assertTrue(gen_headers.get("x-opencode-session", "").startswith("ses_chatlens_"))
+        self.assertTrue(dec_headers.get("x-opencode-session", "").startswith("ses_chatlens_"))
+
+        # Custom endpoint & session override work and normalize /v1.
+        updated = store.update({
+            "generation": {
+                "endpoint": "https://opencode.ai/zen/go/v1",
+                "session_id": "ses_custom_123",
+            },
+        })
+        self.assertEqual(
+            updated["generation"]["endpoint"],
+            "https://opencode.ai/zen/go/v1/chat/completions",
+        )
+        self.assertEqual(updated["generation"]["session_id"], "ses_custom_123")
+        _dec2, gen2 = store.build_providers()
+        self.assertEqual(dict(gen2._extra_headers).get("x-opencode-session"), "ses_custom_123")
+
+        with self.assertRaises(ProviderSettingsError):
+            store.update({"generation": {"session_id": "bad\nline"}})
+
+    def test_fetch_models_and_test_provider_with_fallback_and_secret_safety(self):
+        seen_requests: list[tuple[str, str, dict[str, str]]] = []
+        fail_generation_404 = [False]
+
+        class _Gateway(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                seen_requests.append(("GET", self.path, headers))
+                if self.path == "/inference/go/openai/v1/models":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/inference/go/v1/models":
+                    body = json.dumps({
+                        "data": [{"id": "kimi-k2.5"}, {"id": "glm-5"}, {"id": "glm-5"}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                seen_requests.append(("POST", self.path, headers))
+                if self.path == "/inference/go/openai/v1/chat/completions":
+                    if fail_generation_404[0]:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = json.dumps({
+                        "id": "chatcmpl-probe",
+                        "model": "glm-5",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": '{"ok": true}'},
+                        }],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+                    }).encode("utf-8")
+                elif self.path == "/zen/go/v1/systemone":
+                    body = json.dumps({
+                        "model": "jev-1.14",
+                        "answers": {"equivalent_claims": {"type": "noul", "noul": 0.92}},
+                        "usage": {"input_tokens": 8},
+                    }).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Gateway)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+
+        base = f"http://127.0.0.1:{server.server_port}"
+        draft_secret = "sk-unsaved-draft-secret-777"
+        store = ProviderSettingsStore(self.workspace, env={})
+
+        # Unsaved draft probes /models (falling back from /openai/v1/models to /v1/models)
+        # without persisting the draft secret.
+        models_res = store.fetch_models("generation", {
+            "enabled": False,
+            "profile": "opencode-go",
+            "endpoint": f"{base}/inference/go",
+            "model": "glm-5",
+            "api_key": draft_secret,
+        })
+        self.assertEqual(models_res["models"], ["glm-5", "kimi-k2.5"])
+        self.assertTrue(models_res["models_url"].endswith("/inference/go/v1/models"))
+        self.assertFalse((self.workspace / "providers.json").exists())
+        get_reqs = [item for item in seen_requests if item[0] == "GET"]
+        self.assertEqual([item[1] for item in get_reqs], [
+            "/inference/go/openai/v1/models",
+            "/inference/go/v1/models",
+        ])
+        self.assertEqual(get_reqs[-1][2]["authorization"], f"Bearer {draft_secret}")
+        self.assertTrue(get_reqs[-1][2]["x-opencode-session"].startswith("ses_chatlens_"))
+
+        gen_probe = store.test_provider("generation", {
+            "profile": "opencode-go",
+            "endpoint": f"{base}/inference/go/openai/v1/chat/completions",
+            "model": "glm-5",
+            "api_key": draft_secret,
+            "session_id": "ses_probe_9",
+        })
+        self.assertTrue(gen_probe["ok"])
+        self.assertEqual(gen_probe["model_id"], "glm-5")
+        self.assertTrue(gen_probe["used_session_header"])
+        self.assertGreaterEqual(gen_probe["latency_ms"], 1)
+        self.assertEqual(seen_requests[-1][2]["x-opencode-session"], "ses_probe_9")
+
+        dec_probe = store.test_provider("decision", {
+            "profile": "opencode-go",
+            "endpoint": f"{base}/zen/go/v1/systemone",
+            "model": "jev-1.14",
+            "api_key": draft_secret,
+        })
+        self.assertTrue(dec_probe["ok"])
+        self.assertEqual(dec_probe["model_id"], "jev-1.14")
+
+        fail_generation_404[0] = True
+        with self.assertRaises(ProviderSettingsError) as ctx:
+            store.test_provider("generation", {
+                "profile": "opencode-go",
+                "endpoint": f"{base}/inference/go/openai/v1/chat/completions",
+                "model": "bad-model",
+                "api_key": draft_secret,
+            })
+        self.assertIn("404", str(ctx.exception))
+        self.assertIn("zen/go/v1/chat/completions", str(ctx.exception))
+        self.assertNotIn(draft_secret, str(ctx.exception))
 
 
 if __name__ == "__main__":

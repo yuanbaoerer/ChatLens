@@ -28,7 +28,7 @@ from analytics.providers.schema import SchemaValidationError, validate_json_sche
 DEFAULT_API_KEY_ENV = "CHATLENS_GENERATION_API_KEY"
 DEFAULT_MAX_RESPONSE_BYTES = 4_000_000
 DEFAULT_MAX_REQUEST_BYTES = 1_000_000
-OPENCODE_GO_GENERATION_ENDPOINT = "https://opencode.ai/inference/go/v1/chat/completions"
+OPENCODE_GO_GENERATION_ENDPOINT = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 OPENCODE_ZEN_GENERATION_ENDPOINT = "https://opencode.ai/zen/v1/chat/completions"
 OPENCODE_API_KEY_ENV = "OPENCODE_API_KEY"
 GENERATION_PROVIDER_PROFILES = MappingProxyType({
