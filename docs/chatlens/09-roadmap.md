@@ -2,7 +2,7 @@
 
 Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logical task IDs, not assumed GitHub issue numbers.
 
-## Current progress snapshot (2026-12-07)
+## Current progress snapshot (2026-12-08)
 
 Implementation extends Moect `1.4.0` (`sync/upstream-1.4.0`, `7fe8b00`) with CL-00..CL-19 analytics, desktop Jev/LLM provider wiring, `chatrecord` deduplication, repeater ranking + banter, PNG summary poster export, and `fix/opencode-go-provider-ux` (OpenCode Go endpoint normalization, per-profile defaults, `x-opencode-session`, `/models` discovery, and connection probe UX).
 
@@ -18,6 +18,7 @@ Implementation extends Moect `1.4.0` (`sync/upstream-1.4.0`, `7fe8b00`) with CL-
 | CL-19 AI wiring, `chatrecord` dedup, repeaters/banter, PNG poster & Moect UI | **Merged into `main`** (`feat/chatlens-ai-banter-poster`) | 363 Analytics tests (1 skipped on Linux/WSL); 8 Moect tests; `tsc --noEmit` & Vite build |
 | Upstream Moect `1.4.0` sync (`sync/upstream-1.4.0`) | **Merged into local `main`** (`7fe8b00`) | Fork identity & `_chatlens` bridge preserved; Windows version/publisher/acceptance checks & `tsc --noEmit` |
 | OpenCode Go defaults, session header, `/models` & probe UI (`fix/opencode-go-provider-ux`) | **Verified & merging into local `main`** | **365 Analytics tests** (1 Windows-host skip); **8 WSL-compatible Moect tests**; `tsc --noEmit` & Vite build |
+| Group activity sort, member focus, OpenCode catalog filtering (`64cf4b9`) | **Merged into local `main`** | **373 Analytics tests** (7 Windows-host skips, Windows 3.11 venv); `tsc --noEmit` & Vite build; member focus included in JSON/HTML export |
 | Native Windows manual acceptance | **Pending** | [windows-acceptance.md](windows-acceptance.md) |
 | Authorized holdout and live provider evaluation | **Pending** | [08-evaluation.md](08-evaluation.md) |
 

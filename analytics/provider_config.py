@@ -365,7 +365,7 @@ def _http_error_hint(kind: str, profile: str, status: int) -> str:
             if kind == "generation":
                 return (
                     "接口或模型未找到（HTTP 404）：请先点击「拉取模型」核对当前套餐支持的 chat-completions 兼容模型 ID，"
-                    "或尝试将 Endpoint 切换为 https://opencode.ai/zen/go/v1/chat/completions。"
+                    "或核对 Endpoint 为 https://opencode.ai/inference/go/openai/v1/chat/completions。"
                 )
             return (
                 "接口或模型未找到（HTTP 404）：请先点击「拉取模型」核对当前支持的 Jev 模型 ID（如 jev-1.14），"
@@ -871,12 +871,19 @@ class ProviderSettingsStore:
         models.sort()
         total_catalog_count = len(seen_all)
         filtered_out_count = max(0, total_catalog_count - len(seen_compatible))
+        filter_fallback = False
+        if total_catalog_count > 0 and not models:
+            # Unknown catalog shape: keep every advertised model visible instead of
+            # silently presenting an empty list the user cannot pick from.
+            models = sorted(seen_all)[:_MAX_MODELS_COUNT]
+            filter_fallback = True
         return {
             "models": models,
             "endpoint_host": host,
             "models_url": selected_url,
             "total_catalog_count": total_catalog_count,
             "filtered_out_count": filtered_out_count,
+            "filter_fallback": filter_fallback,
         }
 
     def test_provider(

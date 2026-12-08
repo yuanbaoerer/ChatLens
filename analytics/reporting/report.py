@@ -621,9 +621,15 @@ class ReportComposer:
         disabled_ai_stages: Sequence[str] = (),
         generated_at: str | None = None,
         focus_senders: Sequence[str] = (),
+        extra_limitations: Sequence[str] = (),
     ) -> AnalysisReport:
         if not isinstance(record, RunRecord):
             raise TypeError("record must be a RunRecord")
+        if isinstance(extra_limitations, (str, bytes)) or not isinstance(extra_limitations, Sequence):
+            raise TypeError("extra_limitations must be a sequence of strings")
+        for item in extra_limitations:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("extra_limitations must contain non-empty strings")
         if snapshot is not None:
             if not isinstance(snapshot, Snapshot):
                 raise TypeError("snapshot must be a Snapshot or None")
@@ -1106,6 +1112,7 @@ class ReportComposer:
                 limitations.append(f"{key}_{sec.status}:{sec.error_type or sec.reason or 'unavailable'}")
         if review_clusters:
             limitations.append(f"semantic_clusters_requiring_review:{len(review_clusters)}")
+        limitations.extend(item.strip() for item in extra_limitations)
         limitations.append("pseudonymization_is_not_anonymization_review_before_sharing")
 
         for stage in record.stages:

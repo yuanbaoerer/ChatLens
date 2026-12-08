@@ -501,6 +501,99 @@ def export_report_html(
     if not repeater_rows:
         repeater_rows.append('<tr><td colspan="9">No repeated senders recorded.</td></tr>')
 
+    focus_section = ""
+    focus = payload.get("member_focus")
+    if isinstance(focus, dict) and focus.get("selected_senders"):
+        focus_summary = focus.get("summary") if isinstance(focus.get("summary"), dict) else {}
+        focus_members = [
+            item for item in focus.get("members", ()) if isinstance(item, dict)
+        ]
+        focus_member_rows = []
+        for item in focus_members[:20]:
+            kinds = item.get("by_kind") if isinstance(item.get("by_kind"), dict) else {}
+            kind_text = ", ".join(f"{key}={value}" for key, value in kinds.items() if value)
+            focus_member_rows.append(
+                "<tr>"
+                f"<td><code>{_esc(item.get('sender_pseudonym'))}</code></td>"
+                f"<td>{_esc(item.get('total_messages'))}</td>"
+                f"<td>{_esc(item.get('analyzed_messages'))}</td>"
+                f"<td><strong>{_esc(item.get('group_repeat_count'))}</strong></td>"
+                f"<td>{_esc(_pct(item.get('group_duplicate_rate')))}</td>"
+                f"<td>{_esc(item.get('self_repeat_count'))}</td>"
+                f"<td>{_esc(item.get('with_selected_repeat_count'))}</td>"
+                f"<td>{_esc(item.get('against_others_repeat_count'))}</td>"
+                f"<td>{_esc(kind_text)}</td>"
+                "</tr>"
+            )
+        if not focus_member_rows:
+            focus_member_rows.append('<tr><td colspan="9">No focused members recorded.</td></tr>')
+
+        focus_pair_rows = []
+        for pair in focus.get("pairwise_overlap", ())[:30]:
+            if not isinstance(pair, dict):
+                continue
+            kinds = pair.get("by_kind") if isinstance(pair.get("by_kind"), dict) else {}
+            kind_text = ", ".join(f"{key}={value}" for key, value in kinds.items() if value)
+            focus_pair_rows.append(
+                "<tr>"
+                f"<td><code>{_esc(pair.get('left_sender'))}</code></td>"
+                f"<td><code>{_esc(pair.get('right_sender'))}</code></td>"
+                f"<td>{_esc(pair.get('shared_clusters'))}</td>"
+                f"<td>{_esc(pair.get('shared_occurrences'))}</td>"
+                f"<td>{_esc(kind_text)}</td>"
+                "</tr>"
+            )
+
+        focus_cluster_rows = []
+        for cluster in focus.get("clusters", ())[:20]:
+            if not isinstance(cluster, dict):
+                continue
+            scope_label = "within selected" if cluster.get("scope") == "within_selected" else "repeats group"
+            senders = cluster.get("selected_senders")
+            sender_text = ", ".join(str(item) for item in senders) if isinstance(senders, list) else ""
+            focus_cluster_rows.append(
+                "<tr>"
+                f"<td>{_esc(cluster.get('kind'))}</td>"
+                f"<td>{_esc(scope_label)}</td>"
+                f"<td>{_esc(cluster.get('selected_occurrence_count'))} / {_esc(cluster.get('occurrence_count'))}</td>"
+                f"<td><code>{_esc(sender_text)}</code></td>"
+                f"<td>{_esc(cluster.get('extra_label') or '')}</td>"
+                "</tr>"
+            )
+
+        pairwise_html = ""
+        if focus_pair_rows:
+            pairwise_html = (
+                "<h3>Pairwise Overlap</h3>"
+                "<table><thead><tr><th>Member A</th><th>Member B</th><th>Shared Clusters</th>"
+                "<th>Shared Occurrences</th><th>Kinds</th></tr></thead>"
+                f"<tbody>{''.join(focus_pair_rows)}</tbody></table>"
+            )
+        clusters_html = ""
+        if focus_cluster_rows:
+            clusters_html = (
+                "<h3>Related Duplicate Clusters</h3>"
+                "<table><thead><tr><th>Kind</th><th>Scope</th><th>Selected / Total</th>"
+                "<th>Selected Senders</th><th>Label</th></tr></thead>"
+                f"<tbody>{''.join(focus_cluster_rows)}</tbody></table>"
+            )
+        focus_section = (
+            '<section class="card">'
+            "<h2>Member Focus (Group Context)</h2>"
+            f"<p>Selected members: <strong>{_esc(focus_summary.get('selected_member_count'))}</strong> | "
+            f"Analyzed messages: <strong>{_esc(focus_summary.get('selected_analyzed_messages'))}</strong> | "
+            f"Group duplicate rate: <strong>{_esc(_pct(focus_summary.get('group_duplicate_rate')))}</strong> | "
+            f"Repeats of others: <strong>{_esc(focus_summary.get('repeated_others_messages'))}</strong> | "
+            f"Repeats within selection: <strong>{_esc(focus_summary.get('repeated_within_selected_messages'))}</strong> | "
+            f"Internal duplicate rate: <strong>{_esc(_pct(focus_summary.get('internal_duplicate_rate')))}</strong></p>"
+            "<table><thead><tr><th>Member</th><th>Total</th><th>Analyzed</th><th>Group Repeats</th>"
+            "<th>Repeat Rate</th><th>Self</th><th>With Selected</th><th>Others</th><th>Kinds</th></tr></thead>"
+            f"<tbody>{''.join(focus_member_rows)}</tbody></table>"
+            f"{pairwise_html}"
+            f"{clusters_html}"
+            "</section>"
+        )
+
     update_rows = []
     for edge in payload.get("semantic_updates", ())[:30]:
         update_rows.append(
@@ -689,6 +782,7 @@ def export_report_html(
         "<h2>Top Repeaters</h2>",
         f"<table><thead><tr><th>Rank</th><th>Member</th><th>Repeats</th><th>Media</th><th>Forward</th><th>Link</th><th>Text</th><th>Semantic</th><th>Short Phrases</th></tr></thead><tbody>{''.join(repeater_rows)}</tbody></table>",
         "</section>",
+        focus_section,
         '<section class="card">',
         "<h2>Activity Distribution</h2>",
         activity_html,

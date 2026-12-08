@@ -341,7 +341,7 @@ class ProviderSettingsStoreTests(unittest.TestCase):
                 "api_key": draft_secret,
             })
         self.assertIn("404", str(ctx.exception))
-        self.assertIn("zen/go/v1/chat/completions", str(ctx.exception))
+        self.assertIn("inference/go/openai/v1/chat/completions", str(ctx.exception))
         self.assertIn("拉取模型", str(ctx.exception))
         self.assertNotIn(draft_secret, str(ctx.exception))
 
@@ -387,6 +387,18 @@ class ProviderSettingsStoreTests(unittest.TestCase):
                         if self.path.startswith("/inference/")
                         else [{"id": "custom-model-a"}, {"id": "custom-model-b"}]
                     )
+                    body = json.dumps({"data": items}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/filtered/v1/models":
+                    items = [
+                        {"id": "gpt-6-luna", "api": {"responses": {}}},
+                        {"id": "claude-haiku-5-5", "api": {"messages": {}}},
+                    ]
                     body = json.dumps({"data": items}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -440,6 +452,17 @@ class ProviderSettingsStoreTests(unittest.TestCase):
         })
         self.assertEqual(generic_res["models"], ["custom-model-a", "custom-model-b"])
         self.assertEqual(generic_res["filtered_out_count"], 0)
+        self.assertFalse(generic_res["filter_fallback"])
+
+        # Unrecognized protocol fields fall back to the full catalog instead of an empty list.
+        fallback_res = store.fetch_models("generation", {
+            "profile": "openai-compatible",
+            "endpoint": f"{base}/filtered/v1/chat/completions",
+            "model": "gpt-6-luna",
+        })
+        self.assertEqual(fallback_res["models"], ["claude-haiku-5-5", "gpt-6-luna"])
+        self.assertEqual(fallback_res["total_catalog_count"], 2)
+        self.assertTrue(fallback_res["filter_fallback"])
 
         # Auth-protected endpoints without a key return an explicit API key hint instead of failing silently.
         with self.assertRaises(ProviderSettingsError) as auth_err:

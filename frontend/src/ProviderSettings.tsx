@@ -148,10 +148,15 @@ function ProviderCard({
       }
       const filteredOut=Number(result.filtered_out_count||0)
       const protocolName=kind==='generation'?'chat-completions':'systemone'
-      const filterNote=filteredOut>0?`（已过滤 ${filteredOut} 个非 ${protocolName} 模型）`:''
-      const msg=models.length>0
-        ? `已从 ${result.endpoint_host} 拉取 ${models.length} 个兼容模型${filterNote}，可在上方快捷搜索选择`
-        : `连接 ${result.endpoint_host} 成功，但未发现兼容 ${protocolName} 协议的可用模型`
+      let msg:string
+      if(result.filter_fallback&&models.length>0){
+        msg=`连接 ${result.endpoint_host} 成功，但未能识别模型协议字段，已显示全部 ${models.length} 个目录模型；请自行核对是否兼容 ${protocolName}`
+      }else{
+        const filterNote=filteredOut>0?`（已过滤 ${filteredOut} 个非 ${protocolName} 模型）`:''
+        msg=models.length>0
+          ? `已从 ${result.endpoint_host} 拉取 ${models.length} 个兼容模型${filterNote}，可在上方快捷搜索选择`
+          : `连接 ${result.endpoint_host} 成功，但未发现兼容 ${protocolName} 协议的可用模型`
+      }
       setProbeNotice(msg)
       toast.success('模型列表已更新',{description:msg})
     }catch(reason){

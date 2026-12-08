@@ -29,6 +29,7 @@ from analytics.models import (
 )
 from analytics.providers.decision import DecisionQuestion, MockDecisionProvider
 from analytics.providers.generation import MockGenerationProvider
+from analytics.reporting.member_focus import compute_member_focus
 from analytics.reporting.report import REPORT_VERSION, ReportComposer, lookup_evidence
 from analytics.snapshot import SnapshotBuilder
 from tests.analytics.analysis_fakes import SyntheticAnalyzer
@@ -561,6 +562,60 @@ class ReportComposerTests(unittest.TestCase):
         self.assertEqual(single_summary["repeated_within_selected_messages"], 1)
         self.assertEqual(single_summary["internal_duplicate_messages"], 1)
         self.assertEqual(single_report.member_focus["pairwise_overlap"], [])
+
+    def test_member_focus_reports_pairwise_limits(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-pairwise",
+            timezone_name="Asia/Shanghai",
+        )
+        senders = [f"u_member_{idx}" for idx in range(11)]
+        for idx, sender in enumerate(senders):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-pairwise",
+                message_id=f"p-{idx}",
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(seconds=idx),
+                kind="text",
+                text="same pairwise text",
+            ))
+        snapshot = builder.build()
+
+        skipped = compute_member_focus(
+            snapshot,
+            duplicate_clusters={},
+            short_phrase_clusters=(),
+            focus_senders=tuple(senders),
+            eligible_top_ids=set(),
+            analyzed_top_ids=set(),
+        )
+        self.assertTrue(skipped["summary"]["pairwise_skipped"])
+        self.assertFalse(skipped["summary"]["pairwise_truncated"])
+        self.assertEqual(skipped["pairwise_overlap"], [])
+
+        cluster = {
+            "cluster_id": "pairwise-cluster",
+            "representative_evidence_id": "p-0",
+            "member_evidence_ids": [f"p-{idx}" for idx in range(9)],
+            "occurrence_count": 9,
+            "unique_sender_count": 9,
+            "first_seen": None,
+            "last_seen": None,
+        }
+        truncated = compute_member_focus(
+            snapshot,
+            duplicate_clusters={"text": (cluster,)},
+            short_phrase_clusters=(),
+            focus_senders=tuple(senders[:9]),
+            eligible_top_ids=set(),
+            analyzed_top_ids=set(),
+        )
+        self.assertFalse(truncated["summary"]["pairwise_skipped"])
+        self.assertTrue(truncated["summary"]["pairwise_truncated"])
+        self.assertEqual(len(truncated["pairwise_overlap"]), 30)
 
 
 if __name__ == "__main__":

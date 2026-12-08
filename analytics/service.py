@@ -1214,11 +1214,14 @@ class WorkflowService:
             raise WorkflowRunNotFound("unknown analysis run")
         snapshot = self._resolve_snapshot(record, rebuild=False)
         focus_senders = self._read_focus_senders(run_id)
+        extra_limitations: list[str] = []
         if focus_senders and snapshot is None:
             try:
                 snapshot = self._resolve_snapshot(record, rebuild=True)
             except (WorkflowError, KeyError):
                 snapshot = None
+            if snapshot is None:
+                extra_limitations.append("member_focus_unavailable:snapshot_unavailable")
         group_name: str | None = None
         try:
             group = next((item for item in self.list_groups() if item.group_id == record.group_id), None)
@@ -1238,6 +1241,7 @@ class WorkflowService:
             group_name=group_name,
             disabled_ai_stages=disabled_ai,
             focus_senders=focus_senders,
+            extra_limitations=tuple(extra_limitations),
         )
         selected = self._read_quote_selection(run_id)
         if selected:

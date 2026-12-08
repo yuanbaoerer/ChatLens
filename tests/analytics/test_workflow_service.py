@@ -757,6 +757,33 @@ class WorkflowServiceTests(unittest.TestCase):
         )
         self.assertIsNone(cleared["member_focus"])
 
+    def test_member_focus_limitation_when_snapshot_rebuild_fails(self):
+        groups = [GroupInfo("synthetic-source", "synthetic-account", "g-focus", "Focus", 2)]
+        snap = make_snapshot("g-focus", missing=False)
+        workflow = WorkflowService(_FakeAdapter(groups, {"g-focus": snap}), self.analysis)
+        actions = WorkflowActions(workflow)
+        preview = actions.dispatch(
+            "chatlens_preview",
+            {"group_id": "g-focus", "options": {"consent": False, "focus_senders": ["u_a"]}},
+        )
+        run_id = actions.dispatch(
+            "chatlens_start",
+            {
+                "preview_id": preview["preview_id"],
+                "options": {"consent": True, "focus_senders": ["u_a"]},
+            },
+        )["run_id"]
+        self.analysis.wait(run_id, timeout=10)
+
+        class _BrokenAdapter(_FakeAdapter):
+            def build_snapshot(self, group_id, time_range=None):
+                raise WorkflowError("archive changed")
+
+        broken = WorkflowService(_BrokenAdapter(groups, {}), self.analysis)
+        report = broken.report(run_id)
+        self.assertIsNone(report.member_focus)
+        self.assertIn("member_focus_unavailable:snapshot_unavailable", report.limitations)
+
 
 if __name__ == "__main__":
     unittest.main()

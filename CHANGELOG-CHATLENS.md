@@ -4,6 +4,18 @@
 
 ---
 
+## 2026-12-08
+
+### 群活跃排序、成员重复度聚焦与 OpenCode 目录过滤（`64cf4b9`）
+- **群聊与成员发现**：群列表按微信最近活跃时间倒序并提供可搜索下拉；新增 `chatlens_group_members`，按时间范围返回本机成员昵称、消息数与稳定化名，供本机选择。
+- **指定成员重复度聚焦（全群对照）**：无需重跑分析即可选择最多 50 位成员，输出各自复读率、复读来源拆分（他人/内部/自复读）、队形短句、两两撞车重合与关联重复簇；报告与导出继续使用 `u_*` 化名，真实昵称仅用于本机界面。选中超过 10 位时省略两两重合、超过 30 组时截断，并在界面标注。
+- **导出与降级**：HTML 导出新增成员聚焦章节（JSON 原本已包含，PNG 保持摘要海报）；模型目录无法识别 `api`/`type` 协议字段时回退展示全部目录模型并提示，而不是返回空列表；成员聚焦所需的快照重建失败时在报告 `limitations` 中显式标注。
+- **OpenCode 配置**：OpenCode Go Jev 端点更新为 `https://opencode.ai/inference/go/systemone/v1/systemone`，404 提示同步为 generation 新端点；模型列表按 `chat-completions` / `systemone` 协议过滤。
+- **协作规则**：`AGENTS.md` 补充 Fork 分支策略与三层文件隔离。
+- 本地验证：Analytics 全量 unittest（Windows 3.11 venv）与前端 `tsc --noEmit`/Vite 构建通过；原生 Windows WebView2、真实微信与实时供应商联调仍待人工验收。
+
+---
+
 ## 2026-12-07
 
 ### 上游同步与 OpenCode Go 配置优化（`1f53a13`）

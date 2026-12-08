@@ -346,6 +346,17 @@ class ReportExportTests(unittest.TestCase):
         self.assertEqual(parsed["member_focus"]["pairwise_overlap"][0]["left_sender"], "member_#1")
         self.assertEqual(parsed["member_focus"]["pairwise_overlap"][0]["right_sender"], "member_#2")
 
+        exported_html = export_report_html(
+            report,
+            ExportOptions(redact=True, include_member_pseudonyms=False),
+        )
+        self.assertIn("Member Focus (Group Context)", exported_html)
+        self.assertIn("member_#1", exported_html)
+        self.assertIn("[链接]", exported_html)
+        self.assertNotIn("u_alice_secret", exported_html)
+        self.assertNotIn("u_bob_secret", exported_html)
+        self.assertNotIn("secret.example.org", exported_html)
+
 
 if __name__ == "__main__":
     unittest.main()

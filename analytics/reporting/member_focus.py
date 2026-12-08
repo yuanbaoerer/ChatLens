@@ -270,7 +270,7 @@ def compute_member_focus(
         key=lambda item: (-item["group_repeat_count"], -item["total_messages"], item["sender_pseudonym"])
     )
 
-    pairwise_list = sorted(
+    pairwise_all = sorted(
         pair_state.values(),
         key=lambda item: (
             -item["shared_clusters"],
@@ -278,7 +278,9 @@ def compute_member_focus(
             item["left_sender"],
             item["right_sender"],
         ),
-    )[:_MAX_PAIRWISE]
+    )
+    pairwise_truncated = len(pairwise_all) > _MAX_PAIRWISE
+    pairwise_list = pairwise_all[:_MAX_PAIRWISE]
 
     relevant_clusters.sort(
         key=lambda item: (
@@ -310,6 +312,8 @@ def compute_member_focus(
             "cross_member_shared_clusters": cross_member_shared_clusters,
             "short_phrase_repeats": len(overall_short_ids),
             "by_kind": overall_by_kind,
+            "pairwise_skipped": not track_pairwise,
+            "pairwise_truncated": pairwise_truncated,
         },
         "members": members_list,
         "pairwise_overlap": pairwise_list,

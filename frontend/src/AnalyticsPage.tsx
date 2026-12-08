@@ -540,8 +540,10 @@ function MemberFocusSection({
         </div>
       })}</div>
 
+      {focus.summary.pairwise_skipped&&<p className="text-xs text-muted-foreground">选中成员超过 10 位，暂不计算两两撞车重合。</p>}
       {focus.pairwise_overlap.length>0&&<div className="space-y-2">
         <h4 className="text-xs font-medium text-muted-foreground">选中成员两两撞车重合</h4>
+        {focus.summary.pairwise_truncated&&<p className="text-[11px] text-muted-foreground">仅显示前 30 组两两重合。</p>}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2">{focus.pairwise_overlap.map(pair=>{
           const pairBreakdown=kindLabels
             .map(([key,label])=>[label,pair.by_kind[key]||0] as const)
@@ -991,10 +993,10 @@ export function AnalyticsPage({
     if(scopeMode==='range'){
       startIso=toIso(range.start)
       endIso=toIso(range.end,true)
-      if(!startIso||!endIso)return
+      if(!startIso||!endIso){setMembers([]);setMembersBusy(false);return}
     }else{
       const period=periods.find(item=>item.key===periodKey)
-      if(!period)return
+      if(!period){setMembers([]);setMembersBusy(false);return}
       startIso=period.start
       endIso=period.end
     }

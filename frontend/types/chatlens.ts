@@ -287,6 +287,7 @@ export interface ChatlensProviderModelsResult{
   models_url:string
   total_catalog_count?:number
   filtered_out_count?:number
+  filter_fallback?:boolean
 }
 
 export interface ChatlensProviderTestResult{
@@ -324,6 +325,8 @@ export interface ChatlensMemberFocusSummary{
   cross_member_shared_clusters:number
   short_phrase_repeats:number
   by_kind:Record<string,number>
+  pairwise_skipped:boolean
+  pairwise_truncated:boolean
 }
 
 export interface ChatlensMemberFocusItem{
