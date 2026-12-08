@@ -1,5 +1,5 @@
 import {useEffect,useId,useState} from 'react'
-import {CheckCircle2,KeyRound,Loader,RefreshCw,Sparkles,Trash2,Zap} from 'lucide-react'
+import {AlertTriangle,CheckCircle2,KeyRound,Loader,RefreshCw,Sparkles,Trash2,Zap} from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
@@ -14,6 +14,7 @@ import type {
   ChatlensProvidersStatus,
 } from '@/types/chatlens'
 import {call} from './native'
+import {SearchableSelect} from './SearchableSelect'
 
 interface SectionDraft{
   enabled:boolean
@@ -82,8 +83,10 @@ function ProviderCard({
   const badge=keyBadge(status,persistenceMode)
   const selectedPreset=presets.find(item=>item.id===draft.profile)
   const [fetchedModels,setFetchedModels]=useState<string[]>([])
+  const [fetchedHost,setFetchedHost]=useState('')
   const [probing,setProbing]=useState<'models'|'test'|null>(null)
   const [probeNotice,setProbeNotice]=useState('')
+  const [modelMismatchWarning,setModelMismatchWarning]=useState('')
   const [probeError,setProbeError]=useState('')
 
   const modelChoices=fetchedModels.length>0?fetchedModels:(selectedPreset?.suggested_models||[])
@@ -113,7 +116,9 @@ function ProviderCard({
       ? targetPreset.api_key_env
       : draft.api_key_env
     setFetchedModels([])
+    setFetchedHost('')
     setProbeNotice('')
+    setModelMismatchWarning('')
     setProbeError('')
     onChange({
       ...draft,
@@ -125,20 +130,28 @@ function ProviderCard({
   }
 
   const fetchModels=async()=>{
-    setProbeError('');setProbeNotice('');setProbing('models')
+    setProbeError('');setProbeNotice('');setModelMismatchWarning('');setProbing('models')
     try{
       const timeout=validatedTimeout()
       const result:ChatlensProviderModelsResult=await call('chatlens_providers_models',{
         kind,
         config:buildSectionPatch(draft,timeout),
       })
-      setFetchedModels(result.models||[])
-      if(!draft.model.trim()&&result.models?.length){
-        onChange({...draft,model:result.models[0]})
+      const models=result.models||[]
+      setFetchedModels(models)
+      setFetchedHost(result.endpoint_host||'')
+      const currentModel=draft.model.trim()
+      if(!currentModel&&models.length>0){
+        onChange({...draft,model:models[0]})
+      }else if(models.length>0&&currentModel&&!models.includes(currentModel)){
+        setModelMismatchWarning(`当前填写的模型「${currentModel}」不在服务端兼容列表中，请从上方下拉重新选择或核对模型 ID`)
       }
-      const msg=result.models?.length
-        ? `已从 ${result.endpoint_host} 拉取 ${result.models.length} 个模型，可在右侧快捷选择`
-        : `连接 ${result.endpoint_host} 成功，但未返回可用模型 ID`
+      const filteredOut=Number(result.filtered_out_count||0)
+      const protocolName=kind==='generation'?'chat-completions':'systemone'
+      const filterNote=filteredOut>0?`（已过滤 ${filteredOut} 个非 ${protocolName} 模型）`:''
+      const msg=models.length>0
+        ? `已从 ${result.endpoint_host} 拉取 ${models.length} 个兼容模型${filterNote}，可在上方快捷搜索选择`
+        : `连接 ${result.endpoint_host} 成功，但未发现兼容 ${protocolName} 协议的可用模型`
       setProbeNotice(msg)
       toast.success('模型列表已更新',{description:msg})
     }catch(reason){
@@ -189,37 +202,57 @@ function ProviderCard({
       />
     </div>
 
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-      <div className="space-y-1.5">
-        <span className="block text-muted-foreground">接口预设</span>
-        <PillDropdown
-          frosted
-          align="start"
-          ariaLabel={`${title}预设`}
-          value={draft.profile}
-          onChange={handleProfile}
-          options={presets.map(item=>({value:item.id,label:item.label}))}
-        />
+    <div className="space-y-1.5 text-xs">
+      <span className="block text-muted-foreground">接口预设</span>
+      <PillDropdown
+        frosted
+        align="start"
+        ariaLabel={`${title}预设`}
+        value={draft.profile}
+        onChange={handleProfile}
+        options={presets.map(item=>({value:item.id,label:item.label}))}
+      />
+    </div>
+
+    <div className="space-y-1.5 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={`${baseId}-model`} className="text-muted-foreground whitespace-nowrap">模型名称</label>
+        <Badge variant={fetchedModels.length>0?'secondary':'outline'} className="text-[11px] shrink-0">
+          {fetchedModels.length>0?`实时目录 · ${fetchedModels.length} 个`:'离线预设'}
+        </Badge>
       </div>
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <label htmlFor={`${baseId}-model`} className="block text-muted-foreground">模型名称</label>
-          {modelChoices.length>0&&<PillDropdown
-            frosted
-            align="end"
-            ariaLabel={fetchedModels.length>0?'已拉取模型':'推荐模型'}
-            value={modelChoices.includes(draft.model)?draft.model:''}
-            onChange={model=>{setProbeError('');onChange({...draft,model})}}
-            options={modelChoices.map(item=>({value:item,label:item}))}
-          />}
-        </div>
+      <div className="flex items-center gap-2">
         <Input
           id={`${baseId}-model`}
-          className="h-9 rounded-xl bg-card text-[13px]"
+          className="h-9 flex-1 min-w-0 rounded-xl bg-card text-[13px] font-mono"
           value={draft.model}
           placeholder={selectedPreset?.default_model||''}
-          onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,model:event.target.value})}}
+          onChange={event=>{
+            const nextModel=event.target.value
+            setProbeError('');setProbeNotice('')
+            if(fetchedModels.length>0&&fetchedModels.includes(nextModel.trim())){
+              setModelMismatchWarning('')
+            }
+            onChange({...draft,model:nextModel})
+          }}
         />
+        {modelChoices.length>0&&<SearchableSelect
+          align="end"
+          ariaLabel={fetchedModels.length>0?'从已拉取模型选择':'从离线预设选择'}
+          placeholder={modelChoices.includes(draft.model)?draft.model:'选择模型'}
+          searchPlaceholder="搜索兼容模型 ID…"
+          headerNote={fetchedModels.length>0
+            ? `已从 ${fetchedHost||status.endpoint_host||'服务端'} 拉取 ${fetchedModels.length} 个兼容模型`
+            : '当前为离线预设参考；可先点击下方「拉取模型」获取实时列表'}
+          value={modelChoices.includes(draft.model)?draft.model:''}
+          onChange={model=>{
+            setProbeError('')
+            setModelMismatchWarning('')
+            onChange({...draft,model})
+          }}
+          options={modelChoices.map(item=>({value:item,label:item}))}
+          triggerClassName="max-w-[168px] shrink-0"
+        />}
       </div>
     </div>
 
@@ -232,60 +265,78 @@ function ProviderCard({
         className="h-9 rounded-xl bg-card text-[13px]"
         value={draft.endpoint}
         placeholder={selectedPreset?.endpoint||'https://api.example.com/v1/chat/completions'}
-        onChange={event=>{setFetchedModels([]);setProbeNotice('');setProbeError('');onChange({...draft,endpoint:event.target.value})}}
+        onChange={event=>{
+          setFetchedModels([]);setFetchedHost('');setProbeNotice('');setModelMismatchWarning('');setProbeError('')
+          onChange({...draft,endpoint:event.target.value})
+        }}
       />
       {kind==='generation'&&draft.profile==='opencode-go'&&<p className="text-[11px] text-muted-foreground leading-relaxed">
-        OpenCode Go 常用模型如 glm-5、kimi-k2.5、minimax-m2.5、qwen3.5-plus；若网关提示 404，可改用 https://opencode.ai/zen/go/v1/chat/completions 或先点下方「拉取模型」核对清单。
+        OpenCode Go 兼容 chat-completions 的常用模型如 deepseek-v4.1-flash、glm-5.3、kimi-k3、minimax-m4（gpt-*/grok-* 走 Responses、claude-* 走 Messages 不在此列）；点击下方「拉取模型」可自动过滤并核对可用 ID。
+      </p>}
+      {kind==='decision'&&draft.profile.startsWith('opencode-')&&<p className="text-[11px] text-muted-foreground leading-relaxed">
+        Jev 引擎使用 System One 协议（如 jev-1.14）；点击下方「拉取模型」可从 OpenCode 实时目录筛出支持 systemone 的模型 ID。
       </p>}
     </div>
 
-    <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_140px] gap-3 text-xs">
-      <div className="space-y-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label htmlFor={`${baseId}-key`} className="text-muted-foreground flex items-center gap-1">
-            <KeyRound className="w-3.5 h-3.5"/>API Key（不回显原文）
-          </label>
-          <Badge variant={badge.variant} className="text-[11px]">{badge.label}</Badge>
-        </div>
-        <div className="flex items-center gap-2">
-          <Input
-            id={`${baseId}-key`}
-            type="password"
-            autoComplete="new-password"
-            className="h-9 rounded-xl bg-card text-[13px]"
-            value={draft.api_key}
-            placeholder={
-              draft.clear_api_key
-                ? '保存后将清除已存密钥'
-                : status.has_saved_key || status.has_session_key
-                  ? '已设置，输入新密钥可覆盖'
-                  : '留空则读取环境变量'
-            }
-            onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,api_key:event.target.value,clear_api_key:false})}}
-          />
-          {(status.has_saved_key||status.has_session_key)&&!draft.clear_api_key&&(
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              className="h-9 w-9 shrink-0 rounded-xl text-muted-foreground hover:text-destructive"
-              title="清除已保存密钥"
-              aria-label={`清除${title}密钥`}
-              onClick={onClearKey}
-            >
-              <Trash2 className="w-4 h-4"/>
-            </Button>
-          )}
-        </div>
+    <div className="space-y-1.5 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={`${baseId}-key`} className="text-muted-foreground flex items-center gap-1 whitespace-nowrap">
+          <KeyRound className="w-3.5 h-3.5 shrink-0"/>API Key（不回显原文）
+        </label>
+        <Badge variant={badge.variant} className="text-[11px] shrink-0">{badge.label}</Badge>
       </div>
+      <div className="flex items-center gap-2">
+        <Input
+          id={`${baseId}-key`}
+          type="password"
+          autoComplete="new-password"
+          className="h-9 flex-1 min-w-0 rounded-xl bg-card text-[13px]"
+          value={draft.api_key}
+          placeholder={
+            draft.clear_api_key
+              ? '保存后将清除已存密钥'
+              : status.has_saved_key || status.has_session_key
+                ? '已设置，输入新密钥可覆盖'
+                : '留空则读取环境变量'
+          }
+          onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,api_key:event.target.value,clear_api_key:false})}}
+        />
+        {(status.has_saved_key||status.has_session_key)&&!draft.clear_api_key&&(
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="h-9 w-9 shrink-0 rounded-xl text-muted-foreground hover:text-destructive"
+            title="清除已保存密钥"
+            aria-label={`清除${title}密钥`}
+            onClick={onClearKey}
+          >
+            <Trash2 className="w-4 h-4"/>
+          </Button>
+        )}
+      </div>
+    </div>
 
-      <div className="space-y-1.5">
-        <label htmlFor={`${baseId}-env`} className="block text-muted-foreground">环境变量名</label>
+    <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_110px] gap-3 text-xs">
+      <div className="space-y-1.5 min-w-0">
+        <label htmlFor={`${baseId}-env`} className="block text-muted-foreground whitespace-nowrap">环境变量名</label>
         <Input
           id={`${baseId}-env`}
           className="h-9 rounded-xl bg-card text-[13px] font-mono"
           value={draft.api_key_env}
           onChange={event=>onChange({...draft,api_key_env:event.target.value})}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <label htmlFor={`${baseId}-timeout`} className="block text-muted-foreground whitespace-nowrap">超时（秒）</label>
+        <Input
+          id={`${baseId}-timeout`}
+          type="number"
+          min={5}
+          max={maxTimeout}
+          className="h-9 rounded-xl bg-card text-[13px] tabular-nums"
+          value={draft.timeout_seconds}
+          onChange={event=>onChange({...draft,timeout_seconds:event.target.value})}
         />
       </div>
     </div>
@@ -328,8 +379,11 @@ function ProviderCard({
       </Button>
     </div>
 
-    {probeNotice&&<p className="flex items-center gap-1.5 text-xs text-green-600 dark:text-green-400">
-      <CheckCircle2 className="w-3.5 h-3.5 shrink-0"/><span>{probeNotice}</span>
+    {probeNotice&&<p className="flex items-start gap-1.5 text-xs text-green-600 dark:text-green-400">
+      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5"/><span>{probeNotice}</span>
+    </p>}
+    {modelMismatchWarning&&<p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-300">
+      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5"/><span>{modelMismatchWarning}</span>
     </p>}
     {probeError&&<p className="text-xs text-red-600 dark:text-red-300">{probeError}</p>}
     {status.error&&<p className="text-xs text-red-600 dark:text-red-300">{status.error}</p>}

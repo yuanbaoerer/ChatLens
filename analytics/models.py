@@ -81,6 +81,7 @@ class GroupInfo:
     group_id: str
     display_name: str
     message_count_hint: int | None = None
+    last_active_at: int | None = None
 
 
 

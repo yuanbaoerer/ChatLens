@@ -226,6 +226,34 @@ def sanitize_report_for_export(
                     masked_target = mask_sender(entry.get("target_sender"))
                     if masked_target is not None:
                         entry["target_sender"] = masked_target
+        member_focus = payload.get("member_focus")
+        if isinstance(member_focus, dict):
+            if isinstance(member_focus.get("selected_senders"), list):
+                member_focus["selected_senders"] = [
+                    mask_sender(item) or item
+                    for item in member_focus["selected_senders"]
+                    if isinstance(item, str)
+                ]
+            for item in member_focus.get("members", ()):
+                if isinstance(item, dict):
+                    masked_member = mask_sender(item.get("sender_pseudonym"))
+                    if masked_member is not None:
+                        item["sender_pseudonym"] = masked_member
+            for pair in member_focus.get("pairwise_overlap", ()):
+                if isinstance(pair, dict):
+                    masked_left = mask_sender(pair.get("left_sender"))
+                    masked_right = mask_sender(pair.get("right_sender"))
+                    if masked_left is not None:
+                        pair["left_sender"] = masked_left
+                    if masked_right is not None:
+                        pair["right_sender"] = masked_right
+            for cluster in member_focus.get("clusters", ()):
+                if isinstance(cluster, dict) and isinstance(cluster.get("selected_senders"), list):
+                    cluster["selected_senders"] = [
+                        mask_sender(item) or item
+                        for item in cluster["selected_senders"]
+                        if isinstance(item, str)
+                    ]
 
         def mask_text(text: str) -> str:
             value = text
@@ -279,6 +307,11 @@ def sanitize_report_for_export(
                     if isinstance(link, dict):
                         link["canonical_url"] = "[链接]"
                         link["host"] = "[域名]"
+            member_focus = payload.get("member_focus")
+            if isinstance(member_focus, dict):
+                for cluster in member_focus.get("clusters", ()):
+                    if isinstance(cluster, dict) and cluster.get("kind") == "link":
+                        cluster["extra_label"] = "[链接]"
         if isinstance(narrative, dict):
             for key in ("objective", "roast"):
                 if isinstance(narrative.get(key), str):

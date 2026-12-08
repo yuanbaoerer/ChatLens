@@ -7,6 +7,14 @@ export interface ChatlensGroup{
   group_id:string
   display_name:string
   message_count_hint:number
+  last_active_at?:number|null
+}
+
+export interface ChatlensGroupMember{
+  sender_pseudonym:string
+  display_name:string
+  message_count:number
+  last_active_at:number|null
 }
 
 export interface ChatlensMediaTotals{
@@ -277,6 +285,8 @@ export interface ChatlensProviderModelsResult{
   models:string[]
   endpoint_host:string
   models_url:string
+  total_catalog_count?:number
+  filtered_out_count?:number
 }
 
 export interface ChatlensProviderTestResult{
@@ -297,6 +307,72 @@ export interface ChatlensProvidersStatus{
     generation:ChatlensProviderPreset[]
     decision:ChatlensProviderPreset[]
   }
+}
+
+export interface ChatlensMemberFocusSummary{
+  selected_member_count:number
+  selected_top_level_messages:number
+  selected_eligible_messages:number
+  selected_analyzed_messages:number
+  group_repeat_messages:number
+  group_duplicate_rate:number|null
+  repeated_others_messages:number
+  repeated_within_selected_messages:number
+  internal_duplicate_messages:number
+  internal_duplicate_rate:number|null
+  shared_clusters:number
+  cross_member_shared_clusters:number
+  short_phrase_repeats:number
+  by_kind:Record<string,number>
+}
+
+export interface ChatlensMemberFocusItem{
+  sender_pseudonym:string
+  total_messages:number
+  eligible_messages:number
+  analyzed_messages:number
+  group_repeat_count:number
+  group_duplicate_rate:number|null
+  self_repeat_count:number
+  with_selected_repeat_count:number
+  against_others_repeat_count:number
+  by_kind:Record<string,number>
+  short_phrase_repeats:number
+  sample_evidence_ids:string[]
+}
+
+export interface ChatlensMemberPairOverlap{
+  left_sender:string
+  right_sender:string
+  shared_clusters:number
+  shared_occurrences:number
+  by_kind:Record<string,number>
+  sample_evidence_ids:string[]
+}
+
+export interface ChatlensMemberFocusCluster{
+  cluster_id:string
+  kind:string
+  relation:string
+  scope:'within_selected'|'against_group'
+  occurrence_count:number
+  selected_occurrence_count:number
+  selected_repeat_count:number
+  selected_senders:string[]
+  unique_sender_count:number
+  extra_label:string|null
+  first_seen:string|null
+  last_seen:string|null
+  sample_evidence_ids:string[]
+}
+
+export interface ChatlensMemberFocus{
+  mode:'group_context'
+  selected_senders:string[]
+  summary:ChatlensMemberFocusSummary
+  members:ChatlensMemberFocusItem[]
+  pairwise_overlap:ChatlensMemberPairOverlap[]
+  clusters:ChatlensMemberFocusCluster[]
 }
 
 export interface ChatlensReport{
@@ -326,6 +402,7 @@ export interface ChatlensReport{
   selected_quotes:ChatlensQuote[]
   repeaters:ChatlensRepeater[]
   banter:ChatlensBanterState|null
+  member_focus?:ChatlensMemberFocus|null
 }
 
 export interface ChatlensEvidenceContext{

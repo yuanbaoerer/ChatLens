@@ -514,3 +514,29 @@ class AnalyticsBridgeTests(unittest.TestCase):
         report = self.bridge.dispatch("chatlens_report", {"run_id": run_id})
         self.assertEqual(report["banter"]["active_key"], "group:mars_rescue")
         self.assertIn("group:mars_rescue", report["banter"]["entries"])
+
+    def test_bridge_routes_group_members_and_member_focus(self):
+        members_res = self.bridge.dispatch("chatlens_group_members", {"group_id": GROUP})
+        self.assertEqual(members_res["group_id"], GROUP)
+        self.assertEqual(len(members_res["members"]), 2)
+        pseudonyms = [item["sender_pseudonym"] for item in members_res["members"]]
+
+        _preview, run_id = self.start_run(include_forward_children=False)
+        view = self.wait_for_run(run_id)
+        self.assertEqual(view["status"], "succeeded", view)
+
+        focused = self.bridge.dispatch(
+            "chatlens_member_focus",
+            {"run_id": run_id, "focus_senders": [pseudonyms[0]]},
+        )
+        self.assertEqual(focused["focus_senders"], [pseudonyms[0]])
+        self.assertEqual(focused["member_focus"]["selected_senders"], [pseudonyms[0]])
+
+        report = self.bridge.dispatch("chatlens_report", {"run_id": run_id})
+        self.assertEqual(report["member_focus"]["selected_senders"], [pseudonyms[0]])
+
+        cleared = self.bridge.dispatch(
+            "chatlens_member_focus",
+            {"run_id": run_id, "focus_senders": []},
+        )
+        self.assertIsNone(cleared["member_focus"])

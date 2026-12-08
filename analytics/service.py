@@ -76,6 +76,8 @@ _AI_STAGE_ANALYZER_IDS = {
 _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed", "not_requested")
 _QUOTE_SELECTION_FILE = "selected-quotes.json"
 _BANTER_CACHE_FILE = "banter-cache.json"
+_FOCUS_SENDERS_FILE = "focus-senders.json"
+_MAX_FOCUS_SENDERS = 50
 
 
 class WorkflowError(RuntimeError):
@@ -106,6 +108,29 @@ def _bounded_int(name: str, value: Any, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
     return value
+
+
+def _normalize_focus_senders(
+    value: Any,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise error_cls("focus_senders must be a sequence of strings")
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise error_cls("focus_senders must contain non-empty strings")
+        cleaned = item.strip()
+        if cleaned == "system":
+            raise error_cls("focus_senders cannot include system")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+        if len(ordered) > _MAX_FOCUS_SENDERS:
+            raise error_cls(f"focus_senders can include at most {_MAX_FOCUS_SENDERS} members")
+    return tuple(ordered)
 
 
 def _text_evidence_ids(snapshot: Snapshot, limit: int) -> Iterator[str]:
@@ -148,6 +173,7 @@ class WorkflowOptions:
     consent: bool = False
     include_forward_children: bool = False
     ai_stages: tuple[str, ...] = ()
+    focus_senders: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.consent, bool):
@@ -164,12 +190,18 @@ class WorkflowOptions:
                 raise ValueError("ai_stages contains a duplicate stage")
             stages.append(stage)
         object.__setattr__(self, "ai_stages", tuple(stages))
+        object.__setattr__(
+            self,
+            "focus_senders",
+            _normalize_focus_senders(self.focus_senders, error_cls=ValueError),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "consent": self.consent,
             "include_forward_children": self.include_forward_children,
             "ai_stages": list(self.ai_stages),
+            "focus_senders": list(self.focus_senders),
         }
 
 
@@ -180,6 +212,7 @@ class GroupOption:
     group_id: str
     display_name: str
     message_count_hint: int | None = None
+    last_active_at: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("source_id", "account_scope", "group_id", "display_name"):
@@ -192,6 +225,12 @@ class GroupOption:
             or self.message_count_hint < 0
         ):
             raise ValueError("message_count_hint must be a non-negative integer or None")
+        if self.last_active_at is not None and (
+            isinstance(self.last_active_at, bool)
+            or not isinstance(self.last_active_at, int)
+            or self.last_active_at < 0
+        ):
+            raise ValueError("last_active_at must be a non-negative integer or None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -200,6 +239,7 @@ class GroupOption:
             "group_id": self.group_id,
             "display_name": self.display_name,
             "message_count_hint": self.message_count_hint,
+            "last_active_at": self.last_active_at,
         }
 
 
@@ -649,8 +689,19 @@ class WorkflowService:
                 group_id=group.group_id,
                 display_name=group.display_name,
                 message_count_hint=group.message_count_hint,
+                last_active_at=group.last_active_at,
             ))
-        return tuple(sorted(groups, key=lambda item: (item.display_name.casefold(), item.group_id)))
+        return tuple(
+            sorted(
+                groups,
+                key=lambda item: (
+                    item.last_active_at is None,
+                    -(item.last_active_at or 0),
+                    item.display_name.casefold(),
+                    item.group_id,
+                ),
+            )
+        )
 
     def _available_ai_stages(self) -> tuple[str, ...]:
         available: list[str] = []
@@ -825,6 +876,7 @@ class WorkflowService:
         if (
             selected.include_forward_children != entry.options.include_forward_children
             or selected.ai_stages != entry.options.ai_stages
+            or selected.focus_senders != entry.options.focus_senders
         ):
             raise WorkflowConsentRequired(
                 "options changed after preview; create a new preview before starting"
@@ -877,6 +929,8 @@ class WorkflowService:
             context,
             extra_analyzers=extra_analyzers,
         )
+        if selected.focus_senders:
+            self._write_focus_senders(run_id, selected.focus_senders)
         with self._lock:
             self._previews.pop(preview_id, None)
             self._cache_run_snapshot(run_id, entry.snapshot, selected.ai_stages)
@@ -919,6 +973,42 @@ class WorkflowService:
 
     def _banter_cache_path(self, run_id: str) -> Path:
         return self.analysis_service.run_workspace(run_id) / _BANTER_CACHE_FILE
+
+    def _focus_senders_path(self, run_id: str) -> Path:
+        return self.analysis_service.run_workspace(run_id) / _FOCUS_SENDERS_FILE
+
+    def _read_focus_senders(self, run_id: str) -> tuple[str, ...]:
+        try:
+            payload = json.loads(self._focus_senders_path(run_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ()
+        items = payload.get("focus_senders") if isinstance(payload, Mapping) else None
+        if items is None:
+            return ()
+        try:
+            return _normalize_focus_senders(items, error_cls=WorkflowError)
+        except WorkflowError:
+            return ()
+
+    def _write_focus_senders(self, run_id: str, focus_senders: Sequence[str]) -> None:
+        path = self._focus_senders_path(run_id)
+        cleaned = _normalize_focus_senders(focus_senders, error_cls=WorkflowError)
+        if not cleaned:
+            path.unlink(missing_ok=True)
+            return
+        ensure_private_directory(path.parent, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(
+            json.dumps(
+                {"version": 1, "focus_senders": list(cleaned)},
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+        ensure_private_file(temporary)
+        os.replace(temporary, path)
+        ensure_private_file(path)
 
     def _read_banter_cache(self, run_id: str) -> dict[str, Any]:
         default: dict[str, Any] = {"active_key": None, "entries": {}}
@@ -1043,11 +1133,92 @@ class WorkflowService:
         self._write_quote_selection(run_id, quotes)
         return quotes
 
+    def list_group_members(
+        self,
+        group_id: str,
+        time_range: TimeRange | None = None,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(group_id, str) or not group_id:
+            raise WorkflowError("group_id must be a non-empty string")
+        if time_range is not None and not isinstance(time_range, TimeRange):
+            raise TypeError("time_range must be TimeRange or None")
+        group = next((item for item in self.list_groups() if item.group_id == group_id), None)
+        if group is None:
+            raise WorkflowError("unknown group")
+        adapter_method = getattr(self.source, "list_group_members", None)
+        if callable(adapter_method):
+            try:
+                raw_members = adapter_method(group_id, time_range=time_range)
+            except KeyError as error:
+                raise WorkflowError("unknown group") from error
+            if not isinstance(raw_members, list):
+                raise WorkflowError("source returned invalid group members")
+            return [dict(item) for item in raw_members if isinstance(item, Mapping)]
+
+        snapshot = self.source.build_snapshot(group_id, time_range)
+        if not isinstance(snapshot, Snapshot):
+            raise WorkflowError("source returned an invalid snapshot")
+        counts: dict[str, int] = {}
+        latest: dict[str, int] = {}
+        for msg in snapshot.messages:
+            sender = msg.sender_pseudonym
+            if not sender or sender == "system":
+                continue
+            counts[sender] = counts.get(sender, 0) + 1
+            ts = int(msg.sent_at.timestamp())
+            if ts > latest.get(sender, 0):
+                latest[sender] = ts
+        members = [
+            {
+                "sender_pseudonym": sender,
+                "display_name": sender,
+                "message_count": count,
+                "last_active_at": latest[sender] if latest.get(sender, 0) > 0 else None,
+            }
+            for sender, count in counts.items()
+        ]
+        members.sort(
+            key=lambda item: (
+                -item["message_count"],
+                -(item["last_active_at"] or 0),
+                item["display_name"].casefold(),
+                item["sender_pseudonym"],
+            )
+        )
+        return members
+
+    def set_member_focus(
+        self,
+        run_id: str,
+        focus_senders: Sequence[str],
+    ) -> dict[str, Any]:
+        cleaned = _normalize_focus_senders(focus_senders, error_cls=WorkflowError)
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+        if cleaned:
+            snapshot = self._resolve_snapshot(record, rebuild=True)
+            if snapshot is None:
+                raise WorkflowError("snapshot no longer matches the recorded run")
+        self._write_focus_senders(run_id, cleaned)
+        report_dict = self.report(run_id).to_dict()
+        return {
+            "run_id": run_id,
+            "focus_senders": list(cleaned),
+            "member_focus": report_dict.get("member_focus"),
+        }
+
     def report(self, run_id: str) -> AnalysisReport:
         record = self.analysis_service.get(run_id)
         if record is None:
             raise WorkflowRunNotFound("unknown analysis run")
         snapshot = self._resolve_snapshot(record, rebuild=False)
+        focus_senders = self._read_focus_senders(run_id)
+        if focus_senders and snapshot is None:
+            try:
+                snapshot = self._resolve_snapshot(record, rebuild=True)
+            except (WorkflowError, KeyError):
+                snapshot = None
         group_name: str | None = None
         try:
             group = next((item for item in self.list_groups() if item.group_id == record.group_id), None)
@@ -1066,6 +1237,7 @@ class WorkflowService:
             snapshot=snapshot,
             group_name=group_name,
             disabled_ai_stages=disabled_ai,
+            focus_senders=focus_senders,
         )
         selected = self._read_quote_selection(run_id)
         if selected:
@@ -1441,6 +1613,21 @@ class WorkflowActions:
             raise WorkflowError("payload must be a mapping")
         if action == "chatlens_groups":
             return {"groups": [group.to_dict() for group in self.workflow.list_groups()]}
+        if action == "chatlens_group_members":
+            group_id = payload.get("group_id")
+            if not isinstance(group_id, str) or not group_id:
+                raise WorkflowError("group_id must be a non-empty string")
+            time_range = _parse_time_range(payload.get("start"), payload.get("end"))
+            return {
+                "group_id": group_id,
+                "members": self.workflow.list_group_members(group_id, time_range),
+            }
+        if action == "chatlens_member_focus":
+            run_id = _run_id(payload)
+            focus_senders = payload.get("focus_senders")
+            if focus_senders is None:
+                raise WorkflowError("focus_senders must be a sequence of strings")
+            return self.workflow.set_member_focus(run_id, focus_senders)
         if action in ("chatlens_preview", "chatlens_coverage"):
             group_id = payload.get("group_id")
             if not isinstance(group_id, str) or not group_id:
@@ -1644,7 +1831,7 @@ def _parse_options(value: Any) -> WorkflowOptions:
         return WorkflowOptions()
     if not isinstance(value, Mapping):
         raise WorkflowError("options must be a mapping")
-    allowed = {"consent", "include_forward_children", "ai_stages"}
+    allowed = {"consent", "include_forward_children", "ai_stages", "focus_senders"}
     if set(value) - allowed:
         raise WorkflowError("options contains unknown keys")
     try:
@@ -1652,6 +1839,7 @@ def _parse_options(value: Any) -> WorkflowOptions:
             consent=value.get("consent", False),
             include_forward_children=value.get("include_forward_children", False),
             ai_stages=value.get("ai_stages", ()),
+            focus_senders=value.get("focus_senders", ()),
         )
     except (TypeError, ValueError) as error:
         raise WorkflowError(str(error)) from error
