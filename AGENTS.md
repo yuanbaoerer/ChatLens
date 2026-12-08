@@ -1,6 +1,6 @@
 # ChatLens agent instructions
 
-ChatLens is a Windows-first analytics extension of Moect. Read docs/chatlens/00-product-design.md and 09-roadmap.md before implementation; use the remaining design documents as contracts. Do not implement beyond the active issue.
+ChatLens is a Windows-first analytics extension of Moect. Read docs/chatlens/00-product-design.md and 09-roadmap.md before implementation (plus 11-upstream-strategy.md before branching, editing fork seams, or syncing upstream); use the remaining design documents as contracts. Do not implement beyond the active issue.
 
 - Preserve upstream GPL-3.0 notices, original behavior and Git history. Inspect actual source before selecting integration seams; do not rewrite data access, credential acquisition, database decoding, export or updater.
 - Reuse existing Python 3.11, pywebview/WebView2 and React/TypeScript architecture. Keep analytics logic separate from UI and upstream internals. Do not introduce agent orchestration, cloud server, independent model gateway or new frontend stack.
@@ -8,4 +8,6 @@ ChatLens is a Windows-first analytics extension of Moect. Read docs/chatlens/00-
 - Use stable source IDs, preserve raw evidence locally, track missing media and never delete or alter WeChat messages. Distinguish duplicates, meme reuse, same-event updates and uncertain cases.
 - Model output is untrusted; validate schema, evidence IDs and bounds. No invented quotes, statistics or successful results; report partial failures.
 - Work on a focused branch, provide tests and verification evidence, and open PR to this fork only. No auto-merge. Run existing regression/build checks and analytics tests; disclose any Windows-only checks not run.
+- Branch policy: `main` holds reviewed ChatLens fork changes; implement features/fixes on `feat/*` or `fix/*` branches targeting fork `main` only; pull upstream `mofan6/Moect` exclusively on dedicated `sync/upstream-*` branches using `git merge` (never `rebase` across upstream history) and never push or open PRs to upstream.
+- Three-layer file isolation: keep upstream territory untouched (`wx4/`, `core/` except `_chatlens` seam, `ui/` except empty `online-config.json`, `frontend/components/ui/`, `CHANGELOG.md`, `docs/usage.md`, `docs/build.md`, `docs/release-*.md`, `THIRD_PARTY_LICENSES/`); keep ChatLens logic/docs in `analytics/`, `tests/analytics/`, `docs/chatlens/`, `CHANGELOG-CHATLENS.md`, and new `frontend/src/` modules; keep thin seams and fork facade minimal (`core/service.py`, `frontend/src/{App,SettingsPage}.tsx`, `scripts/installer/Moect.iss`, `README.md`, `.github/`).
 - Phase 0 is investigation and reproducible baseline only. Do not implement product features until seams and media coverage are validated.

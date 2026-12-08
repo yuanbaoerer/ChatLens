@@ -1,9 +1,11 @@
 import hashlib
 import json
 import socket
+import sqlite3
 import tempfile
 import unittest
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -14,7 +16,7 @@ from analytics.adapters import ChatSourceAdapter, JsonlExportAdapter, SqliteArch
 from analytics.models import MediaQuality, MediaRole, MediaStatus, TimeRange, TypeCoverage
 from analytics.privacy import Pseudonymizer, resolve_safe_path
 from analytics.snapshot import SnapshotBuilder
-from tests.analytics.fixtures import ALICE, BOB, DIRECT, GROUP, STAMP, export_fixture, sqlite_fixture, write_export
+from tests.analytics.fixtures import ALICE, BOB, DIRECT, GROUP, STAMP, _table, export_fixture, sqlite_fixture, write_export
 
 
 def instant(offset=0):
@@ -312,6 +314,54 @@ class SqliteAdapterTests(OfflineTestCase):
     def test_pages_include_cross_shard_ties(self):
         with SqliteArchiveAdapter(sqlite_fixture(self.root / "db")) as adapter:
             self.assert_pages_cover_snapshot(adapter)
+
+    def test_list_groups_sorts_by_recent_activity_and_lists_members(self):
+        root = self.root / "multi_group"
+        library = sqlite_fixture(root)
+        newer_group = "newer@chatroom"
+        carol = "wxid_synthetic_carol"
+        with closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+            db.execute("INSERT INTO contact VALUES (5, ?, 0, '', '', 'Newer group', '', '', '')", (newer_group,))
+            db.execute("INSERT INTO contact VALUES (6, ?, 0, '', '', 'Carol', '', '', '')", (carol,))
+            db.execute("CREATE TABLE chat_room (id INTEGER, username TEXT)")
+            db.execute("INSERT INTO chat_room VALUES (1, ?)", (GROUP,))
+            db.execute("CREATE TABLE chatroom_member (room_id INTEGER, member_id INTEGER)")
+            db.executemany("INSERT INTO chatroom_member VALUES (1, ?)", [(1,), (2,), (6,)])
+        with closing(sqlite3.connect(root / "session/session.db")) as db, db:
+            db.execute("INSERT INTO SessionTable VALUES (?, ?, ?, 'latest')", (newer_group, STAMP + 50, STAMP + 100))
+        with closing(sqlite3.connect(root / "message/message_0.db")) as db, db:
+            table = _table(newer_group)
+            db.execute(f"""CREATE TABLE {table} (
+                local_id INTEGER, server_id TEXT, local_type INTEGER, real_sender_id INTEGER,
+                create_time INTEGER, message_content BLOB, compress_content BLOB)""")
+            db.execute(f"INSERT INTO {table} VALUES (1, '301', 1, 1, ?, ?, NULL)", (STAMP + 50, f"{ALICE}:\nHi newer"))
+
+        with SqliteArchiveAdapter(library) as adapter:
+            groups = adapter.list_groups()
+            self.assertEqual([item.group_id for item in groups], [newer_group, GROUP])
+            self.assertEqual([item.last_active_at for item in groups], [STAMP + 100, STAMP + 4])
+
+            members = adapter.list_group_members(GROUP)
+            serialized = json.dumps(members, ensure_ascii=False)
+            self.assertNotIn(ALICE, serialized)
+            self.assertNotIn(BOB, serialized)
+            self.assertNotIn(carol, serialized)
+            by_name = {item["display_name"]: item for item in members}
+            self.assertEqual(set(by_name), {"Alice", "Bob", "Carol"})
+            self.assertEqual(by_name["Alice"]["message_count"], 3)
+            self.assertEqual(by_name["Bob"]["message_count"], 3)
+            self.assertEqual(by_name["Carol"]["message_count"], 0)
+            self.assertIsNone(by_name["Carol"]["last_active_at"])
+
+            snapshot = adapter.build_snapshot(GROUP)
+            snapshot_senders = {msg.sender_pseudonym for msg in snapshot.messages}
+            self.assertIn(by_name["Alice"]["sender_pseudonym"], snapshot_senders)
+            self.assertIn(by_name["Bob"]["sender_pseudonym"], snapshot_senders)
+
+            windowed = adapter.list_group_members(GROUP, TimeRange(instant(3), instant(10)))
+            win_by_name = {item["display_name"]: item for item in windowed}
+            self.assertEqual(win_by_name["Alice"]["message_count"], 2)
+            self.assertEqual(win_by_name["Bob"]["message_count"], 0)
 
 
 class PrivacyAndTimeTests(OfflineTestCase):

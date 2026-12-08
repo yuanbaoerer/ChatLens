@@ -296,6 +296,56 @@ class ReportExportTests(unittest.TestCase):
         minimal_png = export_report_png(minimal_report)
         self.assertTrue(minimal_png.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_member_focus_export_masks_pseudonyms_and_urls(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-export-focus",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-export-focus",
+            message_id="m-1",
+            sender_pseudonym="u_alice_secret",
+            sent_at=STAMP,
+            kind="link",
+            text="https://secret.example.org/private?token=abc",
+            link_meta=LinkMeta(url="https://secret.example.org/private?token=abc", title="Doc"),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-export-focus",
+            message_id="m-2",
+            sender_pseudonym="u_bob_secret",
+            sent_at=STAMP,
+            kind="link",
+            text="https://secret.example.org/private?token=abc",
+            link_meta=LinkMeta(url="https://secret.example.org/private?token=abc", title="Doc 2"),
+        ))
+        snapshot = builder.build()
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = AnalysisService(default_registry(), tmp / "ws")
+        self.addCleanup(service.close)
+        run_id = service.submit(snapshot)
+        record = service.wait(run_id, timeout=10)
+        report = ReportComposer().compose(
+            record,
+            snapshot=snapshot,
+            focus_senders=("u_alice_secret", "u_bob_secret"),
+        )
+        self.assertIsNotNone(report.member_focus)
+        exported_json = export_report_json(report, ExportOptions(redact=True, include_member_pseudonyms=False))
+        self.assertNotIn("u_alice_secret", exported_json)
+        self.assertNotIn("u_bob_secret", exported_json)
+        self.assertNotIn("secret.example.org", exported_json)
+        parsed = json.loads(exported_json)
+        self.assertEqual(parsed["member_focus"]["clusters"][0]["extra_label"], "[链接]")
+        self.assertEqual(parsed["member_focus"]["pairwise_overlap"][0]["left_sender"], "member_#1")
+        self.assertEqual(parsed["member_focus"]["pairwise_overlap"][0]["right_sender"], "member_#2")
+
 
 if __name__ == "__main__":
     unittest.main()

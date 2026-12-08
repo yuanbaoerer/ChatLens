@@ -12,6 +12,7 @@ from analytics.analysis_store import RunRecord, StageRecord, StageStatus
 from analytics.models import ForwardChild, Message, MediaRole, Snapshot
 from analytics.privacy import redact_text
 from analytics.prompts import BANTER_STYLES
+from analytics.reporting.member_focus import compute_member_focus
 from analytics.reporting.summary import extract_repeaters
 
 REPORT_VERSION = "cl-12-v1"
@@ -25,6 +26,14 @@ def _iso_now() -> str:
 
 def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
     return MappingProxyType(dict(value))
+
+
+def _plain_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _plain_json(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -349,6 +358,7 @@ class AnalysisReport:
     selected_quotes: tuple[Mapping[str, Any], ...] = ()
     repeaters: tuple[Mapping[str, Any], ...] = ()
     banter: Mapping[str, Any] | None = None
+    member_focus: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "time_range", _freeze_mapping(self.time_range))
@@ -408,6 +418,8 @@ class AnalysisReport:
         )
         if self.banter is not None:
             object.__setattr__(self, "banter", _freeze_mapping(self.banter))
+        if self.member_focus is not None:
+            object.__setattr__(self, "member_focus", _freeze_mapping(self.member_focus))
 
     def to_dict(self) -> dict[str, Any]:
         banter_dict: dict[str, Any] | None = None
@@ -466,6 +478,7 @@ class AnalysisReport:
                 for item in self.repeaters
             ],
             "banter": banter_dict,
+            "member_focus": _plain_json(self.member_focus) if self.member_focus is not None else None,
         }
 
 
@@ -607,6 +620,7 @@ class ReportComposer:
         topic_output: Mapping[str, Any] | None = None,
         disabled_ai_stages: Sequence[str] = (),
         generated_at: str | None = None,
+        focus_senders: Sequence[str] = (),
     ) -> AnalysisReport:
         if not isinstance(record, RunRecord):
             raise TypeError("record must be a RunRecord")
@@ -1109,6 +1123,31 @@ class ReportComposer:
         if activity_out is not None:
             stage_outputs_map["activity.stats"] = activity_out
         repeaters = extract_repeaters(stage_outputs_map, limit=20)
+        duplicate_clusters_map = {
+            "media": tuple(media_exact_clusters),
+            "text": tuple(text_exact_clusters),
+            "short_phrases": tuple(short_phrase_clusters),
+            "links": tuple(link_exact_clusters),
+            "forwards": tuple(forward_exact_clusters),
+            "semantic": tuple(semantic_clusters),
+        }
+        normalized_focus = tuple(
+            dict.fromkeys(
+                sender.strip()
+                for sender in focus_senders
+                if isinstance(sender, str) and sender.strip() and sender.strip() != "system"
+            )
+        )
+        member_focus: dict[str, Any] | None = None
+        if normalized_focus and snapshot is not None:
+            member_focus = compute_member_focus(
+                snapshot,
+                duplicate_clusters=duplicate_clusters_map,
+                short_phrase_clusters=short_phrase_clusters,
+                focus_senders=normalized_focus,
+                eligible_top_ids=eligible_union,
+                analyzed_top_ids=analyzed_union,
+            )
 
         banter_entries: dict[str, dict[str, Any]] = {}
         active_banter_key: str | None = None
@@ -1168,14 +1207,7 @@ class ReportComposer:
             repetition=repetition,
             memes=tuple(memes),
             media_near_candidates=tuple(media_near_candidates),
-            duplicate_clusters={
-                "media": tuple(media_exact_clusters),
-                "text": tuple(text_exact_clusters),
-                "short_phrases": tuple(short_phrase_clusters),
-                "links": tuple(link_exact_clusters),
-                "forwards": tuple(forward_exact_clusters),
-                "semantic": tuple(semantic_clusters),
-            },
+            duplicate_clusters=duplicate_clusters_map,
             semantic_updates=tuple(semantic_updates),
             semantic_conflicts=tuple(semantic_conflicts),
             uncertain_items={
@@ -1191,6 +1223,7 @@ class ReportComposer:
             limitations=tuple(dict.fromkeys(limitations)),
             repeaters=repeaters,
             banter=banter_section,
+            member_focus=member_focus,
         )
         # Verify strict JSON serializability (no NaN/Infinity).
         json.dumps(report.to_dict(), ensure_ascii=False, allow_nan=False)

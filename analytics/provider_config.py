@@ -62,14 +62,43 @@ _MAX_MODELS_RESPONSE_BYTES = 1_000_000
 _MAX_MODELS_COUNT = 200
 _GENERATION_PROFILE_MODELS: dict[str, tuple[str, tuple[str, ...]]] = {
     "openai-compatible": ("gpt-4o-mini", ("gpt-4o-mini", "gpt-4.1-mini", "deepseek-chat")),
-    "opencode-go": ("glm-5", ("glm-5", "kimi-k2.5", "minimax-m2.5", "qwen3.5-plus", "glm-5.3-flash")),
-    "opencode-zen": ("qwen3-coder", ("qwen3-coder", "glm-5", "kimi-k2.5")),
+    "opencode-go": (
+        "deepseek-v4.1-flash",
+        (
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "glm-5.4",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "kimi-k3.1-pro",
+            "kimi-k3",
+            "minimax-m4",
+            "minimax-m3.1-flash",
+            "mimo-v2.6-pro",
+            "mimo-v2.6-flash",
+        ),
+    ),
+    "opencode-zen": (
+        "deepseek-v4.1-flash",
+        (
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-free",
+            "deepseek-v4-pro",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "kimi-k3.1-pro",
+            "kimi-k3",
+            "qwen3.8-max",
+            "minimax-m3",
+            "big-pickle",
+        ),
+    ),
 }
 _DECISION_PROFILE_MODELS: dict[str, tuple[str, ...]] = {
     "typesafe": ("jev-latest", "jev-1.14"),
-    "opencode-go": ("jev-1.14", "jev-latest"),
-    "opencode-zen": ("jev-1.14", "jev-latest"),
-    "opencode-console": ("jev-1.14", "jev-latest"),
+    "opencode-go": ("jev-1.14", "gemini-decision-1", "gpt-6-luna-decision"),
+    "opencode-zen": ("jev-1.14", "jev-1.13", "jev-1.13-free", "gemini-decision-1", "gpt-6-luna-decision"),
+    "opencode-console": ("jev-1.14", "jev-1.13", "jev-1.13-free", "gemini-decision-1", "gpt-6-luna-decision"),
     "custom": ("jev-latest", "jev-1.14"),
 }
 
@@ -238,6 +267,36 @@ def _normalize_generation_endpoint(profile: str, endpoint: str | None) -> str | 
     return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
 
 
+def _normalize_decision_endpoint(profile: str, endpoint: str | None) -> str | None:
+    if endpoint is None or not isinstance(endpoint, str):
+        return None
+    cleaned = endpoint.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned
+    path = parsed.path.rstrip("/")
+    new_path: str | None = None
+    if path.endswith("/inference/go"):
+        new_path = f"{path}/systemone/v1/systemone"
+    elif path.endswith(("/systemone/v1", "/zen/go/v1", "/zen/v1", "/v1")):
+        new_path = f"{path}/systemone"
+    elif not path and (parsed.hostname or "").lower() == "opencode.ai":
+        if profile == "opencode-go":
+            new_path = "/inference/go/systemone/v1/systemone"
+        elif profile == "opencode-zen":
+            new_path = "/zen/v1/systemone"
+        elif profile == "opencode-console":
+            new_path = "/inference/systemone/v1/systemone"
+    if new_path is None:
+        return cleaned
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
+
+
 def _models_urls(endpoint: str) -> tuple[str, ...]:
     parsed = urlsplit(endpoint.strip())
     path = parsed.path.rstrip("/")
@@ -252,6 +311,10 @@ def _models_urls(endpoint: str) -> tuple[str, ...]:
     prefixes = [base]
     if base.endswith("/openai/v1"):
         prefixes.append(f"{base[:-len('/openai/v1')]}/v1")
+    elif base.endswith("/systemone/v1"):
+        root = base[:-len("/systemone/v1")]
+        prefixes.append(f"{root}/openai/v1")
+        prefixes.append(f"{root}/v1")
     elif not base:
         prefixes[0] = "/v1"
     urls: list[str] = []
@@ -260,6 +323,23 @@ def _models_urls(endpoint: str) -> tuple[str, ...]:
         if candidate not in urls:
             urls.append(candidate)
     return tuple(urls)
+
+
+def _is_compatible_model_item(kind: str, item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return True
+    api = item.get("api")
+    if isinstance(api, Mapping) and api:
+        if kind == "generation":
+            return "chat-completions" in api
+        return "systemone" in api
+    item_type = item.get("type")
+    if isinstance(item_type, str) and item_type.strip():
+        normalized_type = item_type.strip().lower()
+        if kind == "generation":
+            return normalized_type in ("chat", "text", "completion")
+        return normalized_type == "decision"
+    return True
 
 
 def _normalize_session_id(value: Any) -> str | None:
@@ -281,13 +361,17 @@ def _http_error_hint(kind: str, profile: str, status: int) -> str:
             f"鉴权失败（HTTP {status}）：请检查 API Key、环境变量或 OpenCode Session 是否有效。"
         )
     if status == 404:
-        if kind == "generation" and profile == "opencode-go":
+        if profile == "opencode-go":
+            if kind == "generation":
+                return (
+                    "接口或模型未找到（HTTP 404）：请先点击「拉取模型」核对当前套餐支持的 chat-completions 兼容模型 ID，"
+                    "或尝试将 Endpoint 切换为 https://opencode.ai/zen/go/v1/chat/completions。"
+                )
             return (
-                "接口或模型未找到（HTTP 404）：请核对模型名称是否包含在当前 OpenCode Go 套餐内，"
-                "或尝试将 Endpoint 切换为 https://opencode.ai/zen/go/v1/chat/completions "
-                "或 https://opencode.ai/inference/go/v1/chat/completions。"
+                "接口或模型未找到（HTTP 404）：请先点击「拉取模型」核对当前支持的 Jev 模型 ID（如 jev-1.14），"
+                "或核对 Endpoint 为 https://opencode.ai/inference/go/systemone/v1/systemone。"
             )
-        return "接口地址或模型未找到（HTTP 404）：请检查 Endpoint 完整路径与模型名称。"
+        return "接口地址或模型未找到（HTTP 404）：请先点击「拉取模型」核对兼容模型 ID 与 Endpoint 完整路径。"
     if status == 429:
         return "请求频率受限（HTTP 429）：请稍后重试或检查套餐额度。"
     return f"服务端返回 HTTP {status}"
@@ -356,6 +440,8 @@ class ProviderSettingsStore:
             endpoint = endpoint.strip()
             if kind == "generation":
                 endpoint = _normalize_generation_endpoint(profile, endpoint)
+            else:
+                endpoint = _normalize_decision_endpoint(profile, endpoint)
         else:
             endpoint = preset["endpoint"]
         default_model = (
@@ -523,6 +609,8 @@ class ProviderSettingsStore:
             endpoint = current.get("endpoint")
         if kind == "generation" and isinstance(endpoint, str):
             endpoint = _normalize_generation_endpoint(profile, endpoint)
+        elif kind == "decision" and isinstance(endpoint, str):
+            endpoint = _normalize_decision_endpoint(profile, endpoint)
 
         old_default_model = (
             _generation_default_model(old_profile) if kind == "generation" else old_preset.get("model")
@@ -695,8 +783,6 @@ class ProviderSettingsStore:
         if not isinstance(endpoint, str) or not endpoint.strip():
             raise ProviderSettingsError(f"endpoint is required for profile: {cfg.get('profile')}")
         normalized_ep, host = _validate_endpoint(endpoint, ProviderSettingsError, label=kind)
-        if not resolved_key and not _is_local_http(normalized_ep):
-            raise ProviderSettingsError("请先填写 API Key 或配置环境变量，再拉取模型列表")
 
         headers: dict[str, str] = {
             "Accept": "application/json",
@@ -726,6 +812,10 @@ class ProviderSettingsStore:
                 last_http_error = int(error.code)
                 if error.code == 404 and idx + 1 < len(candidates):
                     continue
+                if error.code in (401, 403) and not resolved_key:
+                    raise ProviderSettingsError(
+                        "该端点拉取模型列表需要 API Key（HTTP 401/403），请先填写 API Key 或配置环境变量后再拉取。"
+                    ) from error
                 raise ProviderSettingsError(
                     _http_error_hint(kind, str(cfg.get("profile") or ""), int(error.code))
                 ) from error
@@ -758,7 +848,8 @@ class ProviderSettingsStore:
             raise ProviderSettingsError("模型列表响应缺少 data/models 数组")
 
         models: list[str] = []
-        seen: set[str] = set()
+        seen_compatible: set[str] = set()
+        seen_all: set[str] = set()
         for item in items:
             model_id: Any = None
             if isinstance(item, str):
@@ -767,14 +858,25 @@ class ProviderSettingsStore:
                 model_id = item.get("id") or item.get("name")
             if isinstance(model_id, str):
                 cleaned_id = model_id.strip()
-                if cleaned_id and cleaned_id not in seen and len(models) < _MAX_MODELS_COUNT:
-                    seen.add(cleaned_id)
+                if not cleaned_id:
+                    continue
+                seen_all.add(cleaned_id)
+                if (
+                    _is_compatible_model_item(kind, item)
+                    and cleaned_id not in seen_compatible
+                    and len(models) < _MAX_MODELS_COUNT
+                ):
+                    seen_compatible.add(cleaned_id)
                     models.append(cleaned_id)
         models.sort()
+        total_catalog_count = len(seen_all)
+        filtered_out_count = max(0, total_catalog_count - len(seen_compatible))
         return {
             "models": models,
             "endpoint_host": host,
             "models_url": selected_url,
+            "total_catalog_count": total_catalog_count,
+            "filtered_out_count": filtered_out_count,
         }
 
     def test_provider(

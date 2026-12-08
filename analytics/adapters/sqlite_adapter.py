@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import math
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from core.data import Archive
+from core.data import Archive, time_bounds
 from wx4 import WECHAT_TIME_ZONE
 from wx4.forward import build_forward
 
@@ -134,6 +135,12 @@ class SqliteArchiveAdapter:
             if not row.get("is_group"):
                 continue
             count_hint = archive.message_count(username, {})
+            raw_ts = row.get("sort_time") or row.get("last_time")
+            try:
+                ts_int = int(raw_ts) if raw_ts is not None and not isinstance(raw_ts, bool) else 0
+            except (TypeError, ValueError):
+                ts_int = 0
+            last_active_at = ts_int if ts_int > 0 else None
             groups.append(
                 GroupInfo(
                     source_id=self.source_id,
@@ -141,10 +148,115 @@ class SqliteArchiveAdapter:
                     group_id=username,
                     display_name=str(row.get("display") or username),
                     message_count_hint=count_hint,
+                    last_active_at=last_active_at,
                 )
             )
-        groups.sort(key=lambda info: info.group_id)
+        groups.sort(
+            key=lambda info: (
+                info.last_active_at is None,
+                -(info.last_active_at or 0),
+                info.group_id,
+            )
+        )
         return groups
+
+    def list_group_members(
+        self,
+        group_id: str,
+        time_range: TimeRange | None = None,
+    ) -> list[dict[str, Any]]:
+        """List local group members paired with deterministic pseudonyms."""
+        archive = self._get_archive()
+        if not any(row["username"] == group_id and row.get("is_group") for row in archive.sessions()):
+            raise KeyError("group not found in SQLite archive")
+
+        options = {"start": 1, "end": MAX_TIMESTAMP}
+        if time_range is not None:
+            if time_range.start is not None:
+                options["start"] = max(options["start"], math.floor(time_range.start.timestamp()))
+            if time_range.end is not None:
+                options["end"] = min(options["end"], math.ceil(time_range.end.timestamp()))
+
+        table = archive.data.msg_table_for(group_id)
+        counts_by_wxid: dict[str, int] = {}
+        last_by_wxid: dict[str, int] = {}
+
+        if options["start"] <= options["end"]:
+            for con in archive.data.msg_dbs:
+                if table not in archive.data.tables_of(con):
+                    continue
+                with closing(con.execute(f'PRAGMA table_info("{table}")')) as schema:
+                    cols = {row[1] for row in schema}
+                if not {"real_sender_id", "create_time"} <= cols:
+                    continue
+                clauses, args = time_bounds(options["start"], options["end"])
+                if "local_type" in cols:
+                    clauses.append("(local_type IS NULL OR local_type NOT IN (10000, 10002))")
+                where = " WHERE " + " AND ".join(clauses) if clauses else ""
+                names = archive.data._name2id(con)
+                query = (
+                    f'SELECT real_sender_id, COUNT(*), MAX(create_time) '
+                    f'FROM "{table}"{where} GROUP BY real_sender_id'
+                )
+                with closing(con.execute(query, args)) as cursor:
+                    for sender_id, msg_count, max_ts in cursor:
+                        wxid = str(names.get(sender_id) or "").strip()
+                        if not wxid or wxid == "system":
+                            continue
+                        cnt = int(msg_count or 0)
+                        if cnt > 0:
+                            counts_by_wxid[wxid] = counts_by_wxid.get(wxid, 0) + cnt
+                        try:
+                            ts_int = (
+                                int(max_ts)
+                                if max_ts is not None and not isinstance(max_ts, bool)
+                                else 0
+                            )
+                        except (TypeError, ValueError):
+                            ts_int = 0
+                        if ts_int > last_by_wxid.get(wxid, 0):
+                            last_by_wxid[wxid] = ts_int
+
+        all_wxids: list[str] = []
+        seen_wxids: set[str] = set()
+        for raw_wxid in (*counts_by_wxid.keys(), *(archive.data.room_members.get(group_id, ()) or ())):
+            wxid = str(raw_wxid or "").strip()
+            if not wxid or wxid == "system" or wxid in seen_wxids:
+                continue
+            seen_wxids.add(wxid)
+            all_wxids.append(wxid)
+
+        pseudonymizer = self._pseudonymizer_for(group_id)
+        by_pseudonym: dict[str, dict[str, Any]] = {}
+        for wxid in all_wxids:
+            display_name = str(archive.data.name_of(wxid) or wxid).strip() or wxid
+            pseudonym = pseudonymizer.pseudonymize(wxid, display_name=display_name)
+            cnt = counts_by_wxid.get(wxid, 0)
+            last_ts = last_by_wxid.get(wxid, 0)
+            existing = by_pseudonym.get(pseudonym)
+            if existing is None:
+                by_pseudonym[pseudonym] = {
+                    "sender_pseudonym": pseudonym,
+                    "display_name": display_name,
+                    "message_count": cnt,
+                    "last_active_at": last_ts if last_ts > 0 else None,
+                }
+            else:
+                existing["message_count"] += cnt
+                prev_ts = existing["last_active_at"] or 0
+                if last_ts > prev_ts:
+                    existing["last_active_at"] = last_ts
+
+        members = list(by_pseudonym.values())
+        members.sort(
+            key=lambda item: (
+                -item["message_count"],
+                -(item["last_active_at"] or 0),
+                item["display_name"].casefold(),
+                item["sender_pseudonym"],
+            )
+        )
+        return members
 
     def _convert_forward_record(
         self,

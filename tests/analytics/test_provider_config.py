@@ -10,7 +10,12 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from analytics.provider_config import ProviderSettingsError, ProviderSettingsStore
+from analytics.provider_config import (
+    ProviderSettingsError,
+    ProviderSettingsStore,
+    _models_urls,
+    _normalize_decision_endpoint,
+)
 
 
 def _fake_protector(raw: bytes, decrypt: bool = False) -> bytes:
@@ -153,9 +158,10 @@ class ProviderSettingsStoreTests(unittest.TestCase):
         store = ProviderSettingsStore(self.workspace, env={"OPENCODE_API_KEY": "oc-env-key"})
         initial = store.public_status()
         presets = {item["id"]: item for item in initial["presets"]["generation"]}
-        self.assertEqual(presets["opencode-go"]["default_model"], "glm-5")
-        self.assertIn("glm-5", presets["opencode-go"]["suggested_models"])
-        self.assertIn("kimi-k2.5", presets["opencode-go"]["suggested_models"])
+        self.assertEqual(presets["opencode-go"]["default_model"], "deepseek-v4.1-flash")
+        self.assertIn("deepseek-v4.1-flash", presets["opencode-go"]["suggested_models"])
+        self.assertIn("glm-5.3", presets["opencode-go"]["suggested_models"])
+        self.assertIn("kimi-k3", presets["opencode-go"]["suggested_models"])
 
         # Switching profile without supplying model picks the new profile's default model,
         # and short base URLs normalize cleanly to /chat/completions.
@@ -170,10 +176,14 @@ class ProviderSettingsStoreTests(unittest.TestCase):
                 "profile": "opencode-go",
             },
         })
-        self.assertEqual(status["generation"]["model"], "glm-5")
+        self.assertEqual(status["generation"]["model"], "deepseek-v4.1-flash")
         self.assertEqual(
             status["generation"]["endpoint"],
             "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        )
+        self.assertEqual(
+            status["decision"]["endpoint"],
+            "https://opencode.ai/inference/go/systemone/v1/systemone",
         )
         self.assertIsNone(status["generation"]["session_id"])
 
@@ -332,7 +342,113 @@ class ProviderSettingsStoreTests(unittest.TestCase):
             })
         self.assertIn("404", str(ctx.exception))
         self.assertIn("zen/go/v1/chat/completions", str(ctx.exception))
+        self.assertIn("拉取模型", str(ctx.exception))
         self.assertNotIn(draft_secret, str(ctx.exception))
+
+    def test_fetch_models_filtering_decision_fallback_and_auth_hints(self):
+        self.assertEqual(
+            _normalize_decision_endpoint("opencode-go", "https://opencode.ai/inference/go"),
+            "https://opencode.ai/inference/go/systemone/v1/systemone",
+        )
+        self.assertEqual(
+            _normalize_decision_endpoint("custom", "https://jev.example.com/v1"),
+            "https://jev.example.com/v1/systemone",
+        )
+        self.assertEqual(
+            _models_urls("https://opencode.ai/inference/go/systemone/v1/systemone"),
+            (
+                "https://opencode.ai/inference/go/systemone/v1/models",
+                "https://opencode.ai/inference/go/openai/v1/models",
+                "https://opencode.ai/inference/go/v1/models",
+            ),
+        )
+
+        class _CatalogGateway(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/inference/go/systemone/v1/models":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path in ("/inference/go/openai/v1/models", "/generic/v1/models"):
+                    items = (
+                        [
+                            {"id": "deepseek-v4.1-flash", "type": "chat", "api": {"chat-completions": {}}},
+                            {"id": "glm-5.3", "type": "chat", "api": {"chat-completions": {}}},
+                            {"id": "gpt-6-luna", "type": "chat", "api": {"responses": {}}},
+                            {"id": "claude-haiku-5-5", "type": "chat", "api": {"messages": {}}},
+                            {"id": "jev-1.14", "type": "decision", "api": {"systemone": {}}},
+                            {"id": "text-embedding-3-small", "type": "embedding", "api": {"embeddings": {}}},
+                            {"id": "video-gen-1", "type": "video"},
+                        ]
+                        if self.path.startswith("/inference/")
+                        else [{"id": "custom-model-a"}, {"id": "custom-model-b"}]
+                    )
+                    body = json.dumps({"data": items}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/protected/v1/models":
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CatalogGateway)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+
+        base = f"http://127.0.0.1:{server.server_port}"
+        store = ProviderSettingsStore(self.workspace, env={})
+
+        # Unauthenticated public /models works and keeps only chat-completions models for generation.
+        gen_res = store.fetch_models("generation", {
+            "profile": "opencode-go",
+            "endpoint": f"{base}/inference/go/openai/v1/chat/completions",
+            "model": "deepseek-v4.1-flash",
+        })
+        self.assertEqual(gen_res["models"], ["deepseek-v4.1-flash", "glm-5.3"])
+        self.assertEqual(gen_res["total_catalog_count"], 7)
+        self.assertEqual(gen_res["filtered_out_count"], 5)
+
+        # Decision falls back from /systemone/v1/models (404) -> /openai/v1/models and filters to systemone.
+        dec_res = store.fetch_models("decision", {
+            "profile": "opencode-go",
+            "endpoint": f"{base}/inference/go",
+            "model": "jev-1.14",
+        })
+        self.assertEqual(dec_res["models"], ["jev-1.14"])
+        self.assertTrue(dec_res["models_url"].endswith("/inference/go/openai/v1/models"))
+        self.assertEqual(dec_res["total_catalog_count"], 7)
+        self.assertEqual(dec_res["filtered_out_count"], 6)
+
+        # Generic OpenAI-compatible catalog without api/type keeps every ID untouched.
+        generic_res = store.fetch_models("generation", {
+            "profile": "openai-compatible",
+            "endpoint": f"{base}/generic/v1",
+            "model": "custom-model-a",
+        })
+        self.assertEqual(generic_res["models"], ["custom-model-a", "custom-model-b"])
+        self.assertEqual(generic_res["filtered_out_count"], 0)
+
+        # Auth-protected endpoints without a key return an explicit API key hint instead of failing silently.
+        with self.assertRaises(ProviderSettingsError) as auth_err:
+            store.fetch_models("generation", {
+                "profile": "openai-compatible",
+                "endpoint": f"{base}/protected/v1/chat/completions",
+                "model": "custom-model-a",
+            })
+        self.assertIn("需要 API Key", str(auth_err.exception))
 
 
 if __name__ == "__main__":

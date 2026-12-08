@@ -45,7 +45,7 @@ from analytics.providers.generation import (
 DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 DEFAULT_MODEL = "jev-latest"
 DEFAULT_API_KEY_ENV = "TYPESAFE_API_KEY"
-OPENCODE_GO_JEV_ENDPOINT = "https://opencode.ai/zen/go/v1/systemone"
+OPENCODE_GO_JEV_ENDPOINT = "https://opencode.ai/inference/go/systemone/v1/systemone"
 OPENCODE_ZEN_JEV_ENDPOINT = "https://opencode.ai/zen/v1/systemone"
 OPENCODE_INFERENCE_JEV_ENDPOINT = "https://opencode.ai/inference/systemone/v1/systemone"
 OPENCODE_DEFAULT_JEV_MODEL = "jev-1.14"

@@ -1,24 +1,27 @@
-import {type RefObject,useEffect,useRef,useState} from 'react'
+import {type RefObject,useEffect,useMemo,useRef,useState} from 'react'
 import {
   AlertTriangle,ChartColumn,Clock,Download,Flame,Hash,Image as ImageIcon,
-  ListChecks,Play,Quote,RefreshCw,ShieldCheck,Sparkles,Square,Wand2,XCircle,
+  ListChecks,Play,Quote,RefreshCw,Search,ShieldCheck,Sparkles,Square,Users,Wand2,X,XCircle,
 } from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
 import {Button} from '@/components/ui/button'
 import {DateRangePicker} from '@/components/ui/date-range-picker'
 import {Dialog,DialogContent,DialogDescription,DialogTitle} from '@/components/ui/dialog'
+import {Input} from '@/components/ui/input'
 import {Loader} from '@/components/ui/loader'
 import {PillDropdown} from '@/components/ui/pill-dropdown'
 import {Progress} from '@/components/ui/progress'
 import {toast} from '@/components/ui/toast'
 import type {
   ChatlensActivity,ChatlensBanterStyle,ChatlensCoverage,ChatlensEvidenceRecord,
-  ChatlensGroup,ChatlensMeme,ChatlensPeriod,ChatlensPeriodPreview,ChatlensPreview,
-  ChatlensProvidersStatus,ChatlensQuote,ChatlensRepeater,ChatlensReport,ChatlensRun,
+  ChatlensGroup,ChatlensGroupMember,ChatlensMeme,ChatlensPeriod,ChatlensPeriodPreview,
+  ChatlensPreview,ChatlensProvidersStatus,ChatlensQuote,ChatlensRepeater,ChatlensReport,
+  ChatlensRun,
 } from '@/types/chatlens'
 import {call} from './native'
 import {ExportReportDialog} from './ExportReportDialog'
+import {SearchableSelect} from './SearchableSelect'
 
 const card='rounded-2xl border border-border bg-card p-5 space-y-4'
 const subCard='rounded-xl border border-border bg-muted/25 p-3 space-y-1.5'
@@ -112,6 +115,128 @@ function clusterCount(item:Record<string,unknown>){
 function banterEntryKey(target:string,style:string){
   return target==='__group__'?`group:${style}`:`member:${target}:${style}`
 }
+function shortDateText(unixSeconds:number|null|undefined){
+  if(typeof unixSeconds!=='number'||!Number.isFinite(unixSeconds)||unixSeconds<=0)return ''
+  const date=new Date(unixSeconds*1000)
+  if(Number.isNaN(date.getTime()))return ''
+  const mm=String(date.getMonth()+1).padStart(2,'0')
+  const dd=String(date.getDate()).padStart(2,'0')
+  if(date.getFullYear()===new Date().getFullYear())return `${mm}/${dd}`
+  return `${String(date.getFullYear()).slice(-2)}/${mm}/${dd}`
+}
+function senderName(pseudo:string|null|undefined,labels:Record<string,string>){
+  if(!pseudo)return '未知发送者'
+  return labels[pseudo]||pseudo
+}
+
+function MemberPicker({
+  members,
+  selected,
+  busy=false,
+  onChange,
+  maxHeightClass='max-h-[168px]',
+}:{
+  members:ChatlensGroupMember[]
+  selected:string[]
+  busy?:boolean
+  onChange:(next:string[])=>void
+  maxHeightClass?:string
+}){
+  const [query,setQuery]=useState('')
+  const selectedSet=useMemo(()=>new Set(selected),[selected])
+  const memberById=useMemo(()=>{
+    const map:Record<string,ChatlensGroupMember>={}
+    for(const item of members)map[item.sender_pseudonym]=item
+    return map
+  },[members])
+  const filtered=useMemo(()=>{
+    const needle=query.trim().toLowerCase()
+    if(!needle)return members
+    return members.filter(item=>(
+      item.display_name.toLowerCase().includes(needle)
+      ||item.sender_pseudonym.toLowerCase().includes(needle)
+    ))
+  },[members,query])
+
+  const toggle=(pseudo:string)=>{
+    if(selectedSet.has(pseudo)){
+      onChange(selected.filter(item=>item!==pseudo))
+      return
+    }
+    if(selected.length>=50){
+      toast.error('最多同时聚焦 50 位成员')
+      return
+    }
+    onChange([...selected,pseudo])
+  }
+
+  return <div className="rounded-xl border border-border bg-muted/20 p-2.5 space-y-2">
+    {selected.length>0&&<div className="flex flex-wrap items-center gap-1.5">
+      {selected.map(pseudo=>{
+        const label=memberById[pseudo]?.display_name||pseudo
+        return <span key={pseudo} className="inline-flex items-center gap-1 rounded-full bg-primary/12 text-foreground px-2 py-0.5 text-[11px]">
+          <span className="max-w-[110px] truncate">{label}</span>
+          <button
+            type="button"
+            aria-label={`移除 ${label}`}
+            onClick={()=>onChange(selected.filter(item=>item!==pseudo))}
+            className="text-muted-foreground hover:text-foreground"
+          >
+            <X className="size-3"/>
+          </button>
+        </span>
+      })}
+      <button
+        type="button"
+        onClick={()=>onChange([])}
+        className="text-[11px] text-primary hover:underline ml-auto"
+      >
+        清空
+      </button>
+    </div>}
+    <div className="relative flex items-center">
+      <Search className="size-3.5 text-muted-foreground absolute left-2.5 pointer-events-none"/>
+      <Input
+        className="h-8 rounded-lg bg-card pl-7 pr-7 text-xs"
+        value={query}
+        placeholder="搜索群成员昵称…"
+        onChange={event=>setQuery(event.target.value)}
+      />
+      {query&&<button
+        type="button"
+        aria-label="清空成员搜索"
+        onClick={()=>setQuery('')}
+        className="absolute right-2 text-muted-foreground hover:text-foreground"
+      >
+        <X className="size-3.5"/>
+      </button>}
+    </div>
+    <div className={`${maxHeightClass} overflow-y-auto space-y-1 pr-0.5`}>
+      {busy&&members.length===0?<div className="flex items-center gap-1.5 py-2 text-xs text-muted-foreground">
+        <Loader size={12}/>正在读取成员…
+      </div>:filtered.length===0?<p className="py-2 text-center text-xs text-muted-foreground">
+        {members.length===0?'当前范围未读取到成员':'无匹配成员'}
+      </p>:filtered.map(member=>{
+        const checked=selectedSet.has(member.sender_pseudonym)
+        return <div
+          key={member.sender_pseudonym}
+          onClick={()=>toggle(member.sender_pseudonym)}
+          className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-xs cursor-pointer hover:bg-accent/70 transition-colors"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <SelectionCheckbox
+              checked={checked}
+              label={member.display_name}
+              onCheckedChange={()=>toggle(member.sender_pseudonym)}
+            />
+            <span className="truncate text-foreground">{member.display_name}</span>
+          </div>
+          <span className="text-[11px] text-muted-foreground shrink-0 tabular-nums">{member.message_count} 条</span>
+        </div>
+      })}
+    </div>
+  </div>
+}
 
 function CoverageView({coverage}:{coverage:ChatlensCoverage}){
   const kinds=Object.entries(coverage.by_kind||{}).filter(([,count])=>count>0)
@@ -187,10 +312,12 @@ function RunView({run,onCancel,busy}:{run:ChatlensRun;onCancel:()=>void;busy:boo
 
 function RepeatersSection({
   repeaters,
+  memberLabels,
   onEvidence,
   onPickBanter,
 }:{
   repeaters:ChatlensRepeater[]
+  memberLabels:Record<string,string>
   onEvidence:(ids:string[])=>void
   onPickBanter:(sender:string)=>void
 }){
@@ -203,6 +330,7 @@ function RepeatersSection({
     </div>
     <div className="space-y-2.5">{repeaters.map(item=>{
       const ratio=Math.max(8,Math.round((item.repeat_count/topCount)*100))
+      const display=senderName(item.sender_pseudonym,memberLabels)
       const breakdown=[
         ['梗图',item.by_kind.media],
         ['转发',item.by_kind.forward],
@@ -214,7 +342,8 @@ function RepeatersSection({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={item.rank===1?'secondary':'outline'}>#{item.rank}</Badge>
-            <code className="text-xs font-medium text-foreground">{item.sender_pseudonym}</code>
+            <span className="text-xs font-medium text-foreground">{display}</span>
+            {display!==item.sender_pseudonym&&<code className="text-[11px] text-muted-foreground">{item.sender_pseudonym}</code>}
             <span className="text-xs font-medium text-primary">复读 {item.repeat_count} 次</span>
             {item.total_messages!=null&&<span className="text-xs text-muted-foreground">/ 发言 {item.total_messages} 条</span>}
           </div>
@@ -259,8 +388,210 @@ function MemesSection({memes,onEvidence}:{memes:ChatlensMeme[];onEvidence:(ids:s
   </section>
 }
 
+function MemberFocusSection({
+  report,
+  members,
+  membersBusy,
+  memberLabels,
+  focusBusy,
+  focusError,
+  onUpdateFocus,
+  onEvidence,
+  onPickBanter,
+}:{
+  report:ChatlensReport
+  members:ChatlensGroupMember[]
+  membersBusy:boolean
+  memberLabels:Record<string,string>
+  focusBusy:boolean
+  focusError:string
+  onUpdateFocus:(senders:string[])=>Promise<boolean>
+  onEvidence:(ids:string[])=>void
+  onPickBanter:(sender:string)=>void
+}){
+  const focus=report.member_focus||null
+  const [editing,setEditing]=useState(false)
+  const [draft,setDraft]=useState<string[]>([])
+
+  useEffect(()=>{
+    setEditing(false)
+    setDraft(report.member_focus?.selected_senders||[])
+  },[report.run_id])
+
+  const openEditor=()=>{
+    setDraft(focus?.selected_senders||[])
+    setEditing(true)
+  }
+  const applyDraft=async(senders:string[])=>{
+    const ok=await onUpdateFocus(senders)
+    if(ok)setEditing(false)
+  }
+
+  const repeaterSet=useMemo(
+    ()=>new Set(report.repeaters.map(item=>item.sender_pseudonym)),
+    [report.repeaters],
+  )
+
+  if(!focus&&!editing){
+    return <section className={card}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Users className="size-4 text-primary"/>
+          <h3 className="text-sm font-medium">指定成员重复度聚焦（全群对照）</h3>
+        </div>
+        <Button size="sm" variant="outline" className="rounded-full text-xs" onClick={openEditor}>
+          选择群友聚焦分析
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        可在不重跑分析的前提下挑选 1 位或多位群成员，立即基于全群上下文测算各自的复读率、火星来源及所选成员之间的撞车重合度。
+      </p>
+    </section>
+  }
+
+  const maxMemberRepeats=Math.max(1,...(focus?.members||[]).map(item=>item.group_repeat_count))
+  const kindLabels:[string,string][]=[['media','梗图'],['forward','转发'],['link','链接'],['text','文本'],['semantic','语义']]
+
+  return <section className={card}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
+        <Users className="size-4 text-primary"/>
+        <h3 className="text-sm font-medium">指定成员重复度分析（全群对照）</h3>
+        {focus&&<Badge variant="secondary">{focus.summary.selected_member_count} 位成员</Badge>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" className="h-7 rounded-full px-3 text-xs" disabled={focusBusy} onClick={()=>editing?setEditing(false):openEditor()}>
+          {editing?'收起编辑':'调整成员'}
+        </Button>
+        {focus&&<Button size="sm" variant="ghost" className="h-7 rounded-full px-2.5 text-xs" disabled={focusBusy} onClick={()=>void applyDraft([])}>
+          取消聚焦
+        </Button>}
+      </div>
+    </div>
+
+    {editing&&<div className="space-y-2.5 pt-1">
+      <MemberPicker members={members} selected={draft} busy={membersBusy} onChange={setDraft}/>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" className="rounded-full text-xs" disabled={focusBusy} onClick={()=>void applyDraft(draft)}>
+          {focusBusy?<Loader size={13}/>:null}应用成员筛选（{draft.length}）
+        </Button>
+        <Button size="sm" variant="ghost" className="rounded-full text-xs" disabled={focusBusy} onClick={()=>setEditing(false)}>
+          取消
+        </Button>
+      </div>
+    </div>}
+
+    {focusError&&<p className="text-xs text-red-600 dark:text-red-300">{focusError}</p>}
+
+    {focus&&<div className="space-y-3">
+      <p className="text-xs text-muted-foreground">
+        基于全群消息语境判定重复；群友昵称仅用于本机界面展示，导出与云端总结仍使用化名。
+      </p>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+        <div className={metricTile}>
+          <span className="block text-muted-foreground">所选已分析消息</span>
+          <strong className="text-base">{focus.summary.selected_analyzed_messages}</strong>
+          <span className="block text-[11px] text-muted-foreground">顶层共 {focus.summary.selected_top_level_messages} 条</span>
+        </div>
+        <div className={metricTile}>
+          <span className="block text-muted-foreground">相对全群重复率</span>
+          <strong className="text-base">{percent(focus.summary.group_duplicate_rate)}</strong>
+          <span className="block text-[11px] text-muted-foreground">复读 {focus.summary.group_repeat_messages} 次</span>
+        </div>
+        <div className={metricTile}>
+          <span className="block text-muted-foreground">所选成员内部重复</span>
+          <strong className="text-base">{focus.summary.selected_member_count>1?percent(focus.summary.internal_duplicate_rate):'单人自复读'}</strong>
+          <span className="block text-[11px] text-muted-foreground">内部 {focus.summary.internal_duplicate_messages} 次 · {focus.summary.shared_clusters} 组</span>
+        </div>
+        <div className={metricTile}>
+          <span className="block text-muted-foreground">火星来源拆分</span>
+          <strong className="text-sm leading-6">复读他人 {focus.summary.repeated_others_messages} · 内部 {focus.summary.repeated_within_selected_messages}</strong>
+          {focus.summary.short_phrase_repeats>0&&<span className="block text-[11px] text-muted-foreground">队形短句 {focus.summary.short_phrase_repeats} 次（另计）</span>}
+        </div>
+      </div>
+
+      <div className="space-y-2">{focus.members.map(item=>{
+        const display=senderName(item.sender_pseudonym,memberLabels)
+        const ratio=item.group_repeat_count>0?Math.max(8,Math.round((item.group_repeat_count/maxMemberRepeats)*100)):0
+        const breakdown=kindLabels
+          .map(([key,label])=>[label,item.by_kind[key]||0] as const)
+          .filter(([,count])=>count>0)
+        return <div key={item.sender_pseudonym} className={subCard}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-foreground">{display}</span>
+              {display!==item.sender_pseudonym&&<code className="text-[11px] text-muted-foreground">{item.sender_pseudonym}</code>}
+              <span className="text-xs font-medium text-primary">重复 {item.group_repeat_count} 次</span>
+              <span className="text-xs text-muted-foreground">重复率 {percent(item.group_duplicate_rate)} · 发言 {item.total_messages} 条</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {item.sample_evidence_ids.length>0&&<Button size="sm" variant="ghost" className="h-7 rounded-full px-2.5 text-xs" onClick={()=>onEvidence(item.sample_evidence_ids)}>查看证据</Button>}
+              {repeaterSet.has(item.sender_pseudonym)&&<Button size="sm" variant="outline" className="h-7 rounded-full px-2.5 text-xs" onClick={()=>onPickBanter(item.sender_pseudonym)}><Wand2 className="size-3"/>选 TA 打趣</Button>}
+            </div>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary/80 transition-all" style={{width:`${ratio}%`}}/></div>
+          <div className="flex flex-wrap gap-1.5 pt-0.5">
+            {item.against_others_repeat_count>0&&<span className={pillTag}>复读群内他人 · {item.against_others_repeat_count}</span>}
+            {item.self_repeat_count>0&&<span className={pillTag}>自复读 · {item.self_repeat_count}</span>}
+            {focus.summary.selected_member_count>1&&item.with_selected_repeat_count>0&&<span className={pillTag}>撞车所选成员 · {item.with_selected_repeat_count}</span>}
+            {breakdown.map(([label,count])=><span key={label} className={pillTag}>{label} · {count}</span>)}
+            {item.short_phrase_repeats>0&&<span className="rounded-full bg-muted/70 px-2.5 py-0.5 text-xs text-muted-foreground">队形短句 · {item.short_phrase_repeats}</span>}
+          </div>
+        </div>
+      })}</div>
+
+      {focus.pairwise_overlap.length>0&&<div className="space-y-2">
+        <h4 className="text-xs font-medium text-muted-foreground">选中成员两两撞车重合</h4>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">{focus.pairwise_overlap.map(pair=>{
+          const pairBreakdown=kindLabels
+            .map(([key,label])=>[label,pair.by_kind[key]||0] as const)
+            .filter(([,count])=>count>0)
+          return <div key={`${pair.left_sender}-${pair.right_sender}`} className={subCard}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-foreground">
+                {senderName(pair.left_sender,memberLabels)} ↔ {senderName(pair.right_sender,memberLabels)}
+              </span>
+              <span className="text-primary font-medium">{pair.shared_clusters} 组 · {pair.shared_occurrences} 条</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1">{pairBreakdown.map(([label,count])=><span key={label} className={pillTag}>{label} · {count}</span>)}</div>
+              {pair.sample_evidence_ids.length>0&&<button type="button" className="text-xs text-primary underline underline-offset-2" onClick={()=>onEvidence(pair.sample_evidence_ids)}>查看证据</button>}
+            </div>
+          </div>
+        })}</div>
+      </div>}
+
+      {focus.clusters.length>0&&<div className="space-y-2">
+        <h4 className="text-xs font-medium text-muted-foreground">关联重复明细（前 {focus.clusters.length} 组）</h4>
+        <div className="space-y-2">{focus.clusters.map(item=><div key={`${item.kind}-${item.cluster_id}`} className={subCard}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant={item.scope==='within_selected'?'secondary':'outline'}>
+                {item.scope==='within_selected'?'成员内撞车':'复读群内消息'}
+              </Badge>
+              <span>{typeKindLabels[item.kind]||item.kind}</span>
+              <strong>所选 {item.selected_occurrence_count} / 总 {item.occurrence_count} 次</strong>
+            </div>
+            {item.sample_evidence_ids.length>0&&<button type="button" className="text-xs text-primary underline underline-offset-2" onClick={()=>onEvidence(item.sample_evidence_ids)}>查看证据</button>}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            涉及成员：{item.selected_senders.map(sender=>senderName(sender,memberLabels)).join('、')||'—'}
+          </p>
+          {item.extra_label&&<p className="text-xs text-muted-foreground break-all">{item.extra_label}</p>}
+        </div>)}</div>
+      </div>}
+    </div>}
+  </section>
+}
+
 function ReportView({
   report,
+  members,
+  membersBusy,
+  memberLabels,
+  focusBusy,
+  focusError,
+  onUpdateFocus,
   providerReady,
   providerHost,
   banterTab,
@@ -280,6 +611,12 @@ function ReportView({
   onExport,
 }:{
   report:ChatlensReport
+  members:ChatlensGroupMember[]
+  membersBusy:boolean
+  memberLabels:Record<string,string>
+  focusBusy:boolean
+  focusError:string
+  onUpdateFocus:(senders:string[])=>Promise<boolean>
   providerReady:boolean
   providerHost?:string|null
   banterTab:'objective'|'banter'
@@ -306,7 +643,10 @@ function ReportView({
   const styles=report.banter?.styles?.length?report.banter.styles:fallbackBanterStyles
   const targetOptions=[
     {value:'__group__',label:'群整体氛围'},
-    ...report.repeaters.map(item=>({value:item.sender_pseudonym,label:`#${item.rank} ${item.sender_pseudonym}（复读 ${item.repeat_count} 次）`})),
+    ...report.repeaters.map(item=>({
+      value:item.sender_pseudonym,
+      label:`#${item.rank} ${senderName(item.sender_pseudonym,memberLabels)}（复读 ${item.repeat_count} 次）`,
+    })),
   ]
   const currentEntryKey=banterEntryKey(banterTarget,banterStyle)
   const currentEntry=report.banter?.entries?.[currentEntryKey]
@@ -381,7 +721,7 @@ function ReportView({
         </div>
         {currentEntry?.text?<div className="rounded-2xl border border-primary/20 bg-primary/[0.04] p-4 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>{currentEntry.target_type==='member'&&currentEntry.target_sender?`针对 ${currentEntry.target_sender}`:'群聊整体'} · {currentEntry.style_label}</span>
+            <span>{currentEntry.target_type==='member'&&currentEntry.target_sender?`针对 ${senderName(currentEntry.target_sender,memberLabels)}`:'群聊整体'} · {currentEntry.style_label}</span>
             {currentEntry.model_id&&<span className="font-mono">{currentEntry.model_id}</span>}
           </div>
           <p className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">{currentEntry.text}</p>
@@ -410,7 +750,19 @@ function ReportView({
       </div>}
     </section>
 
-    <RepeatersSection repeaters={report.repeaters} onEvidence={onEvidence} onPickBanter={onSelectTargetAndBanter}/>
+    <MemberFocusSection
+      report={report}
+      members={members}
+      membersBusy={membersBusy}
+      memberLabels={memberLabels}
+      focusBusy={focusBusy}
+      focusError={focusError}
+      onUpdateFocus={onUpdateFocus}
+      onEvidence={onEvidence}
+      onPickBanter={onSelectTargetAndBanter}
+    />
+
+    <RepeatersSection repeaters={report.repeaters} memberLabels={memberLabels} onEvidence={onEvidence} onPickBanter={onSelectTargetAndBanter}/>
 
     {topics.length>0&&<section className={card}>
       <div className="flex items-center gap-2"><Hash className="size-4 text-primary"/><h3 className="text-sm font-medium">热门话题</h3></div>
@@ -453,7 +805,7 @@ function ReportView({
       {report.selected_quotes.length===0?<p className="text-sm text-muted-foreground">尚未选择引用摘录。可从文本消息中挑选原文，保存后会出现在报告、PNG 海报及 HTML/JSON 导出中。</p>:<div className="space-y-2">
         {report.selected_quotes.map(quote=><blockquote key={quote.evidence_id} className="rounded-xl border-l-2 border-primary/50 bg-muted/25 px-3.5 py-2.5 space-y-1">
           <p className="text-sm whitespace-pre-wrap">{quote.text}</p>
-          <footer className="text-xs text-muted-foreground">{quote.sender_pseudonym} · {timeText(quote.sent_at)}{quote.truncated?' · 已截断':''}</footer>
+          <footer className="text-xs text-muted-foreground">{senderName(quote.sender_pseudonym,memberLabels)} · {timeText(quote.sent_at)}{quote.truncated?' · 已截断':''}</footer>
         </blockquote>)}
       </div>}
     </section>
@@ -509,7 +861,7 @@ function ReportView({
         <div className={metricTile}><span className="block text-muted-foreground">最忙小时</span><strong className="text-base">{activity.busiest_hour?`${activity.busiest_hour.hour}:00 · ${activity.busiest_hour.count}`:'—'}</strong></div>
         <div className={metricTile}><span className="block text-muted-foreground">分析消息</span><strong className="text-base">{activity.messages_analyzed}</strong></div>
       </div>
-      {activity.top_senders?.length>0&&<div className="flex flex-wrap gap-1.5">{activity.top_senders.slice(0,6).map(sender=><span key={sender.sender} className={pillTag}>{sender.sender} · {sender.count}</span>)}</div>}
+      {activity.top_senders?.length>0&&<div className="flex flex-wrap gap-1.5">{activity.top_senders.slice(0,6).map(sender=><span key={sender.sender} className={pillTag}>{senderName(sender.sender,memberLabels)} · {sender.count}</span>)}</div>}
       <p className="text-xs text-muted-foreground">媒体消息 {activity.media_messages} · 链接 {activity.link_messages} · 引用 {activity.reply_messages} · 转发 {activity.forward_messages}（子消息 {activity.forward_child_messages}）</p>
     </section>}
 
@@ -542,6 +894,13 @@ export function AnalyticsPage({
 }){
   const [groups,setGroups]=useState<ChatlensGroup[]>([])
   const [group,setGroup]=useState('')
+  const [members,setMembers]=useState<ChatlensGroupMember[]>([])
+  const [membersBusy,setMembersBusy]=useState(false)
+  const [focusSenders,setFocusSenders]=useState<string[]>([])
+  const [reportMembers,setReportMembers]=useState<ChatlensGroupMember[]>([])
+  const [reportMembersBusy,setReportMembersBusy]=useState(false)
+  const [focusBusy,setFocusBusy]=useState(false)
+  const [focusError,setFocusError]=useState('')
   const [range,setRange]=useState(initialRange)
   const [forward,setForward]=useState(false)
   const [providerStatus,setProviderStatus]=useState<ChatlensProvidersStatus|null>(null)
@@ -580,7 +939,8 @@ export function AnalyticsPage({
 
   useEffect(()=>{
     let cancelled=false
-    setGroups([]);setGroup('');setPreview(null);setConsent(false);setRun(null);setReport(null);setRuns([]);setError('')
+    setGroups([]);setGroup('');setMembers([]);setFocusSenders([]);setReportMembers([]);setFocusError('')
+    setPreview(null);setConsent(false);setRun(null);setReport(null);setRuns([]);setError('')
     setProviderStatus(null);setAiStages([]);setEvidence(null);setQuoteOpen(false);setQuoteCandidates([])
     setQuoteSelection(new Set());setQuoteError('');setExportOpen(false);setBanterError('')
     if(!library||library.demo)return
@@ -622,6 +982,62 @@ export function AnalyticsPage({
   },[scopeMode,library?.root,library?.demo])
 
   useEffect(()=>{
+    if(!library||library.demo||!group){
+      setMembers([]);setMembersBusy(false)
+      return
+    }
+    let startIso:string|undefined
+    let endIso:string|undefined
+    if(scopeMode==='range'){
+      startIso=toIso(range.start)
+      endIso=toIso(range.end,true)
+      if(!startIso||!endIso)return
+    }else{
+      const period=periods.find(item=>item.key===periodKey)
+      if(!period)return
+      startIso=period.start
+      endIso=period.end
+    }
+    let cancelled=false
+    const timer=window.setTimeout(()=>{
+      setMembersBusy(true)
+      void call('chatlens_group_members',{group_id:group,start:startIso,end:endIso})
+        .then(data=>{if(!cancelled)setMembers(data.members||[])})
+        .catch(()=>{if(!cancelled)setMembers([])})
+        .finally(()=>{if(!cancelled)setMembersBusy(false)})
+    },120)
+    return()=>{cancelled=true;window.clearTimeout(timer)}
+  },[library?.root,library?.wxid,library?.demo,group,scopeMode,range.start,range.end,periods,periodKey])
+
+  useEffect(()=>{
+    if(!library||library.demo||!report?.group_id){
+      setReportMembers([]);setReportMembersBusy(false)
+      return
+    }
+    let cancelled=false
+    setReportMembersBusy(true)
+    void call('chatlens_group_members',{
+      group_id:report.group_id,
+      start:report.time_range?.start||undefined,
+      end:report.time_range?.end||undefined,
+    })
+      .then(data=>{if(!cancelled)setReportMembers(data.members||[])})
+      .catch(()=>{if(!cancelled)setReportMembers([])})
+      .finally(()=>{if(!cancelled)setReportMembersBusy(false)})
+    return()=>{cancelled=true}
+  },[library?.root,library?.wxid,library?.demo,report?.run_id,report?.group_id,report?.time_range?.start,report?.time_range?.end])
+
+  const memberLabels=useMemo(()=>{
+    const map:Record<string,string>={}
+    for(const item of [...members,...reportMembers]){
+      if(item.sender_pseudonym&&item.display_name&&!map[item.sender_pseudonym]){
+        map[item.sender_pseudonym]=item.display_name
+      }
+    }
+    return map
+  },[members,reportMembers])
+
+  useEffect(()=>{
     if(!run||isTerminal(run.status))return
     const activeRun=run.run_id
     let cancelled=false,failures=0,timer=0
@@ -656,6 +1072,7 @@ export function AnalyticsPage({
     void call('chatlens_report',{run_id:run.run_id}).then((data:ChatlensReport)=>{
       if(cancelled)return
       setReport(data)
+      setFocusError('')
       setBanterError('')
       const activeKey=data.banter?.active_key
       const activeEntry=activeKey?data.banter?.entries?.[activeKey]:null
@@ -687,7 +1104,12 @@ export function AnalyticsPage({
     if(scopeMode!=='range'&&!periodKey)return
     setBusy(true);setError('');resetPreview();setRun(null);setReport(null)
     try{
-      const options={consent:false,include_forward_children:forward,ai_stages:activeAiStages}
+      const options={
+        consent:false,
+        include_forward_children:forward,
+        ai_stages:activeAiStages,
+        focus_senders:focusSenders,
+      }
       if(scopeMode==='range'){
         const data:ChatlensPreview=await call('chatlens_preview',{
           group_id:group,start:toIso(range.start),end:toIso(range.end,true),options,
@@ -711,7 +1133,12 @@ export function AnalyticsPage({
     try{
       const result=await call('chatlens_start',{
         preview_id:preview.preview_id,
-        options:{consent:true,include_forward_children:forward,ai_stages:preview.consent.requested_ai_stages},
+        options:{
+          consent:true,
+          include_forward_children:forward,
+          ai_stages:preview.consent.requested_ai_stages,
+          focus_senders:focusSenders,
+        },
       })
       setPreview(null);setConsent(false);setReport(null)
       setRun(await call('chatlens_status',{run_id:result.run_id}))
@@ -722,8 +1149,26 @@ export function AnalyticsPage({
     setBusy(true)
     try{await call('chatlens_cancel',{run_id:run.run_id})}catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
+  const updateReportFocus=async(nextSenders:string[]):Promise<boolean>=>{
+    if(!report)return false
+    const targetRunId=report.run_id
+    setFocusBusy(true);setFocusError('')
+    try{
+      const data=await call('chatlens_member_focus',{run_id:targetRunId,focus_senders:nextSenders})
+      setReport(previous=>previous&&previous.run_id===targetRunId
+        ? {...previous,member_focus:data.member_focus||null}
+        : previous)
+      toast.success(nextSenders.length>0?`已聚焦 ${nextSenders.length} 位成员`:'已取消成员聚焦')
+      return true
+    }catch(reason){
+      const msg=(reason as Error).message
+      setFocusError(msg)
+      toast.error('更新成员聚焦失败',{description:msg})
+      return false
+    }finally{setFocusBusy(false)}
+  }
   const openRun=(item:ChatlensRun)=>{
-    setRun(item);setReport(null);setPreview(null);setConsent(false);setError('');setQuoteOpen(false);setExportOpen(false);setBanterError('')
+    setRun(item);setReport(null);setPreview(null);setConsent(false);setError('');setQuoteOpen(false);setExportOpen(false);setBanterError('');setFocusError('')
   }
   const generateBanter=async(style:string,target:string,force:boolean)=>{
     if(!report)return
@@ -796,7 +1241,12 @@ export function AnalyticsPage({
 
   const groupOptions=groups.length===0
     ? [{value:'',label:'暂无可分析群聊'}]
-    : groups.map(item=>({value:item.group_id,label:item.display_name}))
+    : groups.map(item=>({
+      value:item.group_id,
+      label:item.display_name,
+      meta:shortDateText(item.last_active_at),
+      keywords:item.group_id,
+    }))
   const periodOptions=periods.length===0
     ? [{value:'',label:'加载周期…'}]
     : periods.map(item=>({value:item.key,label:`${item.label}（${timeText(item.start)} 至 ${timeText(item.end)}）`}))
@@ -815,15 +1265,20 @@ export function AnalyticsPage({
         <section className={card}>
           <div className="flex items-center gap-2"><ChartColumn className="size-4 text-primary"/><h3 className="text-sm font-medium">分析范围</h3></div>
           <div className="space-y-1.5 text-xs text-muted-foreground">
-            <span className="block">群聊</span>
-            <PillDropdown
-              frosted
+            <div className="flex items-center justify-between gap-2">
+              <span>群聊</span>
+              {groups.length>0&&<span className="text-[11px]">按微信最近活跃排序</span>}
+            </div>
+            <SearchableSelect
+              fullWidth
               align="start"
               ariaLabel="选择群聊"
-              menuClassName="max-w-[300px]"
+              placeholder="选择群聊"
+              searchPlaceholder="搜索群聊名称…"
+              emptyText="未找到匹配群聊"
               disabled={groups.length===0}
               value={group}
-              onChange={value=>{setGroup(value);resetPreview();setScopeLabel('')}}
+              onChange={value=>{setGroup(value);setFocusSenders([]);resetPreview();setScopeLabel('')}}
               options={groupOptions}
             />
           </div>
@@ -850,6 +1305,21 @@ export function AnalyticsPage({
             checked={forward}
             onCheckedChange={checked=>{setForward(checked);resetPreview()}}
           />
+          <div className="border-t border-border pt-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-foreground">聚焦成员（可选，单选/多选）</span>
+              {focusSenders.length>0&&<Badge variant="secondary" className="text-[11px]">已选 {focusSenders.length}</Badge>}
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              未选默认统计全群；选中后仍在全群上下文中判重，重点展示所选成员各自的重复度与内部撞车。
+            </p>
+            <MemberPicker
+              members={members}
+              selected={focusSenders}
+              busy={membersBusy}
+              onChange={next=>{setFocusSenders(next);resetPreview()}}
+            />
+          </div>
           <div className="border-t border-border pt-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-foreground">AI 增强阶段（可选）</span>
@@ -886,6 +1356,12 @@ export function AnalyticsPage({
         {run&&<RunView run={run} onCancel={()=>void cancel()} busy={busy}/>}
         {report&&<ReportView
           report={report}
+          members={reportMembers.length>0||report.group_id!==group?reportMembers:members}
+          membersBusy={reportMembersBusy}
+          memberLabels={memberLabels}
+          focusBusy={focusBusy}
+          focusError={focusError}
+          onUpdateFocus={updateReportFocus}
           providerReady={!!providerStatus?.generation?.ready}
           providerHost={providerStatus?.generation?.endpoint_host||null}
           banterTab={banterTab}
@@ -914,10 +1390,10 @@ export function AnalyticsPage({
         <DialogDescription>来自本地快照的只读上下文；当前为脱敏视图，未上传任何内容。</DialogDescription>
         <div className="mt-4 max-h-[60vh] space-y-3 overflow-auto">
           {evidence?.map(record=><div key={record.evidence_id} className="rounded-xl border border-border bg-muted/25 p-3 text-sm space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"><span>{record.sender_pseudonym||'未知发送者'} · {record.kind}</span><span>{timeText(record.sent_at)}</span></div>
-            {record.context_before.map(item=><p key={item.evidence_id} className="text-xs text-muted-foreground">{item.sender_pseudonym||'—'}：{item.text||'[无文本]'}</p>)}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"><span>{senderName(record.sender_pseudonym,memberLabels)} · {record.kind}</span><span>{timeText(record.sent_at)}</span></div>
+            {record.context_before.map(item=><p key={item.evidence_id} className="text-xs text-muted-foreground">{senderName(item.sender_pseudonym,memberLabels)}：{item.text||'[无文本]'}</p>)}
             <p className={record.found?'':'italic text-muted-foreground'}>{record.text||'[无文本内容]'}</p>
-            {record.context_after.map(item=><p key={item.evidence_id} className="text-xs text-muted-foreground">{item.sender_pseudonym||'—'}：{item.text||'[无文本]'}</p>)}
+            {record.context_after.map(item=><p key={item.evidence_id} className="text-xs text-muted-foreground">{senderName(item.sender_pseudonym,memberLabels)}：{item.text||'[无文本]'}</p>)}
             {record.media_refs.length>0&&<p className="text-xs text-muted-foreground">媒体：{record.media_refs.map(ref=>String(ref.status||ref.kind||'')).join('、')}</p>}
           </div>)}
         </div>
@@ -933,7 +1409,7 @@ export function AnalyticsPage({
             <div className="pt-0.5"><SelectionCheckbox checked={quoteSelection.has(quote.evidence_id)} label={quote.evidence_id} onCheckedChange={()=>toggleQuote(quote.evidence_id)}/></div>
             <div className="min-w-0 flex-1 space-y-1 cursor-pointer" onClick={()=>toggleQuote(quote.evidence_id)}>
               <span className="block text-sm whitespace-pre-wrap">{quote.text}</span>
-              <span className="block text-xs text-muted-foreground">{quote.sender_pseudonym} · {timeText(quote.sent_at)}{quote.truncated?' · 已截断':''}</span>
+              <span className="block text-xs text-muted-foreground">{senderName(quote.sender_pseudonym,memberLabels)} · {timeText(quote.sent_at)}{quote.truncated?' · 已截断':''}</span>
             </div>
           </div>)}
         </div>

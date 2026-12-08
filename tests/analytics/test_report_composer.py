@@ -452,6 +452,116 @@ class ReportComposerTests(unittest.TestCase):
         self.assertEqual(report.banter["active_key"], "group:playful")
         self.assertIn("group:playful", report.banter["entries"])
 
+    def test_member_focus_group_context_overlap_and_short_phrases(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-focus",
+            timezone_name="Asia/Shanghai",
+        )
+        # Cluster 1: other -> bob -> bob (bob repeats unselected other, then self-repeats)
+        for idx, (sender, offset) in enumerate((("u_other", 0), ("u_bob", 1), ("u_bob", 2)), start=1):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-focus",
+                message_id=f"c1-{idx}",
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(minutes=offset),
+                kind="text",
+                text="Weekly release sync moves to Friday afternoon at three.",
+            ))
+        # Cluster 2: alice -> bob (cross-member shared meme within selected)
+        meme_hash = "d" * 64
+        for idx, (sender, offset) in enumerate((("u_alice", 10), ("u_bob", 11)), start=1):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-focus",
+                message_id=f"c2-{idx}",
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(minutes=offset),
+                kind="image",
+                text="",
+                media_refs=(MediaRef(
+                    media_id=f"mf-{idx}",
+                    kind="image",
+                    content_hash=meme_hash,
+                    role=MediaRole.main,
+                    quality=MediaQuality.original,
+                    status=MediaStatus.readable,
+                ),),
+            ))
+        # Short phrase cluster: other -> alice -> bob (kept separate from main duplicate_rate)
+        for idx, (sender, offset) in enumerate((("u_other", 20), ("u_alice", 21), ("u_bob", 22)), start=1):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-focus",
+                message_id=f"s1-{idx}",
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(minutes=offset),
+                kind="text",
+                text="收到",
+            ))
+        snapshot = builder.build()
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = AnalysisService(default_registry(), Path(tmp) / "ws")
+        self.addCleanup(service.close)
+        run_id = service.submit(snapshot)
+        record = service.wait(run_id, timeout=10)
+        self.assertEqual(record.status, RunStatus.succeeded)
+
+        report = ReportComposer().compose(
+            record,
+            snapshot=snapshot,
+            focus_senders=("u_alice", "u_bob"),
+        )
+        focus = report.member_focus
+        self.assertIsNotNone(focus)
+        summary = focus["summary"]
+        self.assertEqual(summary["selected_member_count"], 2)
+        self.assertEqual(summary["selected_top_level_messages"], 6)
+        self.assertEqual(summary["selected_analyzed_messages"], 6)
+        # c1-2 (bob after other), c1-3 (bob after other, bob), c2-2 (bob after alice) => 3 group repeats
+        self.assertEqual(summary["group_repeat_messages"], 3)
+        self.assertAlmostEqual(summary["group_duplicate_rate"], 3 / 6)
+        self.assertEqual(summary["repeated_others_messages"], 1)
+        self.assertEqual(summary["repeated_within_selected_messages"], 2)
+        # Internal within-selected clusters: c1 (bob, bob -> 1 internal dupe) + c2 (alice, bob -> 1 internal dupe) => 2
+        self.assertEqual(summary["internal_duplicate_messages"], 2)
+        self.assertEqual(summary["shared_clusters"], 2)
+        self.assertEqual(summary["cross_member_shared_clusters"], 1)
+        self.assertEqual(summary["short_phrase_repeats"], 2)
+
+        by_member = {item["sender_pseudonym"]: item for item in focus["members"]}
+        self.assertEqual(by_member["u_bob"]["group_repeat_count"], 3)
+        self.assertEqual(by_member["u_bob"]["self_repeat_count"], 1)
+        self.assertEqual(by_member["u_bob"]["with_selected_repeat_count"], 1)
+        self.assertEqual(by_member["u_bob"]["against_others_repeat_count"], 1)
+        self.assertEqual(by_member["u_bob"]["by_kind"]["text"], 2)
+        self.assertEqual(by_member["u_bob"]["by_kind"]["media"], 1)
+        self.assertEqual(by_member["u_bob"]["short_phrase_repeats"], 1)
+        self.assertEqual(by_member["u_alice"]["group_repeat_count"], 0)
+        self.assertEqual(by_member["u_alice"]["short_phrase_repeats"], 1)
+
+        pair, = focus["pairwise_overlap"]
+        self.assertEqual((pair["left_sender"], pair["right_sender"]), ("u_alice", "u_bob"))
+        self.assertEqual(pair["shared_clusters"], 1)
+        self.assertEqual(pair["shared_occurrences"], 2)
+        self.assertEqual(pair["by_kind"]["media"], 1)
+        self.assertEqual(focus["clusters"][0]["scope"], "within_selected")
+
+        # Single-member focus on u_bob still captures full-group context (repeating u_other).
+        single_report = ReportComposer().compose(record, snapshot=snapshot, focus_senders=("u_bob",))
+        single_summary = single_report.member_focus["summary"]
+        self.assertEqual(single_summary["group_repeat_messages"], 3)
+        self.assertEqual(single_summary["repeated_others_messages"], 2)
+        self.assertEqual(single_summary["repeated_within_selected_messages"], 1)
+        self.assertEqual(single_summary["internal_duplicate_messages"], 1)
+        self.assertEqual(single_report.member_focus["pairwise_overlap"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -663,6 +663,100 @@ class WorkflowServiceTests(unittest.TestCase):
         slow_service.wait(r2, timeout=5)
         self.assertTrue(slow_wf.delete_run(r2))
 
+    def test_group_ordering_member_list_and_member_focus_workflow(self):
+        groups = [
+            GroupInfo("synthetic-source", "synthetic-account", "g-none-b", "Beta", 1, last_active_at=None),
+            GroupInfo("synthetic-source", "synthetic-account", "g-old", "Alpha", 2, last_active_at=100),
+            GroupInfo("synthetic-source", "synthetic-account", "g-new", "Zeta", 2, last_active_at=500),
+            GroupInfo("synthetic-source", "synthetic-account", "g-none-a", "Aardvark", 1, last_active_at=None),
+        ]
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-new",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-new",
+            message_id="m-1",
+            sender_pseudonym="u_other",
+            sent_at=STAMP,
+            kind="text",
+            text="Quarterly architecture review starts tomorrow at ten.",
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-new",
+            message_id="m-2",
+            sender_pseudonym="u_alice",
+            sent_at=STAMP + timedelta(minutes=1),
+            kind="text",
+            text="Quarterly architecture review starts tomorrow at ten.",
+        ))
+        snap = builder.build()
+        adapter = _FakeAdapter(groups, {"g-new": snap})
+        workflow = WorkflowService(adapter, self.analysis)
+        actions = WorkflowActions(workflow)
+
+        ordered = workflow.list_groups()
+        self.assertEqual(
+            [item.group_id for item in ordered],
+            ["g-new", "g-old", "g-none-a", "g-none-b"],
+        )
+
+        with self.assertRaises(ValueError):
+            WorkflowOptions(consent=True, focus_senders=("system",))
+        with self.assertRaises(ValueError):
+            WorkflowOptions(consent=True, focus_senders=("",))
+
+        members_res = actions.dispatch("chatlens_group_members", {"group_id": "g-new"})
+        self.assertEqual(members_res["group_id"], "g-new")
+        self.assertEqual(len(members_res["members"]), 2)
+
+        preview = actions.dispatch(
+            "chatlens_preview",
+            {
+                "group_id": "g-new",
+                "options": {"consent": False, "focus_senders": ["u_alice"]},
+            },
+        )
+        with self.assertRaises(WorkflowConsentRequired):
+            actions.dispatch(
+                "chatlens_start",
+                {
+                    "preview_id": preview["preview_id"],
+                    "options": {"consent": True, "focus_senders": ["u_other"]},
+                },
+            )
+        run_id = actions.dispatch(
+            "chatlens_start",
+            {
+                "preview_id": preview["preview_id"],
+                "options": {"consent": True, "focus_senders": ["u_alice"]},
+            },
+        )["run_id"]
+        self.analysis.wait(run_id, timeout=10)
+
+        report = actions.dispatch("chatlens_report", {"run_id": run_id})
+        self.assertEqual(report["member_focus"]["selected_senders"], ["u_alice"])
+        self.assertEqual(report["member_focus"]["summary"]["group_repeat_messages"], 1)
+
+        re_focused = actions.dispatch(
+            "chatlens_member_focus",
+            {"run_id": run_id, "focus_senders": ["u_other", "u_alice"]},
+        )
+        self.assertEqual(re_focused["focus_senders"], ["u_other", "u_alice"])
+        self.assertEqual(re_focused["member_focus"]["summary"]["internal_duplicate_messages"], 1)
+
+        cleared = actions.dispatch(
+            "chatlens_member_focus",
+            {"run_id": run_id, "focus_senders": []},
+        )
+        self.assertIsNone(cleared["member_focus"])
+
 
 if __name__ == "__main__":
     unittest.main()
