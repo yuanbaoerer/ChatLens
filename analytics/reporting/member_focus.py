@@ -3,6 +3,10 @@
 Evaluates duplicate clusters detected across the full group snapshot while
 aggregating repetition statistics and pairwise overlap strictly around the
 selected sender pseudonyms (never raw nicknames or wxids).
+
+Forwarded child evidence is collapsed onto its top-level ``chatrecord`` owner
+so one forwarded bundle counts once and repetition is attributed to the member
+who sent the bundle, matching the analyzers' ``top_evidence_id`` behavior.
 """
 from __future__ import annotations
 
@@ -35,24 +39,72 @@ def _zero_kind_counts() -> dict[str, int]:
     return {"media": 0, "forward": 0, "link": 0, "text": 0, "semantic": 0}
 
 
-def _ordered_top_members(
+def _build_evidence_owner_index(
+    snapshot: Snapshot,
+) -> tuple[dict[str, str], dict[str, int], dict[str, str]]:
+    """Map every evidence ID to its top-level message, order and sender.
+
+    Forwarded child evidence belongs to the top-level ``chatrecord`` message
+    that carried it. Repetition is attributed to that message's sender, the
+    same owner the analyzers use when they deduplicate by ``top_evidence_id``.
+    """
+    owner_by_evidence: dict[str, str] = {}
+    order_by_owner: dict[str, int] = {}
+    sender_by_owner: dict[str, str] = {}
+    for index, message in enumerate(snapshot.messages):
+        owner_by_evidence[message.message_id] = message.message_id
+        order_by_owner[message.message_id] = index
+        sender_by_owner[message.message_id] = message.sender_pseudonym
+
+    for message in snapshot.messages:
+        stack = list(message.forward_children)
+        while stack:
+            child = stack.pop()
+            if child.child_id and child.child_id not in owner_by_evidence:
+                owner_by_evidence[child.child_id] = message.message_id
+            stack.extend(child.forward_children)
+    return owner_by_evidence, order_by_owner, sender_by_owner
+
+
+def _ordered_owner_members(
     cluster: Mapping[str, Any],
-    top_order_by_id: Mapping[str, int],
-) -> list[str]:
-    seen: set[str] = set()
-    candidates: list[str] = []
+    owner_by_evidence: Mapping[str, str],
+    order_by_owner: Mapping[str, int],
+) -> list[tuple[str, str]]:
+    """Return ``(owner_id, original_evidence_id)`` in top-level order.
+
+    Nested forwarded evidence is collapsed onto its top-level owner so one
+    forwarded bundle counts once, while the original child ID is retained for
+    local evidence drill-down.
+    """
+    seen_evidence: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    raw_ids: list[str] = []
     rep = cluster.get("representative_evidence_id")
-    if isinstance(rep, str) and rep in top_order_by_id and rep not in seen:
-        seen.add(rep)
-        candidates.append(rep)
+    if isinstance(rep, str):
+        raw_ids.append(rep)
     members = cluster.get("member_evidence_ids")
     if isinstance(members, Sequence) and not isinstance(members, (str, bytes)):
-        for eid in members:
-            if isinstance(eid, str) and eid in top_order_by_id and eid not in seen:
-                seen.add(eid)
-                candidates.append(eid)
-    candidates.sort(key=lambda eid: top_order_by_id[eid])
-    return candidates
+        raw_ids.extend(item for item in members if isinstance(item, str))
+
+    for evidence_id in raw_ids:
+        if evidence_id in seen_evidence:
+            continue
+        owner_id = owner_by_evidence.get(evidence_id)
+        if owner_id is None:
+            continue
+        seen_evidence.add(evidence_id)
+        candidates.append((owner_id, evidence_id))
+    candidates.sort(key=lambda item: order_by_owner[item[0]])
+
+    owners: list[tuple[str, str]] = []
+    seen_owners: set[str] = set()
+    for owner_id, evidence_id in candidates:
+        if owner_id in seen_owners:
+            continue
+        seen_owners.add(owner_id)
+        owners.append((owner_id, evidence_id))
+    return owners
 
 
 def _cluster_extra_label(kind: str, cluster: Mapping[str, Any]) -> str | None:
@@ -89,13 +141,10 @@ def compute_member_focus(
     )[:_MAX_FOCUS_SENDERS]
     focus_set = set(focus_list)
 
-    top_sender_by_id: dict[str, str] = {}
-    top_order_by_id: dict[str, int] = {}
+    owner_by_evidence, order_by_owner, sender_by_owner = _build_evidence_owner_index(snapshot)
     sender_top_ids: dict[str, set[str]] = {sender: set() for sender in focus_list}
 
-    for idx, msg in enumerate(snapshot.messages):
-        top_sender_by_id[msg.message_id] = msg.sender_pseudonym
-        top_order_by_id[msg.message_id] = idx
+    for msg in snapshot.messages:
         if msg.sender_pseudonym in sender_top_ids:
             sender_top_ids[msg.sender_pseudonym].add(msg.message_id)
 
@@ -141,40 +190,51 @@ def compute_member_focus(
                 continue
             if kind == "semantic" and cluster.get("review_required"):
                 continue
-            ordered = _ordered_top_members(cluster, top_order_by_id)
+            ordered = _ordered_owner_members(cluster, owner_by_evidence, order_by_owner)
             if len(ordered) < 2:
                 continue
 
-            dup_set = set(ordered[1:])
-            sel_in_cluster = [eid for eid in ordered if top_sender_by_id[eid] in focus_set]
+            ordered_owners = [owner_id for owner_id, _ in ordered]
+            raw_by_owner = {owner_id: evidence_id for owner_id, evidence_id in ordered}
+            selected_owners = [
+                owner_id for owner_id in ordered_owners
+                if sender_by_owner[owner_id] in focus_set
+            ]
+            # A cluster only exists because an analyzer inspected these owners;
+            # include them in the focused denominator even when the source stage
+            # reported the evidence through a forwarded child ID.
+            selected_analyzed_ids.update(selected_owners)
+            dup_set = set(ordered_owners[1:])
             has_selected_repeat = False
 
-            for pos, eid in enumerate(ordered[1:], start=1):
-                sender = top_sender_by_id[eid]
+            for pos, owner_id in enumerate(ordered_owners[1:], start=1):
+                sender = sender_by_owner[owner_id]
                 if sender not in focus_set:
                     continue
                 has_selected_repeat = True
-                group_repeat_ids.add(eid)
-                overall_kind_ids[kind].add(eid)
-                member_group_ids[sender].add(eid)
-                member_kind_ids[sender][kind].add(eid)
-                append_unique(member_samples[sender], eid, _MAX_SAMPLES)
+                group_repeat_ids.add(owner_id)
+                overall_kind_ids[kind].add(owner_id)
+                member_group_ids[sender].add(owner_id)
+                member_kind_ids[sender][kind].add(owner_id)
+                append_unique(member_samples[sender], raw_by_owner[owner_id], _MAX_SAMPLES)
 
-                earlier_senders = {top_sender_by_id[prev_id] for prev_id in ordered[:pos]}
+                earlier_senders = {
+                    sender_by_owner[prev_id] for prev_id in ordered_owners[:pos]
+                }
                 if sender in earlier_senders:
-                    member_self_ids[sender].add(eid)
+                    member_self_ids[sender].add(owner_id)
                 if any(other in focus_set and other != sender for other in earlier_senders):
-                    member_with_selected_ids[sender].add(eid)
+                    member_with_selected_ids[sender].add(owner_id)
                 if any(other in focus_set for other in earlier_senders):
-                    repeated_within_selected_ids.add(eid)
+                    repeated_within_selected_ids.add(owner_id)
                 else:
-                    member_others_ids[sender].add(eid)
-                    repeated_others_ids.add(eid)
+                    member_others_ids[sender].add(owner_id)
+                    repeated_others_ids.add(owner_id)
 
-            distinct_sel = sorted({top_sender_by_id[eid] for eid in sel_in_cluster})
-            if len(sel_in_cluster) >= 2:
+            distinct_sel = sorted({sender_by_owner[owner_id] for owner_id in selected_owners})
+            if len(selected_owners) >= 2:
                 shared_cluster_count += 1
-                internal_duplicate_ids.update(sel_in_cluster[1:])
+                internal_duplicate_ids.update(selected_owners[1:])
                 if len(distinct_sel) >= 2:
                     cross_member_shared_clusters += 1
                     if track_pairwise:
@@ -193,8 +253,8 @@ def compute_member_focus(
                                     }
                                     pair_state[pair_key] = entry
                                 pair_eids = [
-                                    eid for eid in sel_in_cluster
-                                    if top_sender_by_id[eid] in (left_sender, right_sender)
+                                    raw_by_owner[owner_id] for owner_id in selected_owners
+                                    if sender_by_owner[owner_id] in (left_sender, right_sender)
                                 ]
                                 entry["shared_clusters"] += 1
                                 entry["shared_occurrences"] += len(pair_eids)
@@ -202,28 +262,29 @@ def compute_member_focus(
                                 for eid in pair_eids:
                                     append_unique(entry["sample_evidence_ids"], eid, _MAX_PAIR_SAMPLES)
 
-            if has_selected_repeat or len(sel_in_cluster) >= 2:
+            if has_selected_repeat or len(selected_owners) >= 2:
                 sample_ids: list[str] = []
-                append_unique(sample_ids, ordered[0], _MAX_SAMPLES)
-                for eid in sel_in_cluster:
-                    append_unique(sample_ids, eid, _MAX_SAMPLES)
+                append_unique(sample_ids, raw_by_owner[ordered_owners[0]], _MAX_SAMPLES)
+                for owner_id in selected_owners:
+                    append_unique(sample_ids, raw_by_owner[owner_id], _MAX_SAMPLES)
                 relevant_clusters.append({
                     "cluster_id": str(cluster.get("cluster_id") or ""),
                     "kind": kind,
                     "relation": str(cluster.get("relation") or cluster.get("content_kind") or kind),
-                    "scope": "within_selected" if len(sel_in_cluster) >= 2 else "against_group",
+                    "scope": "within_selected" if len(selected_owners) >= 2 else "against_group",
                     "occurrence_count": int(
                         cluster.get("occurrence_count")
                         or cluster.get("reuse_frequency")
                         or len(ordered)
                     ),
-                    "selected_occurrence_count": len(sel_in_cluster),
-                    "selected_repeat_count": sum(1 for eid in sel_in_cluster if eid in dup_set),
-                    "selected_senders": distinct_sel,
-                    "unique_sender_count": int(
-                        cluster.get("unique_sender_count")
-                        or len({top_sender_by_id[eid] for eid in ordered})
+                    "selected_occurrence_count": len(selected_owners),
+                    "selected_repeat_count": sum(
+                        1 for owner_id in selected_owners if owner_id in dup_set
                     ),
+                    "selected_senders": distinct_sel,
+                    "unique_sender_count": len({
+                        sender_by_owner[owner_id] for owner_id in ordered_owners
+                    }),
                     "extra_label": _cluster_extra_label(kind, cluster),
                     "first_seen": cluster.get("first_seen"),
                     "last_seen": cluster.get("last_seen"),
@@ -234,14 +295,14 @@ def compute_member_focus(
         for cluster in short_phrase_clusters:
             if not isinstance(cluster, Mapping):
                 continue
-            ordered = _ordered_top_members(cluster, top_order_by_id)
+            ordered = _ordered_owner_members(cluster, owner_by_evidence, order_by_owner)
             if len(ordered) < 2:
                 continue
-            for eid in ordered[1:]:
-                sender = top_sender_by_id[eid]
+            for owner_id, _evidence_id in ordered[1:]:
+                sender = sender_by_owner[owner_id]
                 if sender in focus_set:
-                    overall_short_ids.add(eid)
-                    member_short_ids[sender].add(eid)
+                    overall_short_ids.add(owner_id)
+                    member_short_ids[sender].add(owner_id)
 
     repeated_others_ids -= repeated_within_selected_ids
 

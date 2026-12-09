@@ -563,6 +563,163 @@ class ReportComposerTests(unittest.TestCase):
         self.assertEqual(single_summary["internal_duplicate_messages"], 1)
         self.assertEqual(single_report.member_focus["pairwise_overlap"], [])
 
+    def test_member_focus_rolls_forwarded_child_duplicates_up_to_owner(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-forward-focus",
+            timezone_name="Asia/Shanghai",
+        )
+        duplicate_text = "Forwarded release checklist stays unchanged across every copy."
+        unique_first = "Only in the first forwarded bundle."
+        unique_second = "Only in the second forwarded bundle."
+
+        def add_forward(message_id: str, sender: str, offset: int, texts: list[str]) -> None:
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-forward-focus",
+                message_id=message_id,
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(minutes=offset),
+                kind="chatrecord",
+                text="Thread",
+                forward_children=tuple(
+                    ForwardChild(
+                        child_id=f"{message_id}/f{index}",
+                        sender_pseudonym="u_original_author",
+                        sent_at=STAMP + timedelta(minutes=offset),
+                        kind="text",
+                        text=text,
+                    )
+                    for index, text in enumerate(texts)
+                ),
+            ))
+
+        # The first bundle repeats the same child text twice internally; the
+        # second bundle repeats it once. Repetition must be counted per bundle,
+        # not per child evidence ID.
+        add_forward("fwd-a", "u_a", 0, [duplicate_text, duplicate_text, unique_first])
+        add_forward("fwd-b", "u_b", 1, [duplicate_text, unique_second])
+        snapshot = builder.build()
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = AnalysisService(default_registry(), Path(tmp) / "ws")
+        self.addCleanup(service.close)
+        run_id = service.submit(snapshot)
+        record = service.wait(run_id, timeout=10)
+        self.assertEqual(record.status, RunStatus.succeeded)
+
+        report = ReportComposer().compose(
+            record,
+            snapshot=snapshot,
+            focus_senders=("u_a", "u_b"),
+        )
+        focus = report.member_focus
+        self.assertIsNotNone(focus)
+        summary = focus["summary"]
+        self.assertEqual(summary["selected_analyzed_messages"], 2)
+        self.assertEqual(summary["group_repeat_messages"], 1)
+        self.assertAlmostEqual(summary["group_duplicate_rate"], 0.5)
+        self.assertEqual(summary["repeated_within_selected_messages"], 1)
+        self.assertEqual(summary["repeated_others_messages"], 0)
+        self.assertEqual(summary["shared_clusters"], 1)
+        self.assertEqual(summary["internal_duplicate_messages"], 1)
+        self.assertEqual(summary["by_kind"]["text"], 1)
+
+        by_member = {item["sender_pseudonym"]: item for item in focus["members"]}
+        self.assertEqual(by_member["u_a"]["group_repeat_count"], 0)
+        self.assertEqual(by_member["u_b"]["group_repeat_count"], 1)
+        self.assertEqual(by_member["u_b"]["analyzed_messages"], 1)
+        self.assertEqual(by_member["u_b"]["with_selected_repeat_count"], 1)
+        self.assertEqual(by_member["u_b"]["against_others_repeat_count"], 0)
+        self.assertIn("fwd-b/f0", by_member["u_b"]["sample_evidence_ids"])
+
+        pair, = focus["pairwise_overlap"]
+        self.assertEqual((pair["left_sender"], pair["right_sender"]), ("u_a", "u_b"))
+        self.assertEqual(pair["shared_clusters"], 1)
+        self.assertEqual(pair["shared_occurrences"], 2)
+        self.assertIn("fwd-a/f0", pair["sample_evidence_ids"])
+        self.assertIn("fwd-b/f0", pair["sample_evidence_ids"])
+
+        cluster = focus["clusters"][0]
+        self.assertEqual(cluster["occurrence_count"], 3)
+        self.assertEqual(cluster["selected_occurrence_count"], 2)
+        self.assertEqual(cluster["selected_repeat_count"], 1)
+        self.assertEqual(cluster["selected_senders"], ["u_a", "u_b"])
+        self.assertEqual(cluster["unique_sender_count"], 2)
+        self.assertIn("fwd-b/f0", cluster["sample_evidence_ids"])
+
+    def test_member_focus_maps_nested_forward_child_evidence(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-nested-focus",
+            timezone_name="Asia/Shanghai",
+        )
+
+        def add_nested_forward(message_id: str, sender: str, offset: int, nested_id: str) -> None:
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-nested-focus",
+                message_id=message_id,
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(minutes=offset),
+                kind="chatrecord",
+                text="Thread",
+                forward_children=(
+                    ForwardChild(
+                        child_id=f"{message_id}/outer",
+                        sender_pseudonym="u_original_author",
+                        sent_at=STAMP + timedelta(minutes=offset),
+                        kind="chatrecord",
+                        text="",
+                        forward_children=(
+                            ForwardChild(
+                                child_id=nested_id,
+                                sender_pseudonym="u_original_author",
+                                sent_at=STAMP + timedelta(minutes=offset),
+                                kind="text",
+                                text="Nested forwarded duplicate text.",
+                            ),
+                        ),
+                    ),
+                ),
+            ))
+
+        add_nested_forward("nested-a", "u_a", 0, "nested-a/outer/inner")
+        add_nested_forward("nested-b", "u_b", 1, "nested-b/outer/inner")
+        snapshot = builder.build()
+        cluster = {
+            "cluster_id": "nested-cluster",
+            "representative_evidence_id": "nested-a/outer/inner",
+            "member_evidence_ids": ["nested-a/outer/inner", "nested-b/outer/inner"],
+            "occurrence_count": 2,
+            "unique_sender_count": 1,
+            "first_seen": None,
+            "last_seen": None,
+        }
+
+        focus = compute_member_focus(
+            snapshot,
+            duplicate_clusters={"text": (cluster,)},
+            short_phrase_clusters=(),
+            focus_senders=("u_a", "u_b"),
+            eligible_top_ids=set(),
+            analyzed_top_ids=set(),
+        )
+        summary = focus["summary"]
+        self.assertEqual(summary["selected_analyzed_messages"], 2)
+        self.assertEqual(summary["group_repeat_messages"], 1)
+        self.assertEqual(summary["shared_clusters"], 1)
+
+        by_member = {item["sender_pseudonym"]: item for item in focus["members"]}
+        self.assertEqual(by_member["u_a"]["group_repeat_count"], 0)
+        self.assertEqual(by_member["u_b"]["group_repeat_count"], 1)
+        self.assertIn("nested-b/outer/inner", by_member["u_b"]["sample_evidence_ids"])
+        self.assertEqual(focus["clusters"][0]["unique_sender_count"], 2)
+
     def test_member_focus_reports_pairwise_limits(self):
         builder = SnapshotBuilder(
             source_id="synthetic-source",
