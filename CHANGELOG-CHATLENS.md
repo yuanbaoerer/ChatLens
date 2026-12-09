@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-09
+
+### 成员聚焦修正转发子消息重复归因（`fix/member-focus-forwarded-evidence`）
+- 转发包内的文本/图片/链接/队形短句重复现在归因到顶层 `chatrecord` 发送者，并按顶层消息去重；同一转发包内的重复子项不再重复计数。
+- 证据样本保留原始子消息 ID，成员重复率、两两重合与关联簇的 selected 计数统一按顶层 owner 计算。
+- 回归：新增合成 `chatrecord` 与嵌套转发用例；Analytics 375 tests OK（1 skip），8 个 Moect baseline tests OK。
+
+---
+
 ## 2026-12-08
 
 ### 群活跃排序、成员重复度聚焦与 OpenCode 目录过滤（`64cf4b9`）
