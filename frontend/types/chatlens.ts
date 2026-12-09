@@ -286,8 +286,10 @@ export interface ChatlensProviderModelsResult{
   endpoint_host:string
   models_url:string
   total_catalog_count?:number
+  compatible_count?:number
   filtered_out_count?:number
   filter_fallback?:boolean
+  models_truncated?:boolean
 }
 
 export interface ChatlensProviderTestResult{

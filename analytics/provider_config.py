@@ -847,8 +847,7 @@ class ProviderSettingsStore:
         if not isinstance(items, list):
             raise ProviderSettingsError("模型列表响应缺少 data/models 数组")
 
-        models: list[str] = []
-        seen_compatible: set[str] = set()
+        compatible_ids: set[str] = set()
         seen_all: set[str] = set()
         for item in items:
             model_id: Any = None
@@ -861,29 +860,30 @@ class ProviderSettingsStore:
                 if not cleaned_id:
                     continue
                 seen_all.add(cleaned_id)
-                if (
-                    _is_compatible_model_item(kind, item)
-                    and cleaned_id not in seen_compatible
-                    and len(models) < _MAX_MODELS_COUNT
-                ):
-                    seen_compatible.add(cleaned_id)
-                    models.append(cleaned_id)
-        models.sort()
+                if _is_compatible_model_item(kind, item):
+                    compatible_ids.add(cleaned_id)
         total_catalog_count = len(seen_all)
-        filtered_out_count = max(0, total_catalog_count - len(seen_compatible))
-        filter_fallback = False
-        if total_catalog_count > 0 and not models:
-            # Unknown catalog shape: keep every advertised model visible instead of
-            # silently presenting an empty list the user cannot pick from.
+        compatible_count = len(compatible_ids)
+        filtered_out_count = max(0, total_catalog_count - compatible_count)
+        filter_fallback = total_catalog_count > 0 and compatible_count == 0
+        if filter_fallback:
+            # Unknown catalog shape: keep models visible instead of silently
+            # presenting an empty list the user cannot pick from.
+            visible_count = total_catalog_count
             models = sorted(seen_all)[:_MAX_MODELS_COUNT]
-            filter_fallback = True
+        else:
+            visible_count = compatible_count
+            models = sorted(compatible_ids)[:_MAX_MODELS_COUNT]
+        models_truncated = visible_count > _MAX_MODELS_COUNT
         return {
             "models": models,
             "endpoint_host": host,
             "models_url": selected_url,
             "total_catalog_count": total_catalog_count,
+            "compatible_count": compatible_count,
             "filtered_out_count": filtered_out_count,
             "filter_fallback": filter_fallback,
+            "models_truncated": models_truncated,
         }
 
     def test_provider(

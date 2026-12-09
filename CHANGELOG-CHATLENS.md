@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 模型目录截断计数（`fix/provider-catalog-truncation`）
+- 兼容模型超过 200 个时，`filtered_out_count` 只统计真正不兼容的模型；新增 `compatible_count` 与 `models_truncated`。
+- 设置页在目录被截断时显示“兼容模型共 N 个，仅显示前 200 个”，协议字段无法识别时的全量回退也会标注总数。
+- 回归：新增 250 个兼容模型 + 1 个不兼容模型的目录用例，校验返回上限、兼容计数、过滤计数与截断标志；Analytics 全量测试与前端构建通过。
+
 ### 分析流程性能缓存（`fix/analytics-cache-performance`）
 - 成员聚焦结果写入运行工作区缓存，按 snapshot、focus 列表与 `REPORT_VERSION` 校验；重启后打开聚焦报告不再为计算聚焦而重建整份 snapshot。
 - 成员列表增加默认 15 秒、有界 TTL 缓存，按群与时间范围复用，吸收 GUI 的重复请求；适配器直接支持列出成员时不再先扫描整份群列表。
