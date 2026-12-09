@@ -327,6 +327,7 @@ export interface ChatlensMemberFocusSummary{
   by_kind:Record<string,number>
   pairwise_skipped:boolean
   pairwise_truncated:boolean
+  clusters_truncated:boolean
 }
 
 export interface ChatlensMemberFocusItem{

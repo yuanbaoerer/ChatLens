@@ -565,6 +565,7 @@ function MemberFocusSection({
 
       {focus.clusters.length>0&&<div className="space-y-2">
         <h4 className="text-xs font-medium text-muted-foreground">关联重复明细（前 {focus.clusters.length} 组）</h4>
+        {focus.summary.clusters_truncated&&<p className="text-[11px] text-muted-foreground">仅显示前 {focus.clusters.length} 组关联重复。</p>}
         <div className="space-y-2">{focus.clusters.map(item=><div key={`${item.kind}-${item.cluster_id}`} className={subCard}>
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
