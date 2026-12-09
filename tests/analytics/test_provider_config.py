@@ -406,6 +406,27 @@ class ProviderSettingsStoreTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if self.path == "/large/v1/models":
+                    items = [
+                        {
+                            "id": f"model-{index:03d}",
+                            "type": "chat",
+                            "api": {"chat-completions": {}},
+                        }
+                        for index in range(250)
+                    ]
+                    items.append({
+                        "id": "embedding-only",
+                        "type": "embedding",
+                        "api": {"embeddings": {}},
+                    })
+                    body = json.dumps({"data": items}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path == "/protected/v1/models":
                     self.send_response(401)
                     self.send_header("Content-Length", "0")
@@ -431,7 +452,9 @@ class ProviderSettingsStoreTests(unittest.TestCase):
         })
         self.assertEqual(gen_res["models"], ["deepseek-v4.1-flash", "glm-5.3"])
         self.assertEqual(gen_res["total_catalog_count"], 7)
+        self.assertEqual(gen_res["compatible_count"], 2)
         self.assertEqual(gen_res["filtered_out_count"], 5)
+        self.assertFalse(gen_res["models_truncated"])
 
         # Decision falls back from /systemone/v1/models (404) -> /openai/v1/models and filters to systemone.
         dec_res = store.fetch_models("decision", {
@@ -442,7 +465,9 @@ class ProviderSettingsStoreTests(unittest.TestCase):
         self.assertEqual(dec_res["models"], ["jev-1.14"])
         self.assertTrue(dec_res["models_url"].endswith("/inference/go/openai/v1/models"))
         self.assertEqual(dec_res["total_catalog_count"], 7)
+        self.assertEqual(dec_res["compatible_count"], 1)
         self.assertEqual(dec_res["filtered_out_count"], 6)
+        self.assertFalse(dec_res["models_truncated"])
 
         # Generic OpenAI-compatible catalog without api/type keeps every ID untouched.
         generic_res = store.fetch_models("generation", {
@@ -463,6 +488,22 @@ class ProviderSettingsStoreTests(unittest.TestCase):
         self.assertEqual(fallback_res["models"], ["claude-haiku-5-5", "gpt-6-luna"])
         self.assertEqual(fallback_res["total_catalog_count"], 2)
         self.assertTrue(fallback_res["filter_fallback"])
+        self.assertEqual(fallback_res["compatible_count"], 0)
+
+        # Compatible models beyond the display cap stay compatible in the counts;
+        # only the returned list is truncated.
+        large_res = store.fetch_models("generation", {
+            "profile": "openai-compatible",
+            "endpoint": f"{base}/large/v1/chat/completions",
+            "model": "model-000",
+        })
+        self.assertEqual(len(large_res["models"]), 200)
+        self.assertEqual(large_res["models"][0], "model-000")
+        self.assertEqual(large_res["models"][-1], "model-199")
+        self.assertEqual(large_res["total_catalog_count"], 251)
+        self.assertEqual(large_res["compatible_count"], 250)
+        self.assertEqual(large_res["filtered_out_count"], 1)
+        self.assertTrue(large_res["models_truncated"])
 
         # Auth-protected endpoints without a key return an explicit API key hint instead of failing silently.
         with self.assertRaises(ProviderSettingsError) as auth_err:

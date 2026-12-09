@@ -147,14 +147,21 @@ function ProviderCard({
         setModelMismatchWarning(`当前填写的模型「${currentModel}」不在服务端兼容列表中，请从上方下拉重新选择或核对模型 ID`)
       }
       const filteredOut=Number(result.filtered_out_count||0)
+      const compatibleCount=Number(result.compatible_count??models.length)
+      const totalCount=Number(result.total_catalog_count??models.length)
+      const truncated=Boolean(result.models_truncated)
       const protocolName=kind==='generation'?'chat-completions':'systemone'
       let msg:string
       if(result.filter_fallback&&models.length>0){
-        msg=`连接 ${result.endpoint_host} 成功，但未能识别模型协议字段，已显示全部 ${models.length} 个目录模型；请自行核对是否兼容 ${protocolName}`
+        const visible=truncated
+          ? `已显示前 ${models.length} 个目录模型（共 ${totalCount} 个）`
+          : `已显示全部 ${models.length} 个目录模型`
+        msg=`连接 ${result.endpoint_host} 成功，但未能识别模型协议字段，${visible}；请自行核对是否兼容 ${protocolName}`
       }else{
         const filterNote=filteredOut>0?`（已过滤 ${filteredOut} 个非 ${protocolName} 模型）`:''
+        const truncNote=truncated?`（兼容模型共 ${compatibleCount} 个，仅显示前 ${models.length} 个）`:''
         msg=models.length>0
-          ? `已从 ${result.endpoint_host} 拉取 ${models.length} 个兼容模型${filterNote}，可在上方快捷搜索选择`
+          ? `已从 ${result.endpoint_host} 拉取 ${models.length} 个兼容模型${filterNote}${truncNote}，可在上方快捷搜索选择`
           : `连接 ${result.endpoint_host} 成功，但未发现兼容 ${protocolName} 协议的可用模型`
       }
       setProbeNotice(msg)
