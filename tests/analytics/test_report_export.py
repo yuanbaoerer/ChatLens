@@ -357,6 +357,99 @@ class ReportExportTests(unittest.TestCase):
         self.assertNotIn("u_bob_secret", exported_html)
         self.assertNotIn("secret.example.org", exported_html)
 
+    def test_member_focus_export_renders_all_members_and_truncation_notes(self):
+        members = [
+            {
+                "sender_pseudonym": f"u_export_member_{index}",
+                "total_messages": 1,
+                "eligible_messages": 1,
+                "analyzed_messages": 1,
+                "group_repeat_count": 0,
+                "group_duplicate_rate": 0.0,
+                "self_repeat_count": 0,
+                "with_selected_repeat_count": 0,
+                "against_others_repeat_count": 0,
+                "by_kind": {"text": 0},
+                "short_phrase_repeats": 0,
+                "sample_evidence_ids": [],
+            }
+            for index in range(21)
+        ]
+        member_focus = {
+            "mode": "group_context",
+            "selected_senders": [item["sender_pseudonym"] for item in members],
+            "summary": {
+                "selected_member_count": 21,
+                "selected_top_level_messages": 21,
+                "selected_eligible_messages": 21,
+                "selected_analyzed_messages": 21,
+                "group_repeat_messages": 1,
+                "group_duplicate_rate": 1 / 21,
+                "repeated_others_messages": 0,
+                "repeated_within_selected_messages": 1,
+                "internal_duplicate_messages": 1,
+                "internal_duplicate_rate": 1 / 21,
+                "shared_clusters": 1,
+                "cross_member_shared_clusters": 1,
+                "short_phrase_repeats": 0,
+                "by_kind": {"text": 1},
+                "pairwise_skipped": False,
+                "pairwise_truncated": True,
+                "clusters_truncated": True,
+            },
+            "members": members,
+            "pairwise_overlap": [{
+                "left_sender": "u_export_member_0",
+                "right_sender": "u_export_member_1",
+                "shared_clusters": 1,
+                "shared_occurrences": 2,
+                "by_kind": {"text": 1},
+                "sample_evidence_ids": [],
+            }],
+            "clusters": [{
+                "cluster_id": "export-limit-cluster",
+                "kind": "text",
+                "relation": "exact_duplicate",
+                "scope": "within_selected",
+                "occurrence_count": 2,
+                "selected_occurrence_count": 2,
+                "selected_repeat_count": 1,
+                "selected_senders": ["u_export_member_0", "u_export_member_1"],
+                "unique_sender_count": 2,
+                "extra_label": None,
+                "first_seen": None,
+                "last_seen": None,
+                "sample_evidence_ids": [],
+            }],
+        }
+        report = replace(self._compose_report(), member_focus=member_focus)
+
+        exported_html = export_report_html(
+            report,
+            ExportOptions(redact=True, include_member_pseudonyms=False),
+        )
+        self.assertIn("member_#21", exported_html)
+        self.assertIn("Only the first 30 pairwise overlaps are shown.", exported_html)
+        self.assertIn("Only the first 20 related duplicate clusters are shown.", exported_html)
+
+        skipped_focus = {
+            **member_focus,
+            "summary": {
+                **member_focus["summary"],
+                "pairwise_skipped": True,
+                "pairwise_truncated": False,
+            },
+            "pairwise_overlap": [],
+        }
+        skipped_html = export_report_html(
+            replace(report, member_focus=skipped_focus),
+            ExportOptions(redact=True, include_member_pseudonyms=False),
+        )
+        self.assertIn(
+            "Pairwise overlap is not calculated when more than 10 members are selected.",
+            skipped_html,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

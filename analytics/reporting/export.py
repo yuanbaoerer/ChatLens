@@ -509,7 +509,7 @@ def export_report_html(
             item for item in focus.get("members", ()) if isinstance(item, dict)
         ]
         focus_member_rows = []
-        for item in focus_members[:20]:
+        for item in focus_members:
             kinds = item.get("by_kind") if isinstance(item.get("by_kind"), dict) else {}
             kind_text = ", ".join(f"{key}={value}" for key, value in kinds.items() if value)
             focus_member_rows.append(
@@ -561,21 +561,44 @@ def export_report_html(
                 "</tr>"
             )
 
+        pairwise_note = ""
+        if focus_summary.get("pairwise_skipped"):
+            pairwise_note = (
+                "<p>Pairwise overlap is not calculated when more than 10 members "
+                "are selected.</p>"
+            )
+        elif focus_summary.get("pairwise_truncated"):
+            pairwise_note = "<p>Only the first 30 pairwise overlaps are shown.</p>"
         pairwise_html = ""
-        if focus_pair_rows:
+        if focus_pair_rows or pairwise_note:
+            pairwise_table = ""
+            if focus_pair_rows:
+                pairwise_table = (
+                    "<table><thead><tr><th>Member A</th><th>Member B</th><th>Shared Clusters</th>"
+                    "<th>Shared Occurrences</th><th>Kinds</th></tr></thead>"
+                    f"<tbody>{''.join(focus_pair_rows)}</tbody></table>"
+                )
             pairwise_html = (
                 "<h3>Pairwise Overlap</h3>"
-                "<table><thead><tr><th>Member A</th><th>Member B</th><th>Shared Clusters</th>"
-                "<th>Shared Occurrences</th><th>Kinds</th></tr></thead>"
-                f"<tbody>{''.join(focus_pair_rows)}</tbody></table>"
+                f"{pairwise_note}{pairwise_table}"
+            )
+        clusters_note = ""
+        if focus_summary.get("clusters_truncated"):
+            clusters_note = (
+                "<p>Only the first 20 related duplicate clusters are shown.</p>"
             )
         clusters_html = ""
-        if focus_cluster_rows:
+        if focus_cluster_rows or clusters_note:
+            clusters_table = ""
+            if focus_cluster_rows:
+                clusters_table = (
+                    "<table><thead><tr><th>Kind</th><th>Scope</th><th>Selected / Total</th>"
+                    "<th>Selected Senders</th><th>Label</th></tr></thead>"
+                    f"<tbody>{''.join(focus_cluster_rows)}</tbody></table>"
+                )
             clusters_html = (
                 "<h3>Related Duplicate Clusters</h3>"
-                "<table><thead><tr><th>Kind</th><th>Scope</th><th>Selected / Total</th>"
-                "<th>Selected Senders</th><th>Label</th></tr></thead>"
-                f"<tbody>{''.join(focus_cluster_rows)}</tbody></table>"
+                f"{clusters_note}{clusters_table}"
             )
         focus_section = (
             '<section class="card">'

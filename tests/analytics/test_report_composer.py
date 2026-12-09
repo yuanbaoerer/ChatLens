@@ -720,6 +720,49 @@ class ReportComposerTests(unittest.TestCase):
         self.assertIn("nested-b/outer/inner", by_member["u_b"]["sample_evidence_ids"])
         self.assertEqual(focus["clusters"][0]["unique_sender_count"], 2)
 
+    def test_member_focus_reports_cluster_truncation(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-cluster-limit",
+            timezone_name="Asia/Shanghai",
+        )
+        for index, sender in enumerate(("u_a", "u_b")):
+            builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="g-cluster-limit",
+                message_id=f"cluster-limit-{index}",
+                sender_pseudonym=sender,
+                sent_at=STAMP + timedelta(seconds=index),
+                kind="text",
+                text=f"cluster limit message {index}",
+            ))
+        snapshot = builder.build()
+        clusters = tuple(
+            {
+                "cluster_id": f"limit-cluster-{index:02d}",
+                "representative_evidence_id": "cluster-limit-0",
+                "member_evidence_ids": ["cluster-limit-0", "cluster-limit-1"],
+                "occurrence_count": 2,
+                "unique_sender_count": 2,
+                "first_seen": None,
+                "last_seen": None,
+            }
+            for index in range(21)
+        )
+
+        focus = compute_member_focus(
+            snapshot,
+            duplicate_clusters={"text": clusters},
+            short_phrase_clusters=(),
+            focus_senders=("u_a", "u_b"),
+            eligible_top_ids=set(),
+            analyzed_top_ids=set(),
+        )
+        self.assertTrue(focus["summary"]["clusters_truncated"])
+        self.assertEqual(len(focus["clusters"]), 20)
+
     def test_member_focus_reports_pairwise_limits(self):
         builder = SnapshotBuilder(
             source_id="synthetic-source",

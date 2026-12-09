@@ -343,6 +343,7 @@ def compute_member_focus(
     pairwise_truncated = len(pairwise_all) > _MAX_PAIRWISE
     pairwise_list = pairwise_all[:_MAX_PAIRWISE]
 
+    clusters_truncated = len(relevant_clusters) > _MAX_CLUSTERS
     relevant_clusters.sort(
         key=lambda item: (
             item["scope"] != "within_selected",
@@ -375,6 +376,7 @@ def compute_member_focus(
             "by_kind": overall_by_kind,
             "pairwise_skipped": not track_pairwise,
             "pairwise_truncated": pairwise_truncated,
+            "clusters_truncated": clusters_truncated,
         },
         "members": members_list,
         "pairwise_overlap": pairwise_list,

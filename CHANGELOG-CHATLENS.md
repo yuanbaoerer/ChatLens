@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 成员聚焦导出完整性（`fix/member-focus-export-truncation`）
+- HTML 导出渲染全部聚焦成员（最多 50 名），不再静默截断到 20 名。
+- 两两重合被跳过或截断、关联重复簇被截断时，HTML 导出与界面显式标注；报告新增 `clusters_truncated`。
+- 回归：新增 21 名成员导出与 21 个关联簇截断用例；Analytics 377 tests OK（1 skip），前端 `tsc --noEmit` 与 Vite build 通过。
+
 ### 成员聚焦修正转发子消息重复归因（`fix/member-focus-forwarded-evidence`）
 - 转发包内的文本/图片/链接/队形短句重复现在归因到顶层 `chatrecord` 发送者，并按顶层消息去重；同一转发包内的重复子项不再重复计数。
 - 证据样本保留原始子消息 ID，成员重复率、两两重合与关联簇的 selected 计数统一按顶层 owner 计算。
