@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 报告 schema 版本与成员聚焦口径（`fix/report-schema-version`）
+- `REPORT_VERSION` 从 `cl-12-v1` 升至 `cl-12-v2`，覆盖 `member_focus` 与 `clusters_truncated` 等新增字段；聚焦缓存随报告版本失效。
+- `docs/chatlens/03-data-model.md` 补充成员聚焦指标定义：顶层 owner 去重、转发子证据归并、分母口径、两两/簇截断与证据样本保留规则。
+- 回归：报告 composer 测试锁定 `cl-12-v2`、导出 `report_version` 与 `clusters_truncated` 字段。
+
 ### 模型目录截断计数（`fix/provider-catalog-truncation`）
 - 兼容模型超过 200 个时，`filtered_out_count` 只统计真正不兼容的模型；新增 `compatible_count` 与 `models_truncated`。
 - 设置页在目录被截断时显示“兼容模型共 N 个，仅显示前 200 个”，协议字段无法识别时的全量回退也会标注总数。

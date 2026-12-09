@@ -535,6 +535,10 @@ class ReportComposerTests(unittest.TestCase):
         self.assertEqual(summary["shared_clusters"], 2)
         self.assertEqual(summary["cross_member_shared_clusters"], 1)
         self.assertEqual(summary["short_phrase_repeats"], 2)
+        self.assertEqual(report.report_version, "cl-12-v2")
+        payload = report.to_dict()
+        self.assertEqual(payload["report_version"], "cl-12-v2")
+        self.assertFalse(payload["member_focus"]["summary"]["clusters_truncated"])
 
         by_member = {item["sender_pseudonym"]: item for item in focus["members"]}
         self.assertEqual(by_member["u_bob"]["group_repeat_count"], 3)
