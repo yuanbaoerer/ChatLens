@@ -55,6 +55,7 @@ from analytics.reporting.export import (
     write_report_export,
 )
 from analytics.reporting.report import (
+    REPORT_VERSION,
     AnalysisReport,
     EvidenceRecord,
     ReportComposer,
@@ -77,7 +78,12 @@ _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed",
 _QUOTE_SELECTION_FILE = "selected-quotes.json"
 _BANTER_CACHE_FILE = "banter-cache.json"
 _FOCUS_SENDERS_FILE = "focus-senders.json"
+# Bump when member-focus semantics or report schema change.
+_MEMBER_FOCUS_CACHE_FILE = "member-focus-cache.json"
+_MEMBER_FOCUS_CACHE_VERSION = "member-focus-v1"
 _MAX_FOCUS_SENDERS = 50
+_DEFAULT_MEMBER_CACHE_TTL_SECONDS = 15.0
+_DEFAULT_MAX_MEMBER_CACHE_ENTRIES = 32
 
 
 class WorkflowError(RuntimeError):
@@ -593,6 +599,8 @@ class WorkflowService:
         utc_offset_minutes: int | None = None,
         redact_terms: Sequence[str] = (),
         max_snapshot_cache: int = 4,
+        member_cache_ttl_seconds: float = _DEFAULT_MEMBER_CACHE_TTL_SECONDS,
+        max_member_cache_entries: int = _DEFAULT_MAX_MEMBER_CACHE_ENTRIES,
     ) -> None:
         for name in ("list_groups", "build_snapshot"):
             if not callable(getattr(source, name, None)):
@@ -608,6 +616,18 @@ class WorkflowService:
             raise ValueError("preview_ttl_seconds must be a positive finite number")
         max_previews = _bounded_int("max_previews", max_previews, 1, 32)
         max_snapshot_cache = _bounded_int("max_snapshot_cache", max_snapshot_cache, 1, 64)
+        if (
+            isinstance(member_cache_ttl_seconds, bool)
+            or not isinstance(member_cache_ttl_seconds, (int, float))
+            or not math.isfinite(float(member_cache_ttl_seconds))
+            or not 0 <= float(member_cache_ttl_seconds) <= 3600
+        ):
+            raise ValueError(
+                "member_cache_ttl_seconds must be a finite number between 0 and 3600"
+            )
+        max_member_cache_entries = _bounded_int(
+            "max_member_cache_entries", max_member_cache_entries, 1, 256
+        )
         if decision_provider is not None and (
             not callable(getattr(decision_provider, "capabilities", None))
             or not callable(getattr(decision_provider, "evaluate", None))
@@ -664,10 +684,16 @@ class WorkflowService:
         self._utc_offset_minutes = utc_offset_minutes
         self._redact_terms = tuple(cleaned_terms)
         self._max_snapshot_cache = max_snapshot_cache
+        self._member_cache_ttl_seconds = float(member_cache_ttl_seconds)
+        self._max_member_cache_entries = max_member_cache_entries
         self._lock = threading.RLock()
         self._previews: dict[str, _PreviewEntry] = {}
         self._run_snapshots: dict[str, Snapshot] = {}
         self._run_ai_requests: dict[str, tuple[str, ...]] = {}
+        self._member_cache: dict[
+            tuple[str, str | None, str | None],
+            tuple[datetime, tuple[dict[str, Any], ...]],
+        ] = {}
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -995,6 +1021,7 @@ class WorkflowService:
         cleaned = _normalize_focus_senders(focus_senders, error_cls=WorkflowError)
         if not cleaned:
             path.unlink(missing_ok=True)
+            self._member_focus_cache_path(run_id).unlink(missing_ok=True)
             return
         ensure_private_directory(path.parent, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
@@ -1009,6 +1036,68 @@ class WorkflowService:
         ensure_private_file(temporary)
         os.replace(temporary, path)
         ensure_private_file(path)
+
+    def _member_focus_cache_path(self, run_id: str) -> Path:
+        return self.analysis_service.run_workspace(run_id) / _MEMBER_FOCUS_CACHE_FILE
+
+    def _read_member_focus_cache(
+        self,
+        record: RunRecord,
+        focus_senders: Sequence[str],
+    ) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(
+                self._member_focus_cache_path(record.run_id).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        expected_senders = list(focus_senders)
+        if (
+            payload.get("version") != _MEMBER_FOCUS_CACHE_VERSION
+            or payload.get("snapshot_id") != record.snapshot_id
+            or payload.get("report_version") != REPORT_VERSION
+            or payload.get("focus_senders") != expected_senders
+        ):
+            return None
+        member_focus = payload.get("member_focus")
+        if not isinstance(member_focus, Mapping):
+            return None
+        if member_focus.get("selected_senders") != expected_senders:
+            return None
+        return dict(member_focus)
+
+    def _write_member_focus_cache(
+        self,
+        record: RunRecord,
+        focus_senders: Sequence[str],
+        member_focus: Mapping[str, Any],
+    ) -> None:
+        cleaned = _normalize_focus_senders(focus_senders, error_cls=WorkflowError)
+        if not cleaned:
+            return
+        path = self._member_focus_cache_path(record.run_id)
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            encoded = json.dumps(
+                {
+                    "version": _MEMBER_FOCUS_CACHE_VERSION,
+                    "snapshot_id": record.snapshot_id,
+                    "report_version": REPORT_VERSION,
+                    "focus_senders": list(cleaned),
+                    "member_focus": dict(member_focus),
+                },
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            ensure_private_directory(path.parent, exist_ok=True)
+            temporary.write_text(encoded, encoding="utf-8")
+            ensure_private_file(temporary)
+            os.replace(temporary, path)
+            ensure_private_file(path)
+        except (OSError, TypeError, ValueError):
+            temporary.unlink(missing_ok=True)
 
     def _read_banter_cache(self, run_id: str) -> dict[str, Any]:
         default: dict[str, Any] = {"active_key": None, "entries": {}}
@@ -1138,13 +1227,26 @@ class WorkflowService:
         group_id: str,
         time_range: TimeRange | None = None,
     ) -> list[dict[str, Any]]:
+        """List local group members, reusing a short-lived per-range cache.
+
+        The cache absorbs duplicate GUI requests; its TTL bounds how long newly
+        arrived messages can remain invisible. Set ``member_cache_ttl_seconds=0``
+        to disable it.
+        """
         if not isinstance(group_id, str) or not group_id:
             raise WorkflowError("group_id must be a non-empty string")
         if time_range is not None and not isinstance(time_range, TimeRange):
             raise TypeError("time_range must be TimeRange or None")
-        group = next((item for item in self.list_groups() if item.group_id == group_id), None)
-        if group is None:
-            raise WorkflowError("unknown group")
+
+        cache_key = (
+            group_id,
+            time_range.start.isoformat() if time_range is not None and time_range.start else None,
+            time_range.end.isoformat() if time_range is not None and time_range.end else None,
+        )
+        cached = self._get_cached_members(cache_key)
+        if cached is not None:
+            return cached
+
         adapter_method = getattr(self.source, "list_group_members", None)
         if callable(adapter_method):
             try:
@@ -1153,39 +1255,79 @@ class WorkflowService:
                 raise WorkflowError("unknown group") from error
             if not isinstance(raw_members, list):
                 raise WorkflowError("source returned invalid group members")
-            return [dict(item) for item in raw_members if isinstance(item, Mapping)]
-
-        snapshot = self.source.build_snapshot(group_id, time_range)
-        if not isinstance(snapshot, Snapshot):
-            raise WorkflowError("source returned an invalid snapshot")
-        counts: dict[str, int] = {}
-        latest: dict[str, int] = {}
-        for msg in snapshot.messages:
-            sender = msg.sender_pseudonym
-            if not sender or sender == "system":
-                continue
-            counts[sender] = counts.get(sender, 0) + 1
-            ts = int(msg.sent_at.timestamp())
-            if ts > latest.get(sender, 0):
-                latest[sender] = ts
-        members = [
-            {
-                "sender_pseudonym": sender,
-                "display_name": sender,
-                "message_count": count,
-                "last_active_at": latest[sender] if latest.get(sender, 0) > 0 else None,
-            }
-            for sender, count in counts.items()
-        ]
-        members.sort(
-            key=lambda item: (
-                -item["message_count"],
-                -(item["last_active_at"] or 0),
-                item["display_name"].casefold(),
-                item["sender_pseudonym"],
+            members = [dict(item) for item in raw_members if isinstance(item, Mapping)]
+        else:
+            group = next((item for item in self.list_groups() if item.group_id == group_id), None)
+            if group is None:
+                raise WorkflowError("unknown group")
+            snapshot = self.source.build_snapshot(group_id, time_range)
+            if not isinstance(snapshot, Snapshot):
+                raise WorkflowError("source returned an invalid snapshot")
+            counts: dict[str, int] = {}
+            latest: dict[str, int] = {}
+            for msg in snapshot.messages:
+                sender = msg.sender_pseudonym
+                if not sender or sender == "system":
+                    continue
+                counts[sender] = counts.get(sender, 0) + 1
+                ts = int(msg.sent_at.timestamp())
+                if ts > latest.get(sender, 0):
+                    latest[sender] = ts
+            members = [
+                {
+                    "sender_pseudonym": sender,
+                    "display_name": sender,
+                    "message_count": count,
+                    "last_active_at": latest[sender] if latest.get(sender, 0) > 0 else None,
+                }
+                for sender, count in counts.items()
+            ]
+            members.sort(
+                key=lambda item: (
+                    -item["message_count"],
+                    -(item["last_active_at"] or 0),
+                    item["display_name"].casefold(),
+                    item["sender_pseudonym"],
+                )
             )
-        )
+
+        self._store_cached_members(cache_key, members)
         return members
+
+    def _get_cached_members(
+        self,
+        cache_key: tuple[str, str | None, str | None],
+    ) -> list[dict[str, Any]] | None:
+        if self._member_cache_ttl_seconds <= 0:
+            return None
+        now = self._now()
+        with self._lock:
+            cached = self._member_cache.pop(cache_key, None)
+            if cached is None:
+                return None
+            stored_at, members = cached
+            age = (now - stored_at).total_seconds()
+            if 0 <= age < self._member_cache_ttl_seconds:
+                self._member_cache[cache_key] = cached
+                return [dict(item) for item in members]
+        return None
+
+    def _store_cached_members(
+        self,
+        cache_key: tuple[str, str | None, str | None],
+        members: Sequence[Mapping[str, Any]],
+    ) -> None:
+        if self._member_cache_ttl_seconds <= 0:
+            return
+        stored_at = self._now()
+        with self._lock:
+            self._member_cache.pop(cache_key, None)
+            self._member_cache[cache_key] = (
+                stored_at,
+                tuple(dict(item) for item in members),
+            )
+            while len(self._member_cache) > self._max_member_cache_entries:
+                self._member_cache.pop(next(iter(self._member_cache)))
 
     def set_member_focus(
         self,
@@ -1214,14 +1356,17 @@ class WorkflowService:
             raise WorkflowRunNotFound("unknown analysis run")
         snapshot = self._resolve_snapshot(record, rebuild=False)
         focus_senders = self._read_focus_senders(run_id)
+        cached_member_focus: dict[str, Any] | None = None
         extra_limitations: list[str] = []
         if focus_senders and snapshot is None:
-            try:
-                snapshot = self._resolve_snapshot(record, rebuild=True)
-            except (WorkflowError, KeyError):
-                snapshot = None
-            if snapshot is None:
-                extra_limitations.append("member_focus_unavailable:snapshot_unavailable")
+            cached_member_focus = self._read_member_focus_cache(record, focus_senders)
+            if cached_member_focus is None:
+                try:
+                    snapshot = self._resolve_snapshot(record, rebuild=True)
+                except (WorkflowError, KeyError):
+                    snapshot = None
+                if snapshot is None:
+                    extra_limitations.append("member_focus_unavailable:snapshot_unavailable")
         group_name: str | None = None
         try:
             group = next((item for item in self.list_groups() if item.group_id == record.group_id), None)
@@ -1240,9 +1385,13 @@ class WorkflowService:
             snapshot=snapshot,
             group_name=group_name,
             disabled_ai_stages=disabled_ai,
-            focus_senders=focus_senders,
+            focus_senders=() if cached_member_focus is not None else focus_senders,
             extra_limitations=tuple(extra_limitations),
         )
+        if cached_member_focus is not None:
+            report = replace(report, member_focus=cached_member_focus)
+        elif focus_senders and report.member_focus is not None:
+            self._write_member_focus_cache(record, focus_senders, report.member_focus)
         selected = self._read_quote_selection(run_id)
         if selected:
             report = replace(
@@ -1599,6 +1748,7 @@ class WorkflowService:
             self._previews.clear()
             self._run_snapshots.clear()
             self._run_ai_requests.clear()
+            self._member_cache.clear()
 
 
 class WorkflowActions:

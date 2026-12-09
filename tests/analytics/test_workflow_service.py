@@ -22,6 +22,7 @@ from analytics.models import (
     MediaRole,
     MediaStatus,
     Message,
+    TimeRange,
 )
 from analytics.providers.decision import (
     DecisionQuestion,
@@ -68,6 +69,36 @@ class _FakeAdapter:
 
     def page_messages(self, group_id, time_range=None, *, limit=100, after=None):
         raise NotImplementedError
+
+
+class _MemberListAdapter(_FakeAdapter):
+    def __init__(self, groups, snapshots):
+        super().__init__(groups, snapshots)
+        self.member_requests = []
+        self.list_group_calls = 0
+
+    def list_groups(self):
+        self.list_group_calls += 1
+        return super().list_groups()
+
+    def list_group_members(self, group_id, time_range=None):
+        self.member_requests.append((group_id, time_range))
+        if group_id not in {group.group_id for group in self.groups}:
+            raise KeyError(group_id)
+        return [
+            {
+                "sender_pseudonym": "u_a",
+                "display_name": "Alice",
+                "message_count": 2,
+                "last_active_at": int(STAMP.timestamp()),
+            },
+            {
+                "sender_pseudonym": "u_b",
+                "display_name": "Bob",
+                "message_count": 1,
+                "last_active_at": None,
+            },
+        ]
 
 
 def make_snapshot(group_id: str = "g1", *, missing: bool = True, text: str = "alpha private text"):
@@ -163,6 +194,50 @@ class WorkflowServiceTests(unittest.TestCase):
             preview_ttl_seconds=60,
             max_previews=2,
         )
+
+    def test_member_list_cache_ttl_and_direct_adapter_path(self):
+        now = [STAMP]
+        adapter = _MemberListAdapter(self.groups, self.snapshots)
+        workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            clock=lambda: now[0],
+            member_cache_ttl_seconds=10,
+            max_member_cache_entries=2,
+        )
+
+        first = workflow.list_group_members("g1")
+        self.assertEqual(len(adapter.member_requests), 1)
+        self.assertEqual(adapter.list_group_calls, 0)
+
+        second = workflow.list_group_members("g1")
+        self.assertEqual(len(adapter.member_requests), 1)
+        second[0]["display_name"] = "Mutated"
+        third = workflow.list_group_members("g1")
+        self.assertEqual(third[0]["display_name"], "Alice")
+
+        now[0] = STAMP + timedelta(seconds=10)
+        workflow.list_group_members("g1")
+        self.assertEqual(len(adapter.member_requests), 2)
+
+        window = TimeRange(STAMP, STAMP + timedelta(days=1))
+        workflow.list_group_members("g1", window)
+        self.assertEqual(len(adapter.member_requests), 3)
+        self.assertEqual(adapter.list_group_calls, 0)
+
+        with self.assertRaises(WorkflowError):
+            workflow.list_group_members("missing")
+
+    def test_member_list_cache_can_be_disabled(self):
+        adapter = _MemberListAdapter(self.groups, self.snapshots)
+        workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            member_cache_ttl_seconds=0,
+        )
+        workflow.list_group_members("g1")
+        workflow.list_group_members("g1")
+        self.assertEqual(len(adapter.member_requests), 2)
 
     def test_groups_and_preview_quality(self):
         groups = self.workflow.list_groups()
@@ -347,6 +422,10 @@ class WorkflowServiceTests(unittest.TestCase):
             WorkflowService(self.adapter, self.analysis, preview_ttl_seconds=0)
         with self.assertRaises(ValueError):
             WorkflowService(self.adapter, self.analysis, max_previews=0)
+        with self.assertRaises(ValueError):
+            WorkflowService(self.adapter, self.analysis, member_cache_ttl_seconds=-1)
+        with self.assertRaises(ValueError):
+            WorkflowService(self.adapter, self.analysis, max_member_cache_entries=0)
         with self.assertRaises(ValueError):
             WorkflowOptions(ai_stages=("unknown",))
         with self.assertRaises(ValueError):
@@ -756,6 +835,62 @@ class WorkflowServiceTests(unittest.TestCase):
             {"run_id": run_id, "focus_senders": []},
         )
         self.assertIsNone(cleared["member_focus"])
+
+    def test_report_reuses_cached_member_focus_without_snapshot_rebuild(self):
+        groups = [GroupInfo("synthetic-source", "synthetic-account", "g-cache", "Cache", 2)]
+        snap = make_snapshot("g-cache", missing=False)
+        workflow = WorkflowService(_FakeAdapter(groups, {"g-cache": snap}), self.analysis)
+        actions = WorkflowActions(workflow)
+        preview = actions.dispatch(
+            "chatlens_preview",
+            {"group_id": "g-cache", "options": {"consent": False, "focus_senders": ["u_a"]}},
+        )
+        run_id = actions.dispatch(
+            "chatlens_start",
+            {
+                "preview_id": preview["preview_id"],
+                "options": {"consent": True, "focus_senders": ["u_a"]},
+            },
+        )["run_id"]
+        self.analysis.wait(run_id, timeout=10)
+
+        first = actions.dispatch("chatlens_report", {"run_id": run_id})
+        self.assertEqual(first["member_focus"]["selected_senders"], ["u_a"])
+        cache_path = self.analysis.run_workspace(run_id) / "member-focus-cache.json"
+        cache_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(cache_payload["snapshot_id"], snap.snapshot_id)
+        self.assertEqual(cache_payload["focus_senders"], ["u_a"])
+
+        class _NoRebuildAdapter(_FakeAdapter):
+            def build_snapshot(self, group_id, time_range=None):
+                raise AssertionError("cached member focus must not rebuild the snapshot")
+
+        restarted_adapter = _NoRebuildAdapter(groups, {})
+        restarted = WorkflowService(restarted_adapter, self.analysis)
+        restarted_report = restarted.report(run_id)
+        self.assertIsNotNone(restarted_report.member_focus)
+        self.assertEqual(restarted_report.member_focus["selected_senders"], ["u_a"])
+        self.assertNotIn(
+            "member_focus_unavailable:snapshot_unavailable",
+            restarted_report.limitations,
+        )
+        self.assertEqual(restarted_adapter.requests, [])
+
+        updated = actions.dispatch(
+            "chatlens_member_focus",
+            {"run_id": run_id, "focus_senders": ["u_b"]},
+        )
+        self.assertEqual(updated["member_focus"]["selected_senders"], ["u_b"])
+        updated_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated_cache["focus_senders"], ["u_b"])
+        restarted_again = WorkflowService(_NoRebuildAdapter(groups, {}), self.analysis)
+        self.assertEqual(
+            restarted_again.report(run_id).member_focus["selected_senders"],
+            ["u_b"],
+        )
+
+        actions.dispatch("chatlens_member_focus", {"run_id": run_id, "focus_senders": []})
+        self.assertFalse(cache_path.exists())
 
     def test_member_focus_limitation_when_snapshot_rebuild_fails(self):
         groups = [GroupInfo("synthetic-source", "synthetic-account", "g-focus", "Focus", 2)]
