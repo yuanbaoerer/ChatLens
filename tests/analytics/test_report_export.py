@@ -342,6 +342,7 @@ class ReportExportTests(unittest.TestCase):
         self.assertNotIn("u_bob_secret", exported_json)
         self.assertNotIn("secret.example.org", exported_json)
         parsed = json.loads(exported_json)
+        self.assertEqual(parsed["report_version"], "cl-12-v2")
         self.assertEqual(parsed["member_focus"]["clusters"][0]["extra_label"], "[链接]")
         self.assertEqual(parsed["member_focus"]["pairwise_overlap"][0]["left_sender"], "member_#1")
         self.assertEqual(parsed["member_focus"]["pairwise_overlap"][0]["right_sender"], "member_#2")

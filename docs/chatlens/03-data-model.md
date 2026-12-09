@@ -6,6 +6,23 @@ AnalysisRun: snapshot_id, selected date/group, analyzer/config versions, model I
 
 Metrics: total top-level messages; eligible by type; analyzed by type; missing/unresolved by type; confirmed duplicate occurrences = sum(cluster size - 1) for disjoint duplicate clusters; denominator = eligible successfully analyzed top-level messages of applicable type. Report coverage = analyzed/eligible separately. Do not double count image/link/text flags on one message. Overall rate only across clearly defined eligible union; unresolved counts and uncertain pairs separate. Reuse frequency = all occurrences including representative. Same-event-with-update and same-template relations are not duplicates. Zero denominator = N/A. Timezone shown; first appearance only within available snapshot. Raw IDs never in shared report by default.
 
+## Report schema version and member focus
+
+`REPORT_VERSION` names the composed report schema. Additive report fields bump it; `cl-12-v2` adds `member_focus` plus its truncation flags. Exported JSON carries `report_version`, and the persisted member-focus cache validates both `REPORT_VERSION` and its own cache version before reuse.
+
+Member-focus metrics are defined on top-level messages, not raw forwarded children:
+
+- `selected_top_level_messages`: all top-level messages sent by the selected pseudonyms.
+- `selected_analyzed_messages`: selected messages covered by at least one analyzer; cluster owners reported through forwarded child evidence are included.
+- `group_repeat_messages`: selected top-level owner messages that appear after another occurrence in an exact duplicate cluster. Forwarded child evidence collapses onto its top-level `chatrecord` owner and counts once per owner.
+- `group_duplicate_rate`: `group_repeat_messages / selected_analyzed_messages`; N/A when the denominator is zero.
+- `repeated_others_messages`: repeats whose earlier cluster occurrences are all from non-selected senders.
+- `repeated_within_selected_messages`: repeats with at least one selected sender earlier in the cluster; includes self-repeat.
+- `internal_duplicate_messages`: selected-owner occurrences after the first selected-owner occurrence in a cluster.
+- `pairwise_overlap`: only computed for at most 10 selected members, sorted and capped at 30 pairs; `pairwise_skipped` / `pairwise_truncated` report limits.
+- `clusters`: the highest-ranked related clusters, capped at 20; `clusters_truncated` reports the limit.
+- Evidence samples keep the original child evidence IDs for local drill-down. Export still applies pseudonym masking and URL/config redaction.
+
 ## CL-17 incremental stage cache
 
 `Snapshot.snapshot_id` is the content digest produced by `SnapshotBuilder`: identical scope/messages/coverage/diagnostics yields the same ID; an inserted, edited or deleted message changes it. `analytics.cache.analyzer_cache_key()` combines that fingerprint with analyzer ID/version, config version and canonical config, provider/model/prompt identifiers, and a digest of prerequisite stage outputs. Any of those changing produces a different key.

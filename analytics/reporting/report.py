@@ -15,7 +15,7 @@ from analytics.prompts import BANTER_STYLES
 from analytics.reporting.member_focus import compute_member_focus
 from analytics.reporting.summary import extract_repeaters
 
-REPORT_VERSION = "cl-12-v1"
+REPORT_VERSION = "cl-12-v2"
 _MEDIA_TOTAL_KEYS = ("eligible", "readable", "missing", "unsupported", "failed", "not_requested")
 _IMAGE_KINDS = frozenset({"image", "emoji", "sticker"})
 
