@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 分析流程性能缓存（`fix/analytics-cache-performance`）
+- 成员聚焦结果写入运行工作区缓存，按 snapshot、focus 列表与 `REPORT_VERSION` 校验；重启后打开聚焦报告不再为计算聚焦而重建整份 snapshot。
+- 成员列表增加默认 15 秒、有界 TTL 缓存，按群与时间范围复用，吸收 GUI 的重复请求；适配器直接支持列出成员时不再先扫描整份群列表。
+- 回归：成员列表缓存命中/过期/禁用、聚焦缓存重启复用、focus 变更失效与清空删除均有测试；Analytics 全量测试与 8 个 Moect baseline tests 通过。
+
 ### 成员聚焦导出完整性（`fix/member-focus-export-truncation`）
 - HTML 导出渲染全部聚焦成员（最多 50 名），不再静默截断到 20 名。
 - 两两重合被跳过或截断、关联重复簇被截断时，HTML 导出与界面显式标注；报告新增 `clusters_truncated`。
