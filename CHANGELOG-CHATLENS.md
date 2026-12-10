@@ -6,6 +6,10 @@
 
 ## 2026-12-09
 
+### 桥接空 payload 校验（`fix/bridge-empty-payload`）
+- `WorkflowActions.dispatch` 不再把 `[]`、`false`、`0` 等 falsy 非 Mapping 值当作空对象；统一返回 `WorkflowError("payload must be a mapping")`。
+- 回归：空列表 payload 被拒绝，现有 action 行为不变；Analytics 全量测试通过。
+
 ### 发布中心弹窗焦点（`fix/publisher-modal-focus-trap`）
 - 发布中心自定义确认/公告预览弹窗增加焦点陷阱：打开时进入弹窗、Tab 在弹窗内循环、关闭后回到原触发按钮。
 - 保留显式 `autoFocus` 的安全操作按钮，不被首项聚焦覆盖。
