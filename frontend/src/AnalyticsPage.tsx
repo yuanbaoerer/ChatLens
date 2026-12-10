@@ -1229,17 +1229,17 @@ export function AnalyticsPage({
     }catch(reason){setError((reason as Error).message)}
   }
 
-  const groupOptions=groups.length===0
+  const groupOptions=useMemo(()=>groups.length===0
     ? [{value:'',label:'暂无可分析群聊'}]
     : groups.map(item=>({
       value:item.group_id,
       label:item.display_name,
       meta:shortDateText(item.last_active_at),
       keywords:item.group_id,
-    }))
-  const periodOptions=periods.length===0
+    })),[groups])
+  const periodOptions=useMemo(()=>periods.length===0
     ? [{value:'',label:'加载周期…'}]
-    : periods.map(item=>({value:item.key,label:`${item.label}（${timeText(item.start)} 至 ${timeText(item.end)}）`}))
+    : periods.map(item=>({value:item.key,label:`${item.label}（${timeText(item.start)} 至 ${timeText(item.end)}）`})),[periods])
 
   const activeEntryKey=banterEntryKey(banterTarget,banterStyle)
   const exportBanterKey=(report?.banter?.entries?.[activeEntryKey]?activeEntryKey:report?.banter?.active_key)||null

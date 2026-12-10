@@ -9,6 +9,7 @@ import {useState,useEffect,useCallback,useRef,useMemo} from 'react'
 import type {MouseEvent,SyntheticEvent} from 'react'
 import {revealTheme} from './themeReveal'
 import {ThemeToggleIcon} from './ThemeToggleIcon'
+import {useVisibleInterval} from './useVisibleInterval'
 import './theme-toggle.css'
 import {motion,AnimatePresence} from 'framer-motion'
 import {Activity,Check,MessageCircle,Zap,Settings,HelpCircle,PanelLeftClose,PanelLeftOpen,RefreshCw,LogOut,Sticker,Images,Bookmark,ChartColumn} from 'lucide-react'
@@ -52,6 +53,7 @@ function notifyExportComplete(taskId:string){
 export function App(){
   useWindowEdges()
   const [state,setState]=useState<any>(null),[tab,setTab]=useState('overview'),[sidebar,setSidebar]=useState(true)
+  const [polling,setPolling]=useState(false)
   const onboarding=useAssetTutorial('app',!!state),demoReturnTab=useRef('overview')
   const [assetOverlayOpen,setAssetOverlayOpen]=useState(false)
   const [imageRecoveryHelpOpen,setImageRecoveryHelpOpen]=useState(false),[startingImageRecovery,setStartingImageRecovery]=useState(false)
@@ -146,8 +148,9 @@ export function App(){
       }
     }catch(error){if(epoch===libraryEpoch.current)report(error)}finally{refreshing.current=false}
   },[load,update])
+  useVisibleInterval(refresh,1200,polling)
   useEffect(()=>{
-    let timer:any,stopped=false
+    let stopped=false
     ready.then(async()=>{
       try{
         // Read before mounting the tutorial: displaying it persists "seen".
@@ -156,7 +159,7 @@ export function App(){
         if(stopped)return;update(data)
         if(data.library)try{await load()}catch(error){report(error)}
         if(stopped)return
-        window.__ready=true;timer=setInterval(refresh,1200)
+        window.__ready=true;setPolling(true)
         if(tutorial.seen!==true)return
         const epoch=libraryEpoch.current,result=await call('startup_reconnect')
         if(stopped||epoch!==libraryEpoch.current)return
@@ -164,7 +167,7 @@ export function App(){
         else if(result.notice)toast.warning('微信尚未连接',{description:result.notice})
       }catch(error){if(!stopped)report(error)}
     })
-    return()=>{stopped=true;clearInterval(timer)}
+    return()=>{stopped=true}
   },[load,update,refresh])
   const groups=useMemo<Group[]>(()=>sessions.filter(s=>s.is_group).map(s=>({groupCode:s.username,groupName:s.display,memberCount:0,maxMember:0,remark:s.summary,avatarUrl:s.avatar_url||''})),[sessions])
   const friends=useMemo<Friend[]>(()=>sessions.filter(s=>!s.is_group).map(s=>({uid:s.username,uin:0,nick:s.display,remark:s.display,avatarUrl:s.avatar_url||'',sessionCategory:s.category||'friend',chatType:1})),[sessions])
