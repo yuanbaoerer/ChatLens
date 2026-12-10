@@ -1762,7 +1762,7 @@ class WorkflowActions:
     def dispatch(self, action: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if not isinstance(action, str) or not action:
             raise WorkflowError("action must be a non-empty string")
-        payload = payload or {}
+        payload = {} if payload is None else payload
         if not isinstance(payload, Mapping):
             raise WorkflowError("payload must be a mapping")
         if action == "chatlens_groups":

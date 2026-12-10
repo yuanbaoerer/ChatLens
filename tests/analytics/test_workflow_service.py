@@ -401,6 +401,8 @@ class WorkflowServiceTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             actions.dispatch("chatlens_unknown", {})
         with self.assertRaises(WorkflowError):
+            actions.dispatch("chatlens_groups", [])
+        with self.assertRaises(WorkflowError):
             actions.dispatch("chatlens_preview", {"group_id": "g1", "options": {"unknown": 1}})
 
     def test_unknown_run_and_group_errors(self):
