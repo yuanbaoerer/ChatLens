@@ -366,23 +366,28 @@ class SqliteAdapterTests(OfflineTestCase):
 
     def test_list_groups_does_not_scan_message_counts(self):
         library = sqlite_fixture(self.root / "db-noscan")
-        with SqliteArchiveAdapter(library) as adapter:
-            def fail(*_args, **_kwargs):
-                raise AssertionError("list_groups must not scan message counts")
+        adapter = SqliteArchiveAdapter(library)
+        # Do not open the real archive: on Windows its SQLite handles would keep
+        # the temporary fixture files locked during cleanup.
+        def fail(*_args, **_kwargs):
+            raise AssertionError("list_groups must not scan message counts")
 
-            adapter._archive = SimpleNamespace(
-                sessions=lambda: [{
-                    "username": GROUP,
-                    "is_group": 1,
-                    "display": "Group",
-                    "sort_time": STAMP,
-                }],
-                message_count=fail,
-                close=lambda: None,
-            )
+        adapter._archive = SimpleNamespace(
+            sessions=lambda: [{
+                "username": GROUP,
+                "is_group": 1,
+                "display": "Group",
+                "sort_time": STAMP,
+            }],
+            message_count=fail,
+            close=lambda: None,
+        )
+        try:
             group, = adapter.list_groups()
             self.assertEqual(group.group_id, GROUP)
             self.assertIsNone(group.message_count_hint)
+        finally:
+            adapter.close()
 
 
 class PrivacyAndTimeTests(OfflineTestCase):
