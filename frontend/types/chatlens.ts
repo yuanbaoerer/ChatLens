@@ -6,7 +6,7 @@ export interface ChatlensGroup{
   account_scope:string
   group_id:string
   display_name:string
-  message_count_hint:number
+  message_count_hint:number|null
   last_active_at?:number|null
 }
 

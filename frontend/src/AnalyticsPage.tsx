@@ -22,6 +22,7 @@ import type {
 import {call} from './native'
 import {ExportReportDialog} from './ExportReportDialog'
 import {SearchableSelect} from './SearchableSelect'
+import {useGroupMembers} from './useGroupMembers'
 
 const card='rounded-2xl border border-border bg-card p-5 space-y-4'
 const subCard='rounded-xl border border-border bg-muted/25 p-3 space-y-1.5'
@@ -897,8 +898,6 @@ export function AnalyticsPage({
 }){
   const [groups,setGroups]=useState<ChatlensGroup[]>([])
   const [group,setGroup]=useState('')
-  const [members,setMembers]=useState<ChatlensGroupMember[]>([])
-  const [membersBusy,setMembersBusy]=useState(false)
   const [focusSenders,setFocusSenders]=useState<string[]>([])
   const [reportMembers,setReportMembers]=useState<ChatlensGroupMember[]>([])
   const [reportMembersBusy,setReportMembersBusy]=useState(false)
@@ -942,7 +941,7 @@ export function AnalyticsPage({
 
   useEffect(()=>{
     let cancelled=false
-    setGroups([]);setGroup('');setMembers([]);setFocusSenders([]);setReportMembers([]);setFocusError('')
+    setGroups([]);setGroup('');setFocusSenders([]);setReportMembers([]);setFocusError('')
     setPreview(null);setConsent(false);setRun(null);setReport(null);setRuns([]);setError('')
     setProviderStatus(null);setAiStages([]);setEvidence(null);setQuoteOpen(false);setQuoteCandidates([])
     setQuoteSelection(new Set());setQuoteError('');setExportOpen(false);setBanterError('')
@@ -984,33 +983,21 @@ export function AnalyticsPage({
     return()=>{cancelled=true}
   },[scopeMode,library?.root,library?.demo])
 
-  useEffect(()=>{
-    if(!library||library.demo||!group){
-      setMembers([]);setMembersBusy(false)
-      return
-    }
-    let startIso:string|undefined
-    let endIso:string|undefined
-    if(scopeMode==='range'){
-      startIso=toIso(range.start)
-      endIso=toIso(range.end,true)
-      if(!startIso||!endIso){setMembers([]);setMembersBusy(false);return}
-    }else{
-      const period=periods.find(item=>item.key===periodKey)
-      if(!period){setMembers([]);setMembersBusy(false);return}
-      startIso=period.start
-      endIso=period.end
-    }
-    let cancelled=false
-    const timer=window.setTimeout(()=>{
-      setMembersBusy(true)
-      void call('chatlens_group_members',{group_id:group,start:startIso,end:endIso})
-        .then(data=>{if(!cancelled)setMembers(data.members||[])})
-        .catch(()=>{if(!cancelled)setMembers([])})
-        .finally(()=>{if(!cancelled)setMembersBusy(false)})
-    },120)
-    return()=>{cancelled=true;window.clearTimeout(timer)}
-  },[library?.root,library?.wxid,library?.demo,group,scopeMode,range.start,range.end,periods,periodKey])
+  const memberRange=useMemo(()=>{
+    if(scopeMode==='range')return {start:toIso(range.start),end:toIso(range.end,true)}
+    const period=periods.find(item=>item.key===periodKey)
+    return {start:period?.start,end:period?.end}
+  },[scopeMode,range.start,range.end,periods,periodKey])
+
+  const {members,busy:membersBusy}=useGroupMembers({
+    libraryRoot:library?.root,
+    accountKey:library?.wxid,
+    demo:Boolean(library?.demo),
+    group,
+    startIso:memberRange.start,
+    endIso:memberRange.end,
+    call,
+  })
 
   useEffect(()=>{
     if(!library||library.demo||!report?.group_id){

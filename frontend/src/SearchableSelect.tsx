@@ -1,4 +1,4 @@
-import {useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {type KeyboardEvent as ReactKeyboardEvent,useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
 import {Check,ChevronDown,Search,X} from 'lucide-react'
 import {cn} from '@/lib/utils'
@@ -41,6 +41,7 @@ export function SearchableSelect<T extends string=string>({
 }){
   const [open,setOpen]=useState(false)
   const [query,setQuery]=useState('')
+  const [activeIndex,setActiveIndex]=useState(-1)
   const [pos,setPos]=useState<{top:number;left:number;width:number;maxHeight:number}|null>(null)
   const triggerRef=useRef<HTMLButtonElement|null>(null)
   const menuRef=useRef<HTMLDivElement|null>(null)
@@ -57,6 +58,47 @@ export function SearchableSelect<T extends string=string>({
       return hay.includes(needle)
     })
   },[options,query])
+
+  useEffect(()=>{
+    if(!open){setActiveIndex(-1);return}
+    const selectedIndex=filtered.findIndex(item=>item.value===value)
+    setActiveIndex(filtered.length>0?Math.max(selectedIndex,0):-1)
+  },[open])
+
+  useEffect(()=>{
+    if(!open)return
+    setActiveIndex(current=>{
+      if(filtered.length===0)return -1
+      return Math.min(Math.max(current,0),filtered.length-1)
+    })
+  },[open,filtered.length])
+
+  useEffect(()=>{
+    if(!open||activeIndex<0)return
+    document.getElementById(`${listId}-option-${activeIndex}`)?.scrollIntoView?.({block:'nearest'})
+  },[open,activeIndex,listId])
+
+  const handleInputKeyDown=(event:ReactKeyboardEvent<HTMLInputElement>)=>{
+    if(event.key==='ArrowDown'){
+      event.preventDefault()
+      setActiveIndex(current=>Math.min(current+1,filtered.length-1))
+    }else if(event.key==='ArrowUp'){
+      event.preventDefault()
+      setActiveIndex(current=>Math.max(current-1,0))
+    }else if(event.key==='Home'){
+      event.preventDefault()
+      setActiveIndex(0)
+    }else if(event.key==='End'){
+      event.preventDefault()
+      setActiveIndex(filtered.length-1)
+    }else if(event.key==='Enter'){
+      const item=filtered[activeIndex]
+      if(!item)return
+      event.preventDefault()
+      onChange(item.value)
+      setOpen(false)
+    }
+  }
 
   const updatePosition=()=>{
     const trigger=triggerRef.current
@@ -174,9 +216,16 @@ export function SearchableSelect<T extends string=string>({
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={open}
+            aria-controls={listId}
+            aria-autocomplete="list"
+            aria-activedescendant={activeIndex>=0?`${listId}-option-${activeIndex}`:undefined}
+            aria-label={ariaLabel?`${ariaLabel}搜索`:'搜索选项'}
             value={query}
             placeholder={searchPlaceholder}
-            onChange={event=>setQuery(event.target.value)}
+            onChange={event=>{setQuery(event.target.value);setActiveIndex(0)}}
+            onKeyDown={handleInputKeyDown}
             className="w-full min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
           />
           {query&&<button
@@ -194,13 +243,17 @@ export function SearchableSelect<T extends string=string>({
         <div className="mt-1 min-h-0 flex-1 overflow-y-auto space-y-0.5 pr-0.5">
           {filtered.length===0
             ? <div className="px-2 py-4 text-center text-xs text-muted-foreground">{emptyText}</div>
-            : filtered.map(item=>{
+            : filtered.map((item,index)=>{
               const selected=item.value===value
+              const active=index===activeIndex
               return <button
                 key={item.value}
+                id={`${listId}-option-${index}`}
                 type="button"
                 role="option"
+                tabIndex={-1}
                 aria-selected={selected}
+                onMouseEnter={()=>setActiveIndex(index)}
                 onClick={()=>{
                   onChange(item.value)
                   setOpen(false)
@@ -209,7 +262,9 @@ export function SearchableSelect<T extends string=string>({
                   'w-full flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[13px] transition-colors outline-none',
                   selected
                     ? 'bg-primary/12 text-foreground font-medium'
-                    : 'hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-foreground',
+                    : active
+                      ? 'bg-black/[0.06] dark:bg-white/[0.08] text-foreground'
+                      : 'hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-foreground',
                 )}
               >
                 <span className="truncate min-w-0">{item.label}</span>
