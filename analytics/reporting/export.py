@@ -79,6 +79,7 @@ class ExportOptions:
     include_member_pseudonyms: bool = False
     include_raw_images: bool = False
     include_canonical_urls: bool = False
+    include_group_identity: bool = False
     redact_terms: tuple[str, ...] = ()
     title: str | None = None
     theme_mode: str = "light"
@@ -91,6 +92,7 @@ class ExportOptions:
             "include_member_pseudonyms",
             "include_raw_images",
             "include_canonical_urls",
+            "include_group_identity",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")
@@ -154,6 +156,8 @@ def _export_policy(report: AnalysisReport, options: ExportOptions) -> tuple[tupl
         excluded.append("raw_images")
     if options.redact and not options.include_canonical_urls:
         excluded.append("canonical_urls")
+    if not options.include_group_identity:
+        excluded.append("group_identity")
 
     warnings = ["pseudonymization_is_not_anonymization_review_before_sharing"]
     if not options.redact:
@@ -164,6 +168,8 @@ def _export_policy(report: AnalysisReport, options: ExportOptions) -> tuple[tupl
         warnings.append("raw_image_paths_included")
     if options.include_canonical_urls:
         warnings.append("canonical_urls_included")
+    if options.include_group_identity:
+        warnings.append("group_identity_included")
     if report.run_status in ("partial", "failed", "cancelled", "interrupted"):
         warnings.append("partial_or_incomplete_report")
     return tuple(excluded), tuple(warnings)
@@ -183,7 +189,10 @@ def sanitize_report_for_export(
     payload = copy.deepcopy(report.to_dict())
     excluded, warnings = _export_policy(report, selected)
 
-    if selected.redact and isinstance(payload.get("group_name"), str):
+    if not selected.include_group_identity:
+        payload["group_id"] = "[群聊ID]"
+        payload["group_name"] = "[群聊]"
+    elif selected.redact and isinstance(payload.get("group_name"), str):
         payload["group_name"] = redact_text(
             payload["group_name"],
             max_chars=120,
@@ -278,6 +287,13 @@ def sanitize_report_for_export(
                     for key in ("label", "summary"):
                         if isinstance(topic.get(key), str):
                             topic[key] = mask_text(topic[key])
+        topics_block = payload.get("topics")
+        if isinstance(topics_block, dict):
+            for topic in topics_block.get("topics", ()):
+                if isinstance(topic, dict):
+                    for key in ("label", "summary"):
+                        if isinstance(topic.get(key), str):
+                            topic[key] = mask_text(topic[key])
         if isinstance(banter_block, dict) and isinstance(banter_block.get("entries"), dict):
             for entry in banter_block["entries"].values():
                 if isinstance(entry, dict) and isinstance(entry.get("text"), str):
@@ -365,6 +381,7 @@ def sanitize_report_for_export(
         "include_member_pseudonyms": selected.include_member_pseudonyms,
         "include_raw_images": selected.include_raw_images,
         "include_canonical_urls": selected.include_canonical_urls,
+        "include_group_identity": selected.include_group_identity,
         "excluded_data": list(excluded),
         "warnings": list(warnings),
     }

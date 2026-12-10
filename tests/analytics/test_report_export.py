@@ -114,7 +114,7 @@ class ReportExportTests(unittest.TestCase):
                 "diagnostics": [],
             },
             topic_output={
-                "topics": [{"label": "<b>Topic</b>", "count": 1, "evidence_ids": ["m-1"]}],
+                "topics": [{"label": "<b>Topic</b> u_alice_secret", "count": 1, "evidence_ids": ["m-1"]}],
                 "coverage": {},
                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
                 "model_ids": ["mock-v1"],
@@ -136,6 +136,11 @@ class ReportExportTests(unittest.TestCase):
         self.assertGreater(preview.estimated_bytes, 0)
 
         exported_json = export_report_json(report)
+        default_payload = json.loads(exported_json)
+        self.assertEqual(default_payload["group_id"], "[群聊ID]")
+        self.assertEqual(default_payload["group_name"], "[群聊]")
+        self.assertIn("group_identity", default_payload["export_metadata"]["excluded_data"])
+        self.assertNotIn("Group <script>alert(1)</script>", exported_json)
         self.assertNotIn("u_alice_secret", exported_json)
         self.assertNotIn("u_bob_secret", exported_json)
         self.assertNotIn("assets/private_meme.png", exported_json)
@@ -210,8 +215,13 @@ class ReportExportTests(unittest.TestCase):
             include_member_pseudonyms=True,
             include_raw_images=True,
             include_canonical_urls=True,
+            include_group_identity=True,
         )
         exported_json = export_report_json(report, opts)
+        exported_payload = json.loads(exported_json)
+        self.assertEqual(exported_payload["group_id"], "g-export")
+        self.assertIn("Group <script>alert(1)</script>", exported_payload["group_name"])
+        self.assertIn("group_identity_included", exported_payload["export_metadata"]["warnings"])
         self.assertIn("u_alice_secret", exported_json)
         self.assertIn("assets/private_meme.png", exported_json)
         self.assertIn("https://secret.example.org/private?token=abc", exported_json)

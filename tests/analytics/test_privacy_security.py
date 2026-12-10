@@ -203,7 +203,7 @@ class ConsentBindingTests(unittest.TestCase):
                 options=WorkflowOptions(consent=True, ai_stages=("topics",)),
             )
 
-    def test_export_filename_uses_redacted_group_name(self):
+    def test_export_filename_hides_group_identity(self):
         adapter = _Adapter(self.snapshot, group_name="Group alice@example.com")
         workflow = WorkflowService(adapter, self.analysis)
         self.addCleanup(workflow.close)
@@ -216,8 +216,10 @@ class ConsentBindingTests(unittest.TestCase):
             format="json",
         )
         self.assertNotIn("alice@example.com", result["filename"])
+        self.assertNotIn("Group", result["filename"])
         payload = json.loads(Path(result["path"]).read_text(encoding="utf-8"))
-        self.assertNotIn("alice@example.com", payload["group_name"])
+        self.assertEqual(payload["group_name"], "[群聊]")
+        self.assertEqual(payload["group_id"], "[群聊ID]")
 
     def test_same_scope_starts_and_unavailable_stage_still_rejects(self):
         options = WorkflowOptions(consent=True, ai_stages=("topics",))

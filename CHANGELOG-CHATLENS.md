@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 导出隐私标识（`fix/export-privacy-identifiers`）
+- 默认导出掩码 `group_id`/`group_name`；新增 `include_group_identity` 显式保留选项、排除项与分享警告。
+- 主题标签中的 `u_<12hex>` 成员化名也按 `include_member_pseudonyms` 策略掩码，补齐 topics 导出路径。
+- 导出文件名默认不再包含群名；导出 UI 增加“保留群名与群 ID”开关；回归覆盖默认掩码与显式保留。
+
 ### 桥接空 payload 校验（`fix/bridge-empty-payload`）
 - `WorkflowActions.dispatch` 不再把 `[]`、`false`、`0` 等 falsy 非 Mapping 值当作空对象；统一返回 `WorkflowError("payload must be a mapping")`。
 - 回归：空列表 payload 被拒绝，现有 action 行为不变；Analytics 全量测试通过。

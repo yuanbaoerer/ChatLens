@@ -227,10 +227,13 @@ class AnalyticsBridgeTests(unittest.TestCase):
         )
         path = Path(first["path"])
         self.assertEqual(path.parent, self.exports.resolve())
-        self.assertTrue(path.name.startswith("ChatLens-Synthetic_group-"))
+        self.assertTrue(path.name.startswith("ChatLens-report-"))
+        self.assertNotIn("Synthetic", path.name)
         self.assertTrue(path.name.endswith(".json"))
         payload = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(payload["run_id"], run_id)
+        self.assertEqual(payload["group_name"], "[群聊]")
+        self.assertEqual(payload["group_id"], "[群聊ID]")
 
         second = self.bridge.dispatch(
             "chatlens_export_save",
