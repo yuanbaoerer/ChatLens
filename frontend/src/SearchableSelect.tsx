@@ -78,7 +78,14 @@ export function SearchableSelect<T extends string=string>({
     document.getElementById(`${listId}-option-${activeIndex}`)?.scrollIntoView?.({block:'nearest'})
   },[open,activeIndex,listId])
 
+  const selectOption=(option:SearchableOption<T>)=>{
+    onChange(option.value)
+    setOpen(false)
+    triggerRef.current?.focus()
+  }
+
   const handleInputKeyDown=(event:ReactKeyboardEvent<HTMLInputElement>)=>{
+    if(filtered.length===0)return
     if(event.key==='ArrowDown'){
       event.preventDefault()
       setActiveIndex(current=>Math.min(current+1,filtered.length-1))
@@ -95,8 +102,7 @@ export function SearchableSelect<T extends string=string>({
       const item=filtered[activeIndex]
       if(!item)return
       event.preventDefault()
-      onChange(item.value)
-      setOpen(false)
+      selectOption(item)
     }
   }
 
@@ -163,11 +169,20 @@ export function SearchableSelect<T extends string=string>({
         triggerRef.current?.focus()
       }
     }
+    const handleFocusIn=(event:FocusEvent)=>{
+      const target=event.target
+      if(!(target instanceof Node))return
+      if(triggerRef.current?.contains(target))return
+      if(menuRef.current?.contains(target))return
+      setOpen(false)
+    }
     document.addEventListener('pointerdown',handlePointer,true)
     document.addEventListener('keydown',handleKey,true)
+    document.addEventListener('focusin',handleFocusIn,true)
     return()=>{
       document.removeEventListener('pointerdown',handlePointer,true)
       document.removeEventListener('keydown',handleKey,true)
+      document.removeEventListener('focusin',handleFocusIn,true)
     }
   },[open])
 
@@ -254,10 +269,7 @@ export function SearchableSelect<T extends string=string>({
                 tabIndex={-1}
                 aria-selected={selected}
                 onMouseEnter={()=>setActiveIndex(index)}
-                onClick={()=>{
-                  onChange(item.value)
-                  setOpen(false)
-                }}
+                onClick={()=>selectOption(item)}
                 className={cn(
                   'w-full flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[13px] transition-colors outline-none',
                   selected

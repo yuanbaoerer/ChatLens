@@ -31,6 +31,9 @@ describe('SearchableSelect keyboard navigation', () => {
 
     expect(onChange).toHaveBeenCalledWith('b')
     expect(screen.queryByRole('listbox')).toBeNull()
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', {name: '选择模型，Alpha'}),
+    )
   })
 
   it('supports Home, End and Enter on filtered results', async () => {
@@ -52,6 +55,13 @@ describe('SearchableSelect keyboard navigation', () => {
     expect(screen.queryByRole('option', {name: /Alpha/})).toBeNull()
     fireEvent.keyDown(filtered, {key: 'Enter'})
     expect(onChange).toHaveBeenLastCalledWith('c')
+
+    rerender(<SearchableSelect value="a" onChange={onChange} options={options} ariaLabel="选择模型"/>)
+    openSelect()
+    const empty = await input()
+    fireEvent.change(empty, {target: {value: 'No matching option'}})
+    fireEvent.keyDown(empty, {key: 'ArrowDown'})
+    expect(empty.getAttribute('aria-activedescendant')).toBeNull()
   })
 
   it('closes on Escape and returns focus to the trigger', async () => {
@@ -64,5 +74,18 @@ describe('SearchableSelect keyboard navigation', () => {
 
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(document.activeElement).toBe(trigger)
+  })
+
+  it('closes when focus moves outside the menu', async () => {
+    render(<>
+      <SearchableSelect value="a" onChange={vi.fn()} options={options} ariaLabel="选择模型"/>
+      <button type="button">outside</button>
+    </>)
+    openSelect()
+    await input()
+
+    fireEvent.focus(screen.getByRole('button', {name: 'outside'}))
+
+    expect(screen.queryByRole('listbox')).toBeNull()
   })
 })

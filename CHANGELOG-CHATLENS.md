@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 选择器焦点细节（`fix/searchable-select-focus-details`）
+- Enter/点击选中后焦点回到触发按钮；Tab 或焦点移出菜单时自动关闭。
+- 过滤结果为空时忽略方向键，避免 `aria-activedescendant` 指向不存在的选项。
+- 前端回归测试增至 6 个。
+
 ### 选择器键盘操作、成员列表切换与群列表扫描（`fix/remaining-low-priority`）
 - `SearchableSelect` 支持 ↑/↓、Home/End、Enter 选择与 `aria-activedescendant` 高亮；Escape 关闭并归还焦点。
 - 抽取 `useGroupMembers`：群或时间范围变化时立即清空旧成员，避免 120ms 防抖期间继续显示/选择上一组昵称。
