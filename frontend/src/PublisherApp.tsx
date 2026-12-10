@@ -5,6 +5,7 @@ import {Bell,Upload,History,Settings,ArrowUpRight,ImagePlus,FileText,CheckCircle
 import {call} from './native'
 import {useWindowEdges} from './useWindowEdges'
 import {useFocusTrap} from './useFocusTrap'
+import {useVisibleInterval} from './useVisibleInterval'
 import {PublisherHistory} from './PublisherHistory'
 
 const empty={title:'',body:'',days:90,version:'',notes:'',installer:'',portable:'',tab:'announcement'}
@@ -34,7 +35,8 @@ export function PublisherApp(){
   const busy=state?.job?.status==='running',job=state?.job||{},connected=state?.connection?.status==='connected'
   const modalRef=useFocusTrap<HTMLElement>(!!(confirm||viewNotice))
   const load=async()=>{const next=await call('publisher_state');if(!mounted.current)return;setState(next);if(!initialized.current){initialized.current=true;const saved={...empty,...next.editor};setEditor(saved);setTab(saved.tab||'announcement');setTheme(next.theme||'light');if(next.job?.status!=='running')void call('publisher_check').catch((e:Error)=>setToast(e.message))}}
-  useEffect(()=>{mounted.current=true;void load().catch(e=>setToast(e.message));const timer=setInterval(()=>{void load().catch(()=>{})},1100);return()=>{mounted.current=false;clearInterval(timer)}},[])
+  useEffect(()=>{mounted.current=true;void load().catch(e=>setToast(e.message));return()=>{mounted.current=false}},[])
+  useVisibleInterval(()=>{void load().catch(()=>{})},1100)
   useEffect(()=>{document.documentElement.dataset.theme=theme},[theme])
   useEffect(()=>{if(!state)return;let painted=0;const frame=requestAnimationFrame(()=>{painted=requestAnimationFrame(()=>{window.__publisherBoot?.ready();void call('publisher_ui_ready',{generation:state.ui_generation}).catch(()=>{})})});return()=>{cancelAnimationFrame(frame);cancelAnimationFrame(painted)}},[!!state,state?.ui_generation])
   useEffect(()=>{const blocked=()=>setToast('正在处理发布任务，请等待完成后再退出。');window.addEventListener('publisher-close-blocked',blocked);return()=>window.removeEventListener('publisher-close-blocked',blocked)},[])

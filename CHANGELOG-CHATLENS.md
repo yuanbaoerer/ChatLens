@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 前端可见性轮询（`perf/frontend-polling`）
+- 主窗口与发布中心的轮询改为仅在页面可见时运行，隐藏时停止、恢复可见立即刷新；提取可测试的 `useVisibleInterval`。
+- Analytics 群列表/周期下拉选项使用 `useMemo`，运行轮询期间不再重复生成选项数组。
+- 回归：可见轮询、隐藏暂停、恢复刷新、禁用状态；前端测试增至 10 个。
+
 ### 报告组合缓存（`perf/report-cache`）
 - `WorkflowService` 增加有界报告缓存，按 run、snapshot 可用性、focus、quote/banter 文件版本与 `REPORT_VERSION` 复用已组合报告；导出预览/保存和重复打开报告不再重复组合。
 - 报告缓存命中时刷新群名；引文、打趣、focus 变化及删除运行/关闭服务时失效；缺失快照的限制结果不缓存。
