@@ -134,7 +134,9 @@ class SqliteArchiveAdapter:
             username = str(row.get("username") or "")
             if not row.get("is_group"):
                 continue
-            count_hint = archive.message_count(username, {})
+            # Session ordering only needs sort_time; a per-group COUNT(*) is
+            # expensive on large archives and the hint is not consumed by the UI.
+            count_hint = None
             raw_ts = row.get("sort_time") or row.get("last_time")
             try:
                 ts_int = int(raw_ts) if raw_ts is not None and not isinstance(raw_ts, bool) else 0

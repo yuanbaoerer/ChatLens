@@ -158,6 +158,12 @@ def build_steps(
         ))
     if not skip_frontend:
         steps.append(Step(
+            "frontend-tests",
+            (_npm(), "run", "test", "--prefix", "frontend"),
+            note="Vitest UI regression",
+            windows_only=False,
+        ))
+        steps.append(Step(
             "frontend-build",
             (_npm(), "run", "build", "--prefix", "frontend"),
             note="TypeScript check and ui-qce production build",

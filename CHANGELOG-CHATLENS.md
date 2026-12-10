@@ -6,6 +6,12 @@
 
 ## 2026-12-09
 
+### 选择器键盘操作、成员列表切换与群列表扫描（`fix/remaining-low-priority`）
+- `SearchableSelect` 支持 ↑/↓、Home/End、Enter 选择与 `aria-activedescendant` 高亮；Escape 关闭并归还焦点。
+- 抽取 `useGroupMembers`：群或时间范围变化时立即清空旧成员，避免 120ms 防抖期间继续显示/选择上一组昵称。
+- SQLite 群列表不再为每个群执行 `COUNT(*)`；`message_count_hint` 返回 `null`，界面未消费该提示。
+- 前端引入 Vitest + Testing Library，覆盖选择器键盘与成员切换清理；Windows acceptance 增加 `frontend-tests` 步骤。
+
 ### 报告 schema 版本与成员聚焦口径（`fix/report-schema-version`）
 - `REPORT_VERSION` 从 `cl-12-v1` 升至 `cl-12-v2`，覆盖 `member_focus` 与 `clusters_truncated` 等新增字段；聚焦缓存随报告版本失效。
 - `docs/chatlens/03-data-model.md` 补充成员聚焦指标定义：顶层 owner 去重、转发子证据归并、分母口径、两两/簇截断与证据样本保留规则。

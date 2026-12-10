@@ -8,6 +8,7 @@ import urllib.request
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
@@ -270,7 +271,7 @@ class SqliteAdapterTests(OfflineTestCase):
         before = source_files(root)
         with SqliteArchiveAdapter(library) as adapter:
             group, = adapter.list_groups()
-            self.assertEqual((group.group_id, group.message_count_hint), (GROUP, 6))
+            self.assertEqual((group.group_id, group.message_count_hint), (GROUP, None))
             with self.assertRaises(KeyError):
                 list(adapter.iter_messages(DIRECT))
             first = adapter.build_snapshot(GROUP)
@@ -362,6 +363,26 @@ class SqliteAdapterTests(OfflineTestCase):
             win_by_name = {item["display_name"]: item for item in windowed}
             self.assertEqual(win_by_name["Alice"]["message_count"], 2)
             self.assertEqual(win_by_name["Bob"]["message_count"], 0)
+
+    def test_list_groups_does_not_scan_message_counts(self):
+        library = sqlite_fixture(self.root / "db-noscan")
+        with SqliteArchiveAdapter(library) as adapter:
+            def fail(*_args, **_kwargs):
+                raise AssertionError("list_groups must not scan message counts")
+
+            adapter._archive = SimpleNamespace(
+                sessions=lambda: [{
+                    "username": GROUP,
+                    "is_group": 1,
+                    "display": "Group",
+                    "sort_time": STAMP,
+                }],
+                message_count=fail,
+                close=lambda: None,
+            )
+            group, = adapter.list_groups()
+            self.assertEqual(group.group_id, GROUP)
+            self.assertIsNone(group.message_count_hint)
 
 
 class PrivacyAndTimeTests(OfflineTestCase):

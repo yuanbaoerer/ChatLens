@@ -30,6 +30,8 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.assertTrue(payload["dry_run"])
         names = [step["name"] for step in payload["steps"]]
         self.assertIn("analytics-tests", names)
+        self.assertIn("frontend-tests", names)
+        self.assertIn("frontend-build", names)
         self.assertIn("host-self-check", names)
         self.assertIn("package-build", names)
         self.assertIn("manual_checks", payload)
@@ -43,6 +45,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         names = [step.name for step in steps]
         self.assertNotIn("analytics-tests", names)
+        self.assertNotIn("frontend-tests", names)
         self.assertNotIn("frontend-build", names)
         self.assertIn("host-self-check", names)
         self.assertIn("package-build", names)
