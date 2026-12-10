@@ -894,6 +894,29 @@ class WorkflowServiceTests(unittest.TestCase):
         actions.dispatch("chatlens_member_focus", {"run_id": run_id, "focus_senders": []})
         self.assertFalse(cache_path.exists())
 
+    def test_report_cache_reuses_composition_and_invalidates_on_quote_and_focus(self):
+        preview = self.workflow.preview("g1")
+        run_id = self.workflow.start(
+            preview.preview_id,
+            options=WorkflowOptions(consent=True),
+        )
+        self.analysis.wait(run_id, timeout=10)
+
+        first = self.workflow.report(run_id)
+        self.assertIs(self.workflow.report(run_id), first)
+
+        self.workflow.save_quotes(run_id, ["m-1"])
+        with_quotes = self.workflow.report(run_id)
+        self.assertIsNot(first, with_quotes)
+        self.assertEqual(len(with_quotes.selected_quotes), 1)
+        self.assertIs(self.workflow.report(run_id), with_quotes)
+
+        self.workflow.set_member_focus(run_id, ["u_a"])
+        focused = self.workflow.report(run_id)
+        self.assertIsNot(with_quotes, focused)
+        self.assertIsNotNone(focused.member_focus)
+        self.assertIs(self.workflow.report(run_id), focused)
+
     def test_member_focus_limitation_when_snapshot_rebuild_fails(self):
         groups = [GroupInfo("synthetic-source", "synthetic-account", "g-focus", "Focus", 2)]
         snap = make_snapshot("g-focus", missing=False)

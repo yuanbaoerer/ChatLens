@@ -84,6 +84,7 @@ _MEMBER_FOCUS_CACHE_VERSION = "member-focus-v1"
 _MAX_FOCUS_SENDERS = 50
 _DEFAULT_MEMBER_CACHE_TTL_SECONDS = 15.0
 _DEFAULT_MAX_MEMBER_CACHE_ENTRIES = 32
+_MAX_REPORT_CACHE = 4
 
 
 class WorkflowError(RuntimeError):
@@ -694,6 +695,7 @@ class WorkflowService:
             tuple[str, str | None, str | None],
             tuple[datetime, tuple[dict[str, Any], ...]],
         ] = {}
+        self._report_cache: dict[tuple[Any, ...], AnalysisReport] = {}
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -1329,6 +1331,14 @@ class WorkflowService:
             while len(self._member_cache) > self._max_member_cache_entries:
                 self._member_cache.pop(next(iter(self._member_cache)))
 
+    @staticmethod
+    def _file_signature(path: Path) -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
     def set_member_focus(
         self,
         run_id: str,
@@ -1374,6 +1384,21 @@ class WorkflowService:
                 group_name = group.display_name
         except WorkflowError:
             group_name = None
+        cache_key = (
+            run_id,
+            record.snapshot_id,
+            snapshot is not None,
+            focus_senders,
+            self._file_signature(self._quote_selection_path(run_id)),
+            self._file_signature(self._banter_cache_path(run_id)),
+            REPORT_VERSION,
+        )
+        with self._lock:
+            cached_report = self._report_cache.get(cache_key)
+        if cached_report is not None:
+            if cached_report.group_name != group_name:
+                cached_report = replace(cached_report, group_name=group_name)
+            return cached_report
         present_stages = {stage.analyzer_id for stage in record.stages}
         disabled_ai = tuple(
             stage_name
@@ -1413,6 +1438,12 @@ class WorkflowService:
             merged_banter["entries"] = merged_entries
             merged_banter["active_key"] = active_key
             report = replace(report, banter=merged_banter)
+        if not extra_limitations:
+            with self._lock:
+                self._report_cache.pop(cache_key, None)
+                self._report_cache[cache_key] = report
+                while len(self._report_cache) > _MAX_REPORT_CACHE:
+                    self._report_cache.pop(next(iter(self._report_cache)))
         return report
 
     def generate_banter(
@@ -1729,6 +1760,7 @@ class WorkflowService:
         with self._lock:
             self._run_snapshots.pop(run_id, None)
             self._run_ai_requests.pop(run_id, None)
+            self._report_cache.clear()
         return deleted
 
     def status(self, run_id: str) -> RunView:
@@ -1752,6 +1784,7 @@ class WorkflowService:
             self._run_snapshots.clear()
             self._run_ai_requests.clear()
             self._member_cache.clear()
+            self._report_cache.clear()
 
 
 class WorkflowActions:
