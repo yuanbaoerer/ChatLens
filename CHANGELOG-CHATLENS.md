@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 发布中心弹窗焦点（`fix/publisher-modal-focus-trap`）
+- 发布中心自定义确认/公告预览弹窗增加焦点陷阱：打开时进入弹窗、Tab 在弹窗内循环、关闭后回到原触发按钮。
+- 保留显式 `autoFocus` 的安全操作按钮，不被首项聚焦覆盖。
+- 新增 `useFocusTrap` 回归测试；前端测试增至 8 个。
+
 ### 选择器焦点细节（`fix/searchable-select-focus-details`）
 - Enter/点击选中后焦点回到触发按钮；Tab 或焦点移出菜单时自动关闭。
 - 过滤结果为空时忽略方向键，避免 `aria-activedescendant` 指向不存在的选项。
