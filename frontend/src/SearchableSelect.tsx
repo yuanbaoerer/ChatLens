@@ -47,6 +47,7 @@ export function SearchableSelect<T extends string=string>({
   const menuRef=useRef<HTMLDivElement|null>(null)
   const inputRef=useRef<HTMLInputElement|null>(null)
   const listId=useId()
+  const optionsId=`${listId}-options`
 
   const current=options.find(item=>item.value===value)
 
@@ -75,10 +76,17 @@ export function SearchableSelect<T extends string=string>({
 
   useEffect(()=>{
     if(!open||activeIndex<0)return
-    document.getElementById(`${listId}-option-${activeIndex}`)?.scrollIntoView?.({block:'nearest'})
-  },[open,activeIndex,listId])
+    document.getElementById(`${optionsId}-option-${activeIndex}`)?.scrollIntoView?.({block:'nearest'})
+  },[open,activeIndex,optionsId])
+
+  const selectOption=(option:SearchableOption<T>)=>{
+    onChange(option.value)
+    setOpen(false)
+    triggerRef.current?.focus()
+  }
 
   const handleInputKeyDown=(event:ReactKeyboardEvent<HTMLInputElement>)=>{
+    if(filtered.length===0)return
     if(event.key==='ArrowDown'){
       event.preventDefault()
       setActiveIndex(current=>Math.min(current+1,filtered.length-1))
@@ -95,8 +103,7 @@ export function SearchableSelect<T extends string=string>({
       const item=filtered[activeIndex]
       if(!item)return
       event.preventDefault()
-      onChange(item.value)
-      setOpen(false)
+      selectOption(item)
     }
   }
 
@@ -163,11 +170,20 @@ export function SearchableSelect<T extends string=string>({
         triggerRef.current?.focus()
       }
     }
+    const handleFocusIn=(event:FocusEvent)=>{
+      const target=event.target
+      if(!(target instanceof Node))return
+      if(triggerRef.current?.contains(target))return
+      if(menuRef.current?.contains(target))return
+      setOpen(false)
+    }
     document.addEventListener('pointerdown',handlePointer,true)
     document.addEventListener('keydown',handleKey,true)
+    document.addEventListener('focusin',handleFocusIn,true)
     return()=>{
       document.removeEventListener('pointerdown',handlePointer,true)
       document.removeEventListener('keydown',handleKey,true)
+      document.removeEventListener('focusin',handleFocusIn,true)
     }
   },[open])
 
@@ -180,7 +196,7 @@ export function SearchableSelect<T extends string=string>({
       disabled={disabled}
       aria-haspopup="listbox"
       aria-expanded={open}
-      aria-controls={open?listId:undefined}
+      aria-controls={open?optionsId:undefined}
       aria-label={ariaLabel&&current?`${ariaLabel}，${current.label}`:ariaLabel}
       onClick={()=>{if(!disabled)setOpen(prev=>!prev)}}
       className={cn(
@@ -195,9 +211,7 @@ export function SearchableSelect<T extends string=string>({
     {open&&typeof document!=='undefined'&&createPortal(
       <div
         ref={menuRef}
-        id={listId}
-        role="listbox"
-        aria-label={ariaLabel}
+        id={`${listId}-menu`}
         className={cn(
           'frosted-surface fixed z-[9999] flex flex-col overflow-hidden rounded-[12px] p-1.5 text-foreground shadow-lg',
           menuClassName,
@@ -218,9 +232,9 @@ export function SearchableSelect<T extends string=string>({
             type="text"
             role="combobox"
             aria-expanded={open}
-            aria-controls={listId}
+            aria-controls={optionsId}
             aria-autocomplete="list"
-            aria-activedescendant={activeIndex>=0?`${listId}-option-${activeIndex}`:undefined}
+            aria-activedescendant={activeIndex>=0?`${optionsId}-option-${activeIndex}`:undefined}
             aria-label={ariaLabel?`${ariaLabel}搜索`:'搜索选项'}
             value={query}
             placeholder={searchPlaceholder}
@@ -240,7 +254,12 @@ export function SearchableSelect<T extends string=string>({
         {headerNote&&<div className="px-2 pt-1.5 pb-1 text-[11px] leading-snug text-muted-foreground border-b border-border/60 shrink-0">
           {headerNote}
         </div>}
-        <div className="mt-1 min-h-0 flex-1 overflow-y-auto space-y-0.5 pr-0.5">
+        <div
+          id={optionsId}
+          role="listbox"
+          aria-label={ariaLabel}
+          className="mt-1 min-h-0 flex-1 overflow-y-auto space-y-0.5 pr-0.5"
+        >
           {filtered.length===0
             ? <div className="px-2 py-4 text-center text-xs text-muted-foreground">{emptyText}</div>
             : filtered.map((item,index)=>{
@@ -248,16 +267,13 @@ export function SearchableSelect<T extends string=string>({
               const active=index===activeIndex
               return <button
                 key={item.value}
-                id={`${listId}-option-${index}`}
+                id={`${optionsId}-option-${index}`}
                 type="button"
                 role="option"
                 tabIndex={-1}
                 aria-selected={selected}
                 onMouseEnter={()=>setActiveIndex(index)}
-                onClick={()=>{
-                  onChange(item.value)
-                  setOpen(false)
-                }}
+                onClick={()=>selectOption(item)}
                 className={cn(
                   'w-full flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[13px] transition-colors outline-none',
                   selected
