@@ -18,7 +18,7 @@ const formatOptions:{value:ExportFormat;label:string}[]=[
 
 const excludedLabels:Record<string,string>={
   raw_message_text:'原始消息文本',raw_sender_ids:'原始发送者 ID',member_pseudonyms:'成员化名',
-  raw_images:'原始图片路径',canonical_urls:'规范 URL',
+  raw_images:'原始图片路径',canonical_urls:'规范 URL',group_identity:'群名与群 ID',
 }
 const warningLabels:Record<string,string>={
   pseudonymization_is_not_anonymization_review_before_sharing:'化名不等同匿名化，分享前请复核',
@@ -26,6 +26,7 @@ const warningLabels:Record<string,string>={
   member_pseudonyms_included:'包含成员化名（u_xxxx）',
   raw_image_paths_included:'包含原始图片路径',
   canonical_urls_included:'包含规范 URL',
+  group_identity_included:'包含群名与群 ID',
   partial_or_incomplete_report:'报告来自部分完成或未完成的运行',
 }
 const sectionLabels:Record<string,string>={
@@ -60,6 +61,7 @@ export function ExportReportDialog({
   const [format,setFormat]=useState<ExportFormat>('png')
   const [redact,setRedact]=useState(true)
   const [includeMemberPseudonyms,setIncludeMemberPseudonyms]=useState(false)
+  const [includeGroupIdentity,setIncludeGroupIdentity]=useState(false)
   const [preview,setPreview]=useState<ChatlensExportPreview|null>(null)
   const [result,setResult]=useState<ChatlensExportResult|null>(null)
   const [busy,setBusy]=useState(false)
@@ -68,6 +70,7 @@ export function ExportReportDialog({
   const buildOptions=()=>({
     redact,
     include_member_pseudonyms:includeMemberPseudonyms,
+    include_group_identity:includeGroupIdentity,
     theme_mode:themeMode==='dark'?'dark':'light',
     accent:accent||'violet',
     ...(banterKey?{banter_key:banterKey}:{}),
@@ -82,7 +85,7 @@ export function ExportReportDialog({
       .catch(reason=>{if(!cancelled)setError((reason as Error).message)})
       .finally(()=>{if(!cancelled)setBusy(false)})
     return()=>{cancelled=true}
-  },[open,runId,format,redact,includeMemberPseudonyms,themeMode,accent,banterKey])
+  },[open,runId,format,redact,includeMemberPseudonyms,includeGroupIdentity,themeMode,accent,banterKey])
 
   const save=async()=>{
     setBusy(true);setError('')
@@ -126,10 +129,16 @@ export function ExportReportDialog({
             checked={includeMemberPseudonyms}
             onCheckedChange={setIncludeMemberPseudonyms}
           />
+          <SelectionCheckbox
+            showLabel
+            label="保留群名与群 ID"
+            checked={includeGroupIdentity}
+            onCheckedChange={setIncludeGroupIdentity}
+          />
           <p className="text-xs text-muted-foreground">
             {format==='png'
               ? `海报将跟随当前${themeMode==='dark'?'深色':'浅色'}外观渲染，包含核心统计、总结、当前选中的打趣卡片及至多 3 条已选脱敏摘录。`
-              : '关闭化名隐藏时，报告中的群友代号会保留 u_xxxx，外发前建议复核。'}
+              : '关闭化名或群身份隐藏时，报告会保留对应标识，外发前建议复核。'}
           </p>
         </div>
         {busy&&!preview?<div className="flex items-center gap-2 text-muted-foreground"><Loader size={14}/>正在生成脱敏与体积预览…</div>:preview&&<div className="space-y-2 rounded-2xl border border-border bg-muted/25 p-3.5">

@@ -1700,9 +1700,12 @@ class WorkflowService:
             destination="local_file",
             precomputed_bytes=len(raw_bytes),
         )
-        name = report.group_name or report.group_id or "report"
-        if selected.redact:
-            name = redact_text(name, max_chars=120, terms=selected.redact_terms)
+        if selected.include_group_identity:
+            name = report.group_name or report.group_id or "report"
+            if selected.redact:
+                name = redact_text(name, max_chars=120, terms=selected.redact_terms)
+        else:
+            name = "report"
         path = _unique_export_path(target, name, format)
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_bytes(raw_bytes)
@@ -1949,6 +1952,7 @@ def _parse_export_options(value: Any) -> ExportOptions:
         "include_member_pseudonyms",
         "include_raw_images",
         "include_canonical_urls",
+        "include_group_identity",
         "redact_terms",
         "title",
         "theme_mode",
@@ -1963,6 +1967,7 @@ def _parse_export_options(value: Any) -> ExportOptions:
             include_member_pseudonyms=value.get("include_member_pseudonyms", False),
             include_raw_images=value.get("include_raw_images", False),
             include_canonical_urls=value.get("include_canonical_urls", False),
+            include_group_identity=value.get("include_group_identity", False),
             redact_terms=value.get("redact_terms", ()),
             title=value.get("title"),
             theme_mode=value.get("theme_mode", "light"),
