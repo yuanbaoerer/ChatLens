@@ -6,6 +6,11 @@
 
 ## 2026-12-09
 
+### 报告组合缓存（`perf/report-cache`）
+- `WorkflowService` 增加有界报告缓存，按 run、snapshot 可用性、focus、quote/banter 文件版本与 `REPORT_VERSION` 复用已组合报告；导出预览/保存和重复打开报告不再重复组合。
+- 报告缓存命中时刷新群名；引文、打趣、focus 变化及删除运行/关闭服务时失效；缺失快照的限制结果不缓存。
+- 回归：缓存命中、引文变化失效、focus 变化失效；Analytics 全量测试通过。
+
 ### 导出隐私标识（`fix/export-privacy-identifiers`）
 - 默认导出掩码 `group_id`/`group_name`；新增 `include_group_identity` 显式保留选项、排除项与分享警告。
 - 主题标签中的 `u_<12hex>` 成员化名也按 `include_member_pseudonyms` 策略掩码，补齐 topics 导出路径。
