@@ -36,6 +36,7 @@ from analytics.analyzers.ai_stages import (
     SummaryAnalyzer,
     TopicAnalyzer,
 )
+from analytics.analyzers.embedding_retrieval import EmbeddingRetrievalAnalyzer
 from analytics.media_limits import (
     MAX_IMAGE_TOTAL_PIXELS,
     MAX_MEDIA_FILE_BYTES,
@@ -82,7 +83,7 @@ from analytics.reporting.summary import (
     build_facts_from_records,
 )
 
-AI_STAGES = frozenset({"jev", "objective_roast", "topics"})
+AI_STAGES = ("jev", "objective_roast", "topics", "embedding")
 _AI_STAGE_ANALYZER_IDS = {
     "jev": "semantic.clustering",
     "objective_roast": "narrative.summary",
@@ -631,6 +632,7 @@ class WorkflowService:
         clock: Callable[[], datetime] | None = None,
         decision_provider: DecisionProvider | None = None,
         generation_provider: GenerationProvider | None = None,
+        embedding_provider: Any | None = None,
         decision_policy: DecisionPolicy | None = None,
         media_root: Path | str | None = None,
         utc_offset_minutes: int | None = None,
@@ -672,6 +674,8 @@ class WorkflowService:
             raise TypeError("decision_provider must implement capabilities() and evaluate()")
         if generation_provider is not None and not callable(getattr(generation_provider, "generate", None)):
             raise TypeError("generation_provider must implement generate()")
+        if embedding_provider is not None and not callable(getattr(embedding_provider, "embed", None)):
+            raise TypeError("embedding_provider must implement embed()")
         if decision_policy is not None and not isinstance(decision_policy, DecisionPolicy):
             raise TypeError("decision_policy must be a DecisionPolicy or None")
         resolved_media_root: Path | None = None
@@ -716,6 +720,7 @@ class WorkflowService:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._decision_provider = decision_provider
         self._generation_provider = generation_provider
+        self._embedding_provider = embedding_provider
         self._decision_policy = decision_policy
         self._media_root = resolved_media_root
         self._utc_offset_minutes = utc_offset_minutes
@@ -778,6 +783,8 @@ class WorkflowService:
             available.append("jev")
         if self._generation_provider is not None and getattr(self._generation_provider, "enabled", True) is True:
             available.extend(("objective_roast", "topics"))
+        if self._embedding_provider is not None and getattr(self._embedding_provider, "enabled", True) is True:
+            available.append("embedding")
         return tuple(available)
     def _for_run_decision_provider(self) -> DecisionProvider | None:
         provider = self._decision_provider
@@ -799,6 +806,15 @@ class WorkflowService:
             return None
         factory = getattr(provider, "with_fresh_budget", None)
         return factory() if callable(factory) else provider
+
+    def _for_run_embedding_provider(self) -> Any | None:
+        provider = self._embedding_provider
+        if provider is None:
+            return None
+        with_terms = getattr(provider, "with_redaction_terms", None)
+        if callable(with_terms):
+            return with_terms(self._redact_terms)
+        return provider
 
 
     def _consent_preview(self, snapshot: Snapshot, options: WorkflowOptions) -> ConsentPreview:
@@ -860,6 +876,19 @@ class WorkflowService:
                     estimated_calls += t_chunks
                     estimated_tokens += t_chunks * 1200
 
+
+        if "embedding" in active and self._embedding_provider is not None:
+            emb_id = getattr(self._embedding_provider, "provider_id", "embedding")
+            emb_model = getattr(self._embedding_provider, "model_id", "unknown")
+            providers.append(f"{emb_id}:{emb_model}")
+            host = getattr(self._embedding_provider, "endpoint_host", None)
+            if isinstance(host, str) and host and host not in remote_hosts:
+                remote_hosts.append(host)
+            if "redacted_text_snippets" not in data_categories:
+                data_categories.append("redacted_text_snippets")
+            if message_count > 0:
+                estimated_calls += max(1, math.ceil(min(message_count, 1000) / 64))
+                estimated_tokens += min(message_count, 1000) * 150
         network_required = bool(remote_hosts)
         if network_required:
             warnings.append("pseudonymization_is_not_anonymization")
@@ -989,10 +1018,12 @@ class WorkflowService:
             config["redact_terms"] = list(self._redact_terms)
 
         extra_analyzers: list[Analyzer] = []
+        override_analyzers: list[Analyzer] = []
         providers_used: list[str] = []
         models_used: list[str] = []
         run_decision = self._for_run_decision_provider()
         run_generation = self._for_run_generation_provider()
+        run_embedding = self._for_run_embedding_provider()
         if "jev" in selected.ai_stages and run_decision is not None:
             extra_analyzers.append(
                 SemanticDecisionAnalyzer(
@@ -1011,6 +1042,10 @@ class WorkflowService:
             extra_analyzers.append(TopicAnalyzer(run_generation))
             providers_used.append(getattr(run_generation, "provider_id", "generation"))
             models_used.append(getattr(run_generation, "model_id", "unknown"))
+        if "embedding" in selected.ai_stages and run_embedding is not None:
+            override_analyzers.append(EmbeddingRetrievalAnalyzer(provider=run_embedding))
+            providers_used.append(getattr(run_embedding, "provider_id", "embedding"))
+            models_used.append(getattr(run_embedding, "model_id", "unknown"))
         context = AnalysisContext(
             config_version="cl-12-gui-v1",
             config=config,
@@ -1021,6 +1056,7 @@ class WorkflowService:
             entry.snapshot,
             context,
             extra_analyzers=extra_analyzers,
+            override_analyzers=override_analyzers,
         )
         if selected.focus_senders:
             self._write_focus_senders(run_id, selected.focus_senders)

@@ -35,6 +35,7 @@ from analytics.providers.decision import (
     MockDecisionProvider,
     create_jev_provider,
 )
+from analytics.providers.embedding import OpenAICompatibleEmbeddingProvider
 from analytics.providers.generation import (
     GenerationBudget,
     GenerationError,
@@ -1362,6 +1363,91 @@ class WorkflowServiceTests(unittest.TestCase):
         no_root_res = no_root_workflow.media_preview(run_id, "m-ok")
         self.assertFalse(no_root_res["available"])
         self.assertEqual(no_root_res["reason"], "media_root_unavailable")
+
+    def test_embedding_stage_opt_in_consent_override_and_offline_default(self):
+        posted_inputs: list[list[str]] = []
+
+        class _EmbHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                texts = list(payload.get("input") or [])
+                posted_inputs.append(texts)
+                data = [
+                    {"index": idx, "embedding": [1.0, float(idx + 1)]}
+                    for idx in range(len(texts))
+                ]
+                body = json.dumps({"data": data}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _EmbHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/embeddings"
+
+        snap = make_snapshot(
+            "g-emb",
+            missing=False,
+            text="This message mentions secretword and is long enough for retrieval.",
+        )
+        adapter = _FakeAdapter(
+            [GroupInfo("synthetic-source", "synthetic-account", "g-emb", "EmbGroup", 4)],
+            {"g-emb": snap},
+        )
+        emb_provider = OpenAICompatibleEmbeddingProvider(
+            endpoint,
+            "text-embedding-3-small",
+            enabled=True,
+        )
+        workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            embedding_provider=emb_provider,
+            redact_terms=("secretword",),
+        )
+
+        # Default offline run (without "embedding" in ai_stages) never calls the remote endpoint.
+        offline_preview = workflow.preview("g-emb")
+        self.assertIn("embedding", offline_preview.consent.available_ai_stages)
+        self.assertFalse(offline_preview.consent.network_required)
+        self.assertEqual(offline_preview.consent.destination, "local_device")
+        self.assertEqual(offline_preview.consent.providers, ())
+        offline_run = workflow.start(
+            offline_preview.preview_id,
+            options=WorkflowOptions(consent=True),
+        )
+        offline_record = self.analysis.wait(offline_run, timeout=5)
+        self.assertEqual(offline_record.status, RunStatus.succeeded)
+        self.assertEqual(posted_inputs, [])
+
+        # Opt-in embedding preview & run uses OpenAICompatibleEmbeddingProvider with redaction.
+        opt_in_opts = WorkflowOptions(consent=True, ai_stages=("embedding",))
+        emb_preview = workflow.preview("g-emb", options=opt_in_opts)
+        self.assertTrue(emb_preview.consent.network_required)
+        self.assertEqual(emb_preview.consent.providers, ("openai-compatible:text-embedding-3-small",))
+        self.assertIn(f"127.0.0.1:{server.server_port}", emb_preview.consent.destination)
+        self.assertIn("redacted_text_snippets", emb_preview.consent.data_categories)
+        self.assertEqual(emb_preview.consent.estimated_calls, 1)
+        self.assertGreater(emb_preview.consent.estimated_input_tokens, 0)
+
+        emb_run = workflow.start(emb_preview.preview_id, options=opt_in_opts)
+        emb_record = self.analysis.wait(emb_run, timeout=5)
+        self.assertEqual(emb_record.status, RunStatus.succeeded)
+        self.assertTrue(posted_inputs)
+        flattened = "\n".join(text for batch in posted_inputs for text in batch)
+        self.assertNotIn("secretword", flattened)
+        emb_stage = next(
+            stage for stage in emb_record.stages if stage.analyzer_id == "text.embedding.retrieval"
+        )
+        self.assertEqual(emb_stage.output["config"]["embedding"]["model_id"], "text-embedding-3-small")
 
 
 if __name__ == "__main__":

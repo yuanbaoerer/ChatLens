@@ -504,7 +504,7 @@ class AnalyticsBridge:
             values = self._payload(payload)
             kind = values.get("kind")
             if not isinstance(kind, str):
-                raise WorkflowError("kind must be 'generation' or 'decision'")
+                raise WorkflowError("kind must be 'generation', 'decision', or 'embedding'")
             config = values.get("config")
             try:
                 if action == "chatlens_providers_models":
@@ -534,6 +534,7 @@ class AnalyticsBridge:
         provider_store = self._ensure_provider_store()
         try:
             decision_provider, generation_provider = provider_store.build_providers()
+            embedding_provider = provider_store.build_embedding_provider()
         except ProviderSettingsError as error:
             raise WorkflowError(str(error)) from error
         source = self._source_factory(library)
@@ -544,6 +545,7 @@ class AnalyticsBridge:
                 preview_ttl_seconds=self._preview_ttl_seconds,
                 decision_provider=decision_provider,
                 generation_provider=generation_provider,
+                embedding_provider=embedding_provider,
             )
         except BaseException:
             close = getattr(source, "close", None)
