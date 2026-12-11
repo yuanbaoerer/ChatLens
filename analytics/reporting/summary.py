@@ -9,7 +9,7 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Any
 
-from analytics.analyzer import Cancellation
+from analytics.analyzer import Cancellation, ProgressReporter
 from analytics.models import Snapshot
 from analytics.prompts import (
     BANTER_PROMPT_VERSION,
@@ -28,8 +28,12 @@ from analytics.prompts import (
 )
 from analytics.privacy import REDACTION_VERSION
 from analytics.providers.generation import (
+    GenerationBudgetExceeded,
+    GenerationConfigurationError,
+    GenerationError,
     GenerationProvider,
     GenerationRequest,
+    ProviderDisabled,
     TokenUsage,
 )
 from analytics.reporting.context import chunk_report_items, collect_report_items
@@ -966,6 +970,7 @@ class SummaryComposer:
         *,
         cancellation: Cancellation | None = None,
         include_style: bool = True,
+        progress: ProgressReporter | None = None,
     ) -> SummaryResult:
         facts = build_facts(snapshot, analyzer_outputs)
         allowed_numbers = _allowed_numbers(facts)
@@ -1002,9 +1007,9 @@ class SummaryComposer:
                     "messages_included": 0,
                     "messages_truncated": 0,
                     "chunks_processed": 0,
+                    "chunks_failed": 0,
                     "chunks_truncated": False,
                     "oversized_chunks": 0,
-                    "messages_deduplicated": deduplicated,
                     "redaction": REDACTION_VERSION,
                     "analyzer_outputs": sorted(analyzer_outputs or {}),
                     "prompt_versions": prompt_versions(),
@@ -1025,34 +1030,66 @@ class SummaryComposer:
         model_ids: list[str] = []
         chunk_summaries: list[dict[str, Any]] = []
         summarized_evidence: set[str] = set()
+        total_chunks = len(chunks)
+        failed_chunks = 0
+        chunk_failure_diagnostics: list[str] = []
+        last_chunk_error: GenerationError | None = None
         for index, chunk in enumerate(chunks, start=1):
             if cancellation is not None:
                 cancellation.check()
-            response = self.provider.generate(GenerationRequest(
-                messages=build_chunk_messages(facts, chunk),
-                response_schema=CHUNK_SCHEMA,
-                max_output_tokens=self.config.max_output_tokens,
-                temperature=self.config.temperature,
-                metadata={"stage": "chunk", "prompt_version": prompt_versions()["chunk"]},
-            ), cancellation)
-            usage = _add_usage(usage, response.usage)
-            model_ids.append(response.model_id)
-            allowed_evidence = self._chunk_evidence_ids(chunk)
-            _validate_evidence(response.output.get("evidence_ids"), allowed_evidence, "chunk evidence")
-            _assert_numbers(
-                response.output["summary"],
-                allowed_numbers,
-                f"chunk {index} summary",
-                allowed_dates=allowed_dates,
-            )
-            summarized_evidence.update(response.output["evidence_ids"])
-            chunk_summaries.append({
-                "summary": response.output["summary"],
-                "evidence_ids": list(response.output["evidence_ids"]),
-            })
+            if progress is not None:
+                progress(
+                    0.20 + 0.55 * ((index - 1) / total_chunks),
+                    f"summarizing chunk {index}/{total_chunks}",
+                )
+            try:
+                response = self.provider.generate(GenerationRequest(
+                    messages=build_chunk_messages(facts, chunk),
+                    response_schema=CHUNK_SCHEMA,
+                    max_output_tokens=self.config.max_output_tokens,
+                    temperature=self.config.temperature,
+                    metadata={"stage": "chunk", "prompt_version": prompt_versions()["chunk"]},
+                ), cancellation)
+                usage = _add_usage(usage, response.usage)
+                model_ids.append(response.model_id)
+                allowed_evidence = self._chunk_evidence_ids(chunk)
+                _validate_evidence(response.output.get("evidence_ids"), allowed_evidence, "chunk evidence")
+                _assert_numbers(
+                    response.output["summary"],
+                    allowed_numbers,
+                    f"chunk {index} summary",
+                    allowed_dates=allowed_dates,
+                )
+                summarized_evidence.update(response.output["evidence_ids"])
+                chunk_summaries.append({
+                    "summary": response.output["summary"],
+                    "evidence_ids": list(response.output["evidence_ids"]),
+                })
+            except GenerationError as error:
+                if (
+                    total_chunks == 1
+                    or isinstance(
+                        error,
+                        (GenerationConfigurationError, ProviderDisabled, GenerationBudgetExceeded),
+                    )
+                ):
+                    raise
+                failed_chunks += 1
+                last_chunk_error = error
+                chunk_failure_diagnostics.append(f"chunk_failed:{index}:{type(error).__name__}")
+            if progress is not None:
+                progress(
+                    0.20 + 0.55 * (index / total_chunks),
+                    f"summarizing chunk {index}/{total_chunks}",
+                )
+
+        if not chunk_summaries and last_chunk_error is not None:
+            raise last_chunk_error
 
         if cancellation is not None:
             cancellation.check()
+        if progress is not None:
+            progress(0.80, "reducing summary facts")
         fact_response = self.provider.generate(GenerationRequest(
             messages=build_fact_messages(facts, chunk_summaries),
             response_schema=FACT_SCHEMA,
@@ -1081,6 +1118,8 @@ class SummaryComposer:
 
         roast = ""
         if include_style:
+            if progress is not None:
+                progress(0.90, "rendering roast style")
             roast, style_usage, style_model = self.render_roast(
                 facts, fact_sheet, cancellation=cancellation
             )
@@ -1109,6 +1148,9 @@ class SummaryComposer:
             diagnostics.append(f"facts_truncated:{fact_truncated}")
         if quotes_truncated:
             diagnostics.append(f"quotes_truncated:{quotes_truncated}")
+        if failed_chunks:
+            diagnostics.extend(chunk_failure_diagnostics)
+            diagnostics.append(f"partial_chunk_failures:{failed_chunks}/{total_chunks}")
         if not include_style:
             diagnostics.append("style_skipped")
         evidence_ids = sorted({
@@ -1123,6 +1165,7 @@ class SummaryComposer:
         coverage = {
             **payload_coverage,
             **chunk_coverage,
+            "chunks_failed": failed_chunks,
             "messages_deduplicated": deduplicated,
             "redaction": REDACTION_VERSION,
             "analyzer_outputs": sorted(analyzer_outputs or {}),

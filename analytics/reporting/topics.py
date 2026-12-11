@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any
 
-from analytics.analyzer import Cancellation
+from analytics.analyzer import Cancellation, ProgressReporter
 from analytics.models import Snapshot
 from analytics.prompts import (
     TOPIC_SCHEMA,
@@ -32,8 +32,12 @@ from analytics.prompts import (
 )
 from analytics.privacy import REDACTION_VERSION, redact_text
 from analytics.providers.generation import (
+    GenerationBudgetExceeded,
+    GenerationConfigurationError,
+    GenerationError,
     GenerationProvider,
     GenerationRequest,
+    ProviderDisabled,
     TokenUsage,
 )
 from analytics.reporting.context import (
@@ -266,6 +270,7 @@ class TopicComposer:
         analyzer_outputs: Mapping[str, Mapping[str, Any]] | None = None,
         *,
         cancellation: Cancellation | None = None,
+        progress: ProgressReporter | None = None,
     ) -> TopicResult:
         if not isinstance(snapshot, Snapshot):
             raise TypeError("snapshot must be a Snapshot")
@@ -285,8 +290,8 @@ class TopicComposer:
                 "messages_truncated": 0,
                 "chunks_available": 0,
                 "chunks_processed": 0,
+                "chunks_failed": 0,
                 "chunks_truncated": False,
-                "oversized_chunks": 0,
                 "messages_assigned": 0,
                 "messages_unassigned": 0,
                 "topics_found": 0,
@@ -337,55 +342,90 @@ class TopicComposer:
         topics_by_key: dict[str, _TopicState] = {}
         usage = TokenUsage()
         model_ids: list[str] = []
+        total_chunks = len(chunks)
+        succeeded_chunks = 0
+        failed_chunks = 0
+        chunk_failure_diagnostics: list[str] = []
+        last_chunk_error: GenerationError | None = None
 
         for chunk_index, chunk in enumerate(chunks):
             if cancellation is not None:
                 cancellation.check()
-            request = GenerationRequest(
-                messages=build_topic_messages(stats, chunk),
-                response_schema=TOPIC_SCHEMA,
-                max_output_tokens=self.config.max_output_tokens,
-                temperature=self.config.temperature,
-                metadata={"purpose": "topics"},
-            )
-            response = self.provider.generate(request, cancellation)
-            usage = _add_usage(usage, response.usage)
-            model_ids.append(response.model_id)
-            allowed = chunk_evidence_ids(chunk)
-            raw_topics = response.output.get("topics")
-            if not isinstance(raw_topics, list) or not raw_topics:
-                raise TopicGroundingError("provider returned no topics")
-            for raw_topic in raw_topics:
-                if not isinstance(raw_topic, Mapping):
-                    raise TopicGroundingError("topic entry must be a mapping")
-                label = _normalize_label(raw_topic.get("label"))
-                evidence = raw_topic.get("evidence_ids")
-                if not isinstance(evidence, list) or not evidence:
-                    raise TopicGroundingError("topic has no evidence IDs")
-                if len(evidence) > 30:
-                    raise TopicGroundingError("topic has too many evidence IDs")
-                evidence_ids: set[str] = set()
-                for evidence_id in evidence:
-                    if not isinstance(evidence_id, str) or not evidence_id:
-                        raise TopicGroundingError("topic evidence IDs must be non-empty strings")
-                    if evidence_id not in allowed:
-                        raise TopicGroundingError("topic cites evidence outside its chunk")
-                    evidence_ids.add(evidence_id)
-                key = label.casefold()
-                state = topics_by_key.get(key)
-                if state is None:
-                    state = _TopicState(label=label)
-                    topics_by_key[key] = state
-                state.chunk_indexes.add(chunk_index)
-                for evidence_id in evidence_ids:
-                    state.evidence_ids.add(evidence_id)
-                    sent_at = sent_by_id.get(evidence_id)
-                    if sent_at is not None:
-                        if state.first_seen is None or sent_at < state.first_seen:
-                            state.first_seen = sent_at
-                        if state.last_seen is None or sent_at > state.last_seen:
-                            state.last_seen = sent_at
+            human_index = chunk_index + 1
+            if progress is not None:
+                progress(
+                    0.20 + 0.65 * (chunk_index / total_chunks),
+                    f"extracting topics chunk {human_index}/{total_chunks}",
+                )
+            try:
+                request = GenerationRequest(
+                    messages=build_topic_messages(stats, chunk),
+                    response_schema=TOPIC_SCHEMA,
+                    max_output_tokens=self.config.max_output_tokens,
+                    temperature=self.config.temperature,
+                    metadata={"purpose": "topics"},
+                )
+                response = self.provider.generate(request, cancellation)
+                usage = _add_usage(usage, response.usage)
+                model_ids.append(response.model_id)
+                allowed = chunk_evidence_ids(chunk)
+                raw_topics = response.output.get("topics")
+                if not isinstance(raw_topics, list) or not raw_topics:
+                    raise TopicGroundingError("provider returned no topics")
+                parsed_topics: list[tuple[str, set[str]]] = []
+                for raw_topic in raw_topics:
+                    if not isinstance(raw_topic, Mapping):
+                        raise TopicGroundingError("topic entry must be a mapping")
+                    label = _normalize_label(raw_topic.get("label"))
+                    evidence = raw_topic.get("evidence_ids")
+                    if not isinstance(evidence, list) or not evidence:
+                        raise TopicGroundingError("topic has no evidence IDs")
+                    if len(evidence) > 30:
+                        raise TopicGroundingError("topic has too many evidence IDs")
+                    evidence_ids: set[str] = set()
+                    for evidence_id in evidence:
+                        if not isinstance(evidence_id, str) or not evidence_id:
+                            raise TopicGroundingError("topic evidence IDs must be non-empty strings")
+                        if evidence_id not in allowed:
+                            raise TopicGroundingError("topic cites evidence outside its chunk")
+                        evidence_ids.add(evidence_id)
+                    parsed_topics.append((label, evidence_ids))
+                for label, evidence_ids in parsed_topics:
+                    key = label.casefold()
+                    state = topics_by_key.get(key)
+                    if state is None:
+                        state = _TopicState(label=label)
+                        topics_by_key[key] = state
+                    state.chunk_indexes.add(chunk_index)
+                    for evidence_id in evidence_ids:
+                        state.evidence_ids.add(evidence_id)
+                        sent_at = sent_by_id.get(evidence_id)
+                        if sent_at is not None:
+                            if state.first_seen is None or sent_at < state.first_seen:
+                                state.first_seen = sent_at
+                            if state.last_seen is None or sent_at > state.last_seen:
+                                state.last_seen = sent_at
+                succeeded_chunks += 1
+            except GenerationError as error:
+                if (
+                    total_chunks == 1
+                    or isinstance(
+                        error,
+                        (GenerationConfigurationError, ProviderDisabled, GenerationBudgetExceeded),
+                    )
+                ):
+                    raise
+                failed_chunks += 1
+                last_chunk_error = error
+                chunk_failure_diagnostics.append(f"chunk_failed:{human_index}:{type(error).__name__}")
+            if progress is not None:
+                progress(
+                    0.20 + 0.65 * (human_index / total_chunks),
+                    f"extracting topics chunk {human_index}/{total_chunks}",
+                )
 
+        if succeeded_chunks == 0 and last_chunk_error is not None:
+            raise last_chunk_error
         ordered = sorted(
             topics_by_key.items(),
             key=lambda item: (-len(item[1].evidence_ids), -len(item[1].chunk_indexes), item[0]),
@@ -442,13 +482,16 @@ class TopicComposer:
             diagnostics.append(f"topics_truncated:{topics_truncated}")
         if evidence_truncated:
             diagnostics.append(f"evidence_ids_truncated:{evidence_truncated}")
+        if failed_chunks:
+            diagnostics.extend(chunk_failure_diagnostics)
+            diagnostics.append(f"partial_chunk_failures:{failed_chunks}/{total_chunks}")
         if not topic_payloads:
             diagnostics.append("no_topics")
 
         coverage = {
             **payload_coverage,
             **chunk_coverage,
-            "topics_found": len(ordered),
+            "chunks_failed": failed_chunks,
             "topics_returned": len(topic_payloads),
             "topics_truncated": topics_truncated,
             "messages_assigned": messages_assigned,

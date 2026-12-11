@@ -5,9 +5,15 @@ import json
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from analytics.analyzer import AnalysisCancelled, Cancellation
+from analytics.analyzer import AnalysisCancelled, Cancellation, ProgressReporter
 from analytics.models import Message
-from analytics.providers.generation import GenerationError, MockGenerationProvider
+from analytics.providers.generation import (
+    GenerationBudgetExceeded,
+    GenerationConfigurationError,
+    GenerationError,
+    GenerationNetworkError,
+    MockGenerationProvider,
+)
 from analytics.reporting import TopicComposer, TopicConfig, TopicGroundingError, TopicInputError
 from analytics.snapshot import SnapshotBuilder
 
@@ -286,6 +292,76 @@ class TopicComposerTests(unittest.TestCase):
             with self.subTest(config=config):
                 with self.assertRaises(TopicInputError):
                     TopicConfig(**config)
+
+    def test_compose_reports_monotonic_chunk_progress(self):
+        self.add("第一条预算", offset=0)
+        self.add("第二条聚餐", offset=60)
+
+        def responder(request):
+            item = chunk_items(request)[0]
+            return {"topics": [{"label": "预算", "evidence_ids": [item["evidence_id"]]}]}
+
+        events: list[tuple[float, str | None]] = []
+        reporter = ProgressReporter(lambda p, m: events.append((p, m)))
+        TopicComposer(
+            MockGenerationProvider(responder=responder),
+            TopicConfig(max_messages_per_chunk=1, overlap_messages=0),
+        ).compose(self.builder.build(), progress=reporter)
+
+        self.assertEqual([p for p, _ in events], sorted(p for p, _ in events))
+        self.assertIn((0.20 + 0.65 * 0.5, "extracting topics chunk 1/2"), events)
+        self.assertIn((0.20 + 0.65 * 1.0, "extracting topics chunk 2/2"), events)
+
+    def test_partial_chunk_failure_degrades_honestly_with_surviving_topics(self):
+        self.add("第一条失败", offset=0)
+        second = self.add("第二条聚餐", offset=60)
+        calls = [0]
+
+        def responder(request):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise GenerationNetworkError("transient timeout")
+            item = chunk_items(request)[0]
+            return {"topics": [{"label": "聚餐", "evidence_ids": [item["evidence_id"]]}]}
+
+        result = self.compose(
+            MockGenerationProvider(responder=responder),
+            config=TopicConfig(max_messages_per_chunk=1, overlap_messages=0),
+        )
+        self.assertEqual(result.coverage["chunks_failed"], 1)
+        self.assertEqual(len(result.topics), 1)
+        self.assertEqual(result.topics[0]["label"], "聚餐")
+        self.assertEqual(result.topics[0]["evidence_ids"], [second])
+        self.assertIn("chunk_failed:1:GenerationNetworkError", result.diagnostics)
+        self.assertIn("partial_chunk_failures:1/2", result.diagnostics)
+
+    def test_all_chunks_fail_and_non_transient_errors_propagate(self):
+        self.add("第一条", offset=0)
+        self.add("第二条", offset=60)
+
+        all_fail = MockGenerationProvider(
+            responder=lambda _req: (_ for _ in ()).throw(GenerationNetworkError("down"))
+        )
+        with self.assertRaises(GenerationNetworkError):
+            self.compose(
+                all_fail,
+                config=TopicConfig(max_messages_per_chunk=1, overlap_messages=0),
+            )
+
+        for err in (
+            GenerationConfigurationError("bad config"),
+            GenerationBudgetExceeded("budget exceeded"),
+        ):
+            with self.subTest(err=type(err).__name__):
+                provider = MockGenerationProvider(
+                    responder=lambda _req, e=err: (_ for _ in ()).throw(e)
+                )
+                with self.assertRaises(type(err)):
+                    self.compose(
+                        provider,
+                        config=TopicConfig(max_messages_per_chunk=1, overlap_messages=0),
+                    )
+                self.assertEqual(provider.calls, 1)
 
 
 if __name__ == "__main__":
