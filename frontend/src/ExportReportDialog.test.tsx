@@ -144,4 +144,120 @@ describe('ExportReportDialog',()=>{
     fireEvent.click(screen.getByRole('button',{name:'打开导出位置'}))
     expect(onOpenOutput).toHaveBeenCalledTimes(1)
   })
+
+  it('forwards include_canonical_urls, title, and redact_terms to preview and save while keeping default preview fast', async ()=>{
+    const saved:ChatlensExportResult={
+      run_id:'run_1',
+      format:'html',
+      redaction_preview:makePreview({format:'html'}),
+      path:'C:/Exports/custom.html',
+      filename:'custom.html',
+      bytes:2048,
+    }
+    mockCall.mockImplementation(async (action:string)=>{
+      if(action==='chatlens_export_preview')return makePreview({preview_data_url:null})
+      if(action==='chatlens_export_save')return saved
+      return {}
+    })
+
+    render(
+      <ExportReportDialog
+        open
+        onOpenChange={vi.fn()}
+        runId="run_1"
+      />,
+    )
+
+    await waitFor(()=>{
+      expect(mockCall).toHaveBeenCalledWith('chatlens_export_preview',expect.objectContaining({
+        run_id:'run_1',
+        format:'png',
+        options:expect.objectContaining({
+          include_canonical_urls:false,
+          render_preview:false,
+        }),
+      }))
+    })
+
+    fireEvent.click(screen.getByRole('checkbox',{name:'保留链接地址（含规范 URL）'}))
+    fireEvent.change(screen.getByLabelText('自定义报告标题'),{target:{value:'  周末群聊日报  '}})
+    fireEvent.change(screen.getByLabelText(/额外脱敏词/),{target:{value:'机密词A, 机密词B\n机密词A'}})
+
+    await waitFor(()=>{
+      expect(mockCall).toHaveBeenLastCalledWith('chatlens_export_preview',expect.objectContaining({
+        options:expect.objectContaining({
+          include_canonical_urls:true,
+          title:'周末群聊日报',
+          redact_terms:['机密词A','机密词B'],
+          render_preview:false,
+        }),
+      }))
+    })
+
+    const saveButton=screen.getByRole('button',{name:'保存到导出位置'}) as HTMLButtonElement
+    await waitFor(()=>expect(saveButton.disabled).toBe(false))
+    fireEvent.click(saveButton)
+
+    await waitFor(()=>{
+      expect(mockCall).toHaveBeenCalledWith('chatlens_export_save',expect.objectContaining({
+        run_id:'run_1',
+        format:'png',
+        options:expect.objectContaining({
+          include_canonical_urls:true,
+          title:'周末群聊日报',
+          redact_terms:['机密词A','机密词B'],
+        }),
+      }))
+    })
+  })
+
+  it('renders on-demand PNG poster preview and clears stale image when options change', async ()=>{
+    mockCall.mockImplementation(async (action:string,payload?:any)=>{
+      if(action==='chatlens_export_preview'){
+        if(payload?.options?.render_preview){
+          return makePreview({
+            format:'png',
+            estimated_bytes:4096,
+            preview_data_url:'data:image/png;base64,POSTER123',
+          })
+        }
+        return makePreview({format:'png',estimated_bytes:1024,preview_data_url:null})
+      }
+      return {}
+    })
+
+    render(
+      <ExportReportDialog
+        open
+        onOpenChange={vi.fn()}
+        runId="run_1"
+      />,
+    )
+
+    const previewBtn=await screen.findByRole('button',{name:'生成海报预览'})
+    await waitFor(()=>expect((previewBtn as HTMLButtonElement).disabled).toBe(false))
+    expect(screen.queryByAltText('PNG 总结海报预览')).toBeNull()
+
+    fireEvent.click(previewBtn)
+
+    const img=await screen.findByAltText('PNG 总结海报预览') as HTMLImageElement
+    expect(img.src).toBe('data:image/png;base64,POSTER123')
+    expect(mockCall).toHaveBeenCalledWith('chatlens_export_preview',expect.objectContaining({
+      run_id:'run_1',
+      format:'png',
+      options:expect.objectContaining({render_preview:true}),
+    }))
+
+    // Toggling an option clears stale preview image and keeps auto-preview fast (render_preview: false)
+    fireEvent.click(screen.getByRole('checkbox',{name:'保留群友化名（u_xxxx）'}))
+    await waitFor(()=>{
+      expect(screen.queryByAltText('PNG 总结海报预览')).toBeNull()
+    })
+    expect(mockCall).toHaveBeenLastCalledWith('chatlens_export_preview',expect.objectContaining({
+      options:expect.objectContaining({
+        include_member_pseudonyms:true,
+        render_preview:false,
+      }),
+    }))
+  })
 })

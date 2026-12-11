@@ -134,6 +134,8 @@ export interface ChatlensActivity{
   last_message_at:string|null
   timezone:string
   top_senders:{sender:string;count:number}[]
+  hour_distribution?:number[]
+  weekday_distribution?:number[]
 }
 
 export interface ChatlensActivityEnvelope{
@@ -452,6 +454,7 @@ export interface ChatlensExportPreview{
   excluded_data:string[]
   warnings:string[]
   estimated_bytes:number
+  preview_data_url?:string|null
 }
 
 export interface ChatlensExportResult{
@@ -484,4 +487,22 @@ export interface ChatlensRetentionPurge{
   skipped_active:number
   skipped_invalid:number
   failed:number
+}
+
+export interface ChatlensMediaPreview{
+  run_id:string
+  evidence_id:string
+  available:boolean
+  data_url:string|null
+  mime:string|null
+  width:number|null
+  height:number|null
+  reason:string|null
+}
+
+export interface ChatlensCacheStats{
+  entries:number
+  hits:number
+  total_bytes:number
+  cleared_entries?:number
 }

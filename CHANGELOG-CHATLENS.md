@@ -6,6 +6,12 @@
 
 ## 2026-12-11
 
+### 阶段 B 只读本地媒体解析、报告/导出体验与大群性能优化（`feat/stage-b-media-ux-perf`）
+- **直连只读媒体解析**：`SqliteArchiveAdapter` 新增跨平台只读 `approved_root` 与本地已解码图片索引（零写入、不引入 Win32 解密模块），打通 `media.duplicates` 精确与近重复图片检测；加密 `.dat` 诚实标记为 `unsupported`，缺失标记为 `missing`。
+- **大群性能与缓存上限**：报告媒体路径查找由 $O(M \times C)$ 降为单遍 $O(M)$ 索引；命中报告缓存不再重复扫描群列表；`AnalyticsBridge` 预览期释放锁避免阻塞轮询；`stage_cache` 新增 `total_bytes` 统计、64 MiB LRU 字节上限与 `chatlens_cache_stats` / `chatlens_cache_clear`；新增 `chatlens_media_preview` 服务端只读缩略图端点与非阻塞 PNG 体积估算 / 按需海报预览缓存。
+- **报告可视化与导出设置增强**：报告页新增 24 小时/7 天活跃度分布图、可折叠“待复核：近重复与不确定项”及本机梗图缩略图加载；周/月周期支持“加载更早周期”分页；导出弹窗新增保留链接、自定义标题、额外脱敏词与按需“生成海报预览”；设置页新增确定性阶段缓存体积展示与两步清空。
+- **回归**：Analytics 增至 407 个测试（1 个 Windows 专属跳过）、Moect WSL 基线 8 个测试全绿；前端 Vitest 增至 36 个测试，`tsc --noEmit` 与 Vite 构建通过。
+
 ### 阶段 A 核心正确性、隐私边界与前端稳健性加固（`fix/stage-a-hardening`）
 - **分析核心与隐私**：报告缓存键纳入运行状态与阶段输出指纹且仅缓存终态结果；桌面端 Provider 接入按次隔离的调用/Token 预算，Jev 语义阶段补齐群成员名脱敏词表；修复 `redact=False` 且 `include_canonical_urls=False` 时的链接脱敏与导出文件 POSIX `0600` 权限；运行删除记录目录清理异常并在启动/定时清理中回收孤儿目录；JSONL 适配器对未知时区与非法时间戳输出显式诊断；语义检索超限时保留最近 `max_items` 条消息。
 - **前端拆分与稳健性**：拆分 `AnalyticsPage.tsx` 为 `frontend/src/analytics/` 子模块并修正 `ChatlensReport.activity` 嵌套类型；状态轮询改用 `useVisibleInterval`，补充轮询/报告加载失败重试、后台运行与历史查看分离、终态单条运行删除、证据弹窗加载/空/报错状态、大群重复簇默认折叠与展开；加固 `ProviderSettings` / `RetentionSettings` / `ExportReportDialog` 保存并发锁、待清除密钥状态及可访问性。

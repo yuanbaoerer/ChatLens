@@ -41,6 +41,20 @@ import {
   toIso,
 } from './analytics/helpers'
 
+const PERIOD_WINDOW_DAYS=180
+const PERIOD_WINDOW_MS=PERIOD_WINDOW_DAYS*86400000
+
+function mergeAndSortPeriods(existing:ChatlensPeriod[],incoming:ChatlensPeriod[]):ChatlensPeriod[]{
+  const byKey=new Map<string,ChatlensPeriod>()
+  for(const item of existing)byKey.set(item.key,item)
+  for(const item of incoming)byKey.set(item.key,item)
+  return Array.from(byKey.values()).sort((a,b)=>{
+    const diff=Date.parse(b.start)-Date.parse(a.start)
+    if(Number.isFinite(diff)&&diff!==0)return diff
+    return b.key.localeCompare(a.key)
+  })
+}
+
 export function AnalyticsPage({
   library,
   themeMode='light',
@@ -97,8 +111,9 @@ export function AnalyticsPage({
   const [scopeMode,setScopeMode]=useState<'range'|'week'|'month'>('range')
   const [periods,setPeriods]=useState<ChatlensPeriod[]>([])
   const [periodKey,setPeriodKey]=useState('')
+  const [periodCursorEnd,setPeriodCursorEnd]=useState<string|null>(null)
+  const [periodsLoading,setPeriodsLoading]=useState(false)
   const [scopeLabel,setScopeLabel]=useState('')
-
   const [quoteOpen,setQuoteOpen]=useState(false)
   const [exportOpen,setExportOpen]=useState(false)
   const [quoteCandidates,setQuoteCandidates]=useState<ChatlensQuote[]>([])
@@ -120,6 +135,7 @@ export function AnalyticsPage({
   const pollInFlightRef=useRef(false)
   const reportFetchSeqRef=useRef(0)
   const evidenceSeqRef=useRef(0)
+  const periodsSeqRef=useRef(0)
 
   activeRunIdRef.current=activeRun?.run_id??null
   viewedRunIdRef.current=viewedRun?.run_id??null
@@ -172,22 +188,57 @@ export function AnalyticsPage({
   },[library?.root,library?.wxid,library?.demo])
 
   useEffect(()=>{
-    setPeriods([]);setPeriodKey('')
+    const seq=++periodsSeqRef.current
+    setPeriods([]);setPeriodKey('');setPeriodCursorEnd(null);setPeriodsLoading(false)
     if(scopeMode==='range'||!library||library.demo)return
     let cancelled=false
-    const end=new Date(Date.now()+86400000),start=new Date(end.getTime()-180*86400000)
+    const end=new Date(Date.now()+86400000)
+    const start=new Date(end.getTime()-PERIOD_WINDOW_MS)
+    const startIso=start.toISOString()
     const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Shanghai'
+    setPeriodsLoading(true)
     void call('chatlens_periods',{
-      kind:scopeMode,start:start.toISOString(),end:end.toISOString(),
+      kind:scopeMode,start:startIso,end:end.toISOString(),
       timezone_name:timezone,utc_offset_minutes:-new Date().getTimezoneOffset(),limit:40,
     }).then(data=>{
-      if(cancelled)return
-      const list:ChatlensPeriod[]=[...(data.periods||[])].reverse()
-      setPeriods(list);setPeriodKey(list[0]?.key||'')
-    }).catch(reason=>{if(!cancelled)setError((reason as Error).message)})
+      if(cancelled||periodsSeqRef.current!==seq)return
+      const list=mergeAndSortPeriods([],data.periods||[])
+      setPeriods(list)
+      setPeriodKey(list[0]?.key||'')
+      setPeriodCursorEnd(startIso)
+    }).catch(reason=>{
+      if(!cancelled&&periodsSeqRef.current===seq)setError((reason as Error).message)
+    }).finally(()=>{
+      if(!cancelled&&periodsSeqRef.current===seq)setPeriodsLoading(false)
+    })
     return()=>{cancelled=true}
   },[scopeMode,library?.root,library?.demo])
 
+  const loadOlderPeriods=async()=>{
+    if(scopeMode==='range'||!library||library.demo||periodsLoading)return
+    const seq=++periodsSeqRef.current
+    const endIso=periodCursorEnd??new Date(Date.now()+86400000-PERIOD_WINDOW_MS).toISOString()
+    const endMs=Date.parse(endIso)
+    const startIso=new Date((Number.isFinite(endMs)?endMs:Date.now())-PERIOD_WINDOW_MS).toISOString()
+    const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Shanghai'
+    setPeriodsLoading(true)
+    setError('')
+    try{
+      const data=await call('chatlens_periods',{
+        kind:scopeMode,start:startIso,end:endIso,
+        timezone_name:timezone,utc_offset_minutes:-new Date().getTimezoneOffset(),limit:40,
+      })
+      if(!mountedRef.current||periodsSeqRef.current!==seq)return
+      const incoming:ChatlensPeriod[]=data.periods||[]
+      setPeriods(previous=>mergeAndSortPeriods(previous,incoming))
+      setPeriodKey(current=>current||incoming[incoming.length-1]?.key||'')
+      setPeriodCursorEnd(startIso)
+    }catch(reason){
+      if(mountedRef.current&&periodsSeqRef.current===seq)setError((reason as Error).message)
+    }finally{
+      if(mountedRef.current&&periodsSeqRef.current===seq)setPeriodsLoading(false)
+    }
+  }
   const memberRange=useMemo(()=>{
     if(scopeMode==='range')return {start:toIso(range.start),end:toIso(range.end,true)}
     const period=periods.find(item=>item.key===periodKey)
@@ -577,8 +628,8 @@ export function AnalyticsPage({
     })),[groups])
 
   const periodOptions=useMemo(()=>periods.length===0
-    ? [{value:'',label:'加载周期…'}]
-    : periods.map(item=>({value:item.key,label:`${item.label}（${timeText(item.start)} 至 ${timeText(item.end)}）`})),[periods])
+    ? [{value:'',label:periodsLoading?'加载周期…':'暂无可用周期'}]
+    : periods.map(item=>({value:item.key,label:`${item.label}（${timeText(item.start)} 至 ${timeText(item.end)}）`})),[periods,periodsLoading])
 
   const activeEntryKey=banterEntryKey(banterTarget,banterStyle)
   const exportBanterKey=(report?.banter?.entries?.[activeEntryKey]?activeEntryKey:report?.banter?.active_key)||null
@@ -619,7 +670,19 @@ export function AnalyticsPage({
             <div className="grid grid-cols-3 gap-1 rounded-xl bg-muted/40 p-1">{([['range','自定义'],['week','按周'],['month','按月']] as const).map(([id,label])=><Button key={id} size="sm" variant={scopeMode===id?'default':'ghost'} className="h-7 rounded-lg px-1 text-xs" onClick={()=>{setScopeMode(id);resetPreview();setScopeLabel('')}}>{label}</Button>)}</div>
           </div>
           {scopeMode==='range'?<div className="space-y-1.5 text-xs text-muted-foreground"><span className="block">日期范围</span><DateRangePicker startTime={range.start} endTime={range.end} onChange={(start,end)=>{setRange({start,end});resetPreview();setScopeLabel('')}}/></div>:<div className="space-y-1.5 text-xs text-muted-foreground">
-            <span className="block">报告周期</span>
+            <div className="flex items-center justify-between gap-2">
+              <span>报告周期</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 rounded-full px-2 text-[11px]"
+                disabled={periodsLoading}
+                onClick={()=>void loadOlderPeriods()}
+              >
+                {periodsLoading?<><Loader size={11}/>加载中…</>:'加载更早周期'}
+              </Button>
+            </div>
             <PillDropdown
               frosted
               align="start"

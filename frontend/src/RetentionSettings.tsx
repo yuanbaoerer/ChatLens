@@ -3,7 +3,8 @@ import {Database,Loader,Trash2} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
-import type {ChatlensRetentionStatus} from '@/types/chatlens'
+import type {ChatlensCacheStats,ChatlensRetentionStatus} from '@/types/chatlens'
+import {formatBytes} from './formatBytes'
 import {call} from './native'
 
 function numberValue(value:string){
@@ -29,6 +30,8 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
   const [message,setMessage]=useState('')
   const [error,setError]=useState('')
   const [confirmPurge,setConfirmPurge]=useState(false)
+  const [cacheStats,setCacheStats]=useState<ChatlensCacheStats|null>(null)
+  const [confirmClearCache,setConfirmClearCache]=useState(false)
 
   const apply=(next:ChatlensRetentionStatus)=>{
     setStatus(next)
@@ -41,9 +44,22 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
   }
 
   useEffect(()=>{
-    if(demo){setStatus(null);setMessage('');setError('');return}
+    if(demo){
+      setStatus(null);setCacheStats(null);setMessage('');setError('')
+      setConfirmPurge(false);setConfirmClearCache(false)
+      return
+    }
     let cancelled=false
     void call('chatlens_retention_status').then(data=>{if(!cancelled)apply(data)}).catch(reason=>{if(!cancelled)setError((reason as Error).message)})
+    void call('chatlens_cache_stats')
+      .then(data=>{
+        if(!cancelled&&data&&typeof data.entries==='number'){
+          setCacheStats(data)
+        }
+      })
+      .catch(()=>{
+        if(!cancelled)setCacheStats(null)
+      })
     return()=>{cancelled=true}
   },[demo])
 
@@ -55,7 +71,7 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
     if(useRuns&&runLimit===null){setError('保留运行数必须是正整数');return}
     if(useSchedule&&(hours===null||hours>168)){setError('定时间隔必须是 1 到 168 小时');return}
     if(maxAge===null&&runLimit===null&&useSchedule){setError('启用定时清理前请至少设置一个保留条件');return}
-    setBusy(true);setError('');setMessage('');setConfirmPurge(false)
+    setBusy(true);setError('');setMessage('');setConfirmPurge(false);setConfirmClearCache(false)
     try{
       const data=await call('chatlens_retention_set',{max_age_days:maxAge,max_runs:runLimit,schedule_hours:hours})
       apply(data)
@@ -65,7 +81,7 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
 
   const purge=async()=>{
     if(!confirmPurge){setConfirmPurge(true);return}
-    setBusy(true);setError('');setMessage('');setConfirmPurge(false)
+    setBusy(true);setError('');setMessage('');setConfirmPurge(false);setConfirmClearCache(false)
     try{
       const data=await call('chatlens_retention_purge')
       apply(data.status)
@@ -77,6 +93,19 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
       setMessage(deletedCount>0
         ? `已删除 ${deletedCount} 次历史运行（${details.join('，')}）。`
         : `没有超出当前策略的运行需要删除（${details.join('，')}）。`)
+    }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
+  }
+
+  const clearCache=async()=>{
+    if(!confirmClearCache){setConfirmClearCache(true);setConfirmPurge(false);return}
+    setBusy(true);setError('');setMessage('');setConfirmClearCache(false)
+    try{
+      const data:ChatlensCacheStats=await call('chatlens_cache_clear')
+      if(data&&typeof data.entries==='number'){
+        setCacheStats({entries:data.entries,hits:data.hits,total_bytes:data.total_bytes})
+      }
+      const cleared=typeof data?.cleared_entries==='number'?data.cleared_entries:0
+      setMessage(cleared>0?`已清空 ${cleared} 项确定性阶段缓存。`:'确定性阶段缓存已清空。')
     }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
 
@@ -112,6 +141,27 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
     <div className="flex flex-wrap gap-2">
       <Button size="sm" className="rounded-full" disabled={busy} onClick={()=>void save()}>{busy?<Loader size={14}/>:null}保存策略</Button>
       <Button size="sm" variant={confirmPurge?'destructive':'outline'} className="rounded-full" disabled={busy||!status} onClick={()=>void purge()}><Trash2 className="size-3.5"/>{confirmPurge?'确认清理':'立即清理'}</Button>
+    </div>
+    <div className="border-t border-border pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div className="space-y-0.5">
+        <p className="font-medium text-foreground">确定性阶段缓存</p>
+        <p className="text-muted-foreground">
+          {cacheStats
+            ? `${cacheStats.entries} 项缓存 · 命中 ${cacheStats.hits} 次 · ${formatBytes(cacheStats.total_bytes)}`
+            : '暂无缓存统计'}
+        </p>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant={confirmClearCache?'destructive':'outline'}
+        className="rounded-full"
+        disabled={busy||!cacheStats}
+        onClick={()=>void clearCache()}
+      >
+        <Trash2 className="size-3.5"/>
+        {confirmClearCache?'确认清空':'清空缓存'}
+      </Button>
     </div>
     {message&&<p role="status" aria-live="polite" className="text-xs text-muted-foreground">{message}</p>}
     {error&&<p role="alert" className="text-xs text-red-600 dark:text-red-300">{error}</p>}

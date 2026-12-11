@@ -4,6 +4,7 @@ import type {
   ChatlensEvidenceRecord,
   ChatlensGroup,
   ChatlensGroupMember,
+  ChatlensPeriod,
   ChatlensPreview,
   ChatlensReport,
   ChatlensRun,
@@ -570,5 +571,293 @@ describe('AnalyticsPage',()=>{
     })
     await flushMicrotasks()
     expect(within(repeatHeading).getByText('BetaUser')).toBeTruthy()
+  })
+
+  it('renders 24h and 7d activity distribution charts when non-zero', async ()=>{
+    const doneRun=makeRun('run_dist','succeeded')
+    const hours=Array.from({length:24},(_,i)=>i===21?14:i===9?5:0)
+    const weekdays=[3,7,2,30,10,4,1]
+
+    mockCall.mockImplementation(async (action:string)=>{
+      if(action==='chatlens_groups')return {groups:sampleGroups}
+      if(action==='chatlens_runs')return {runs:[doneRun]}
+      if(action==='chatlens_providers_status')return {available_ai_stages:[]}
+      if(action==='chatlens_group_members')return {members:sampleMembersAlpha}
+      if(action==='chatlens_report'){
+        const base=makeReport('run_dist')
+        const act=base.activity&&'activity' in base.activity?base.activity.activity:null
+        return {
+          ...base,
+          activity:act?{
+            activity:{
+              ...act,
+              hour_distribution:hours,
+              weekday_distribution:weekdays,
+            },
+          }:base.activity,
+        }
+      }
+      return {}
+    })
+
+    render(<AnalyticsPage library={library} onConnect={vi.fn()} onImport={vi.fn()}/>)
+    await flushMicrotasks()
+
+    clickRecentRun('测试群 Alpha')
+    await flushMicrotasks()
+
+    const hourList=screen.getByRole('list',{name:'24 小时发言分布'})
+    expect(within(hourList).getByRole('listitem',{name:'21时 14 条'})).toBeTruthy()
+    expect(within(hourList).getByRole('listitem',{name:'9时 5 条'})).toBeTruthy()
+
+    const weekdayList=screen.getByRole('list',{name:'星期发言分布'})
+    expect(within(weekdayList).getByRole('listitem',{name:'周一 3 条'})).toBeTruthy()
+    expect(within(weekdayList).getByRole('listitem',{name:'周四 30 条'})).toBeTruthy()
+    expect(within(weekdayList).getByRole('listitem',{name:'周日 1 条'})).toBeTruthy()
+  })
+
+  it('renders pending review section with Chinese relation labels and opens evidence', async ()=>{
+    const doneRun=makeRun('run_review','succeeded')
+    mockCall.mockImplementation(async (action:string)=>{
+      if(action==='chatlens_groups')return {groups:sampleGroups}
+      if(action==='chatlens_runs')return {runs:[doneRun]}
+      if(action==='chatlens_providers_status')return {available_ai_stages:[]}
+      if(action==='chatlens_group_members')return {members:sampleMembersAlpha}
+      if(action==='chatlens_report')return makeReport('run_review',{
+        media_near_candidates:[
+          {
+            candidate_id:'near_1',
+            relation:'near_duplicate',
+            score:0.94,
+            reason:'aspect_changed',
+            left_evidence_id:'ev_m1',
+            right_evidence_id:'ev_m2',
+          },
+        ],
+        uncertain_items:{
+          media_near:[
+            {
+              candidate_id:'near_1',
+              relation:'near_duplicate',
+              left_evidence_id:'ev_m1',
+              right_evidence_id:'ev_m2',
+            },
+          ],
+          semantic:[
+            {
+              relation:'uncertain',
+              similarity:0.81,
+              reason:'high_ambiguity',
+              left_evidence_id:'ev_s1',
+              right_evidence_id:'ev_s2',
+            },
+          ],
+          review_required_clusters:[
+            {
+              cluster_id:'sem_rev_1',
+              representative_evidence_id:'ev_c1',
+              member_evidence_ids:['ev_c1','ev_c2'],
+              review_reasons:['mixed_signals'],
+            },
+          ],
+        },
+      })
+      if(action==='chatlens_evidence')return {records:[]}
+      return {}
+    })
+
+    render(<AnalyticsPage library={library} onConnect={vi.fn()} onImport={vi.fn()}/>)
+    await flushMicrotasks()
+
+    clickRecentRun('测试群 Alpha')
+    await flushMicrotasks()
+
+    const reviewSection=screen.getByText('待复核：近重复与不确定项').closest('section') as HTMLElement
+    expect(within(reviewSection).getByText('3 项')).toBeTruthy()
+    expect(within(reviewSection).getByText('近似图片候选')).toBeTruthy()
+    expect(within(reviewSection).getByText('相似度 0.94')).toBeTruthy()
+    expect(within(reviewSection).getByText('不确定候选')).toBeTruthy()
+    expect(within(reviewSection).getByText('相似度 0.81')).toBeTruthy()
+    expect(within(reviewSection).getByText('需复核聚类')).toBeTruthy()
+
+    const evidenceButtons=within(reviewSection).getAllByRole('button',{name:'查看证据'})
+    fireEvent.click(evidenceButtons[0])
+    await flushMicrotasks()
+
+    expect(mockCall).toHaveBeenCalledWith('chatlens_evidence',expect.objectContaining({
+      run_id:'run_review',
+      evidence_ids:['ev_m1','ev_m2'],
+    }))
+  })
+
+  it('fetches local meme thumbnails via chatlens_media_preview and handles unavailable fallback', async ()=>{
+    const doneRun=makeRun('run_memes','succeeded')
+    mockCall.mockImplementation(async (action:string,payload?:any)=>{
+      if(action==='chatlens_groups')return {groups:sampleGroups}
+      if(action==='chatlens_runs')return {runs:[doneRun]}
+      if(action==='chatlens_providers_status')return {available_ai_stages:[]}
+      if(action==='chatlens_group_members')return {members:sampleMembersAlpha}
+      if(action==='chatlens_report')return makeReport('run_memes',{
+        memes:[
+          {
+            cluster_id:'meme_ok',
+            relation:'exact_duplicate',
+            media_kinds:['image'],
+            reuse_frequency:5,
+            duplicate_occurrences:4,
+            unique_sender_count:3,
+            first_seen:'2026-12-10T01:00:00Z',
+            last_seen:'2026-12-10T02:00:00Z',
+            representative_evidence_id:'ev_meme_ok',
+            member_evidence_ids:['ev_meme_ok'],
+            member_ids_truncated:false,
+            caption_variant_count:1,
+            thumbnail_relative_path:'media/meme_ok.png',
+          },
+          {
+            cluster_id:'meme_missing',
+            relation:'same_meme_template',
+            media_kinds:['sticker'],
+            reuse_frequency:3,
+            duplicate_occurrences:0,
+            unique_sender_count:2,
+            first_seen:'2026-12-10T03:00:00Z',
+            last_seen:'2026-12-10T04:00:00Z',
+            representative_evidence_id:'ev_meme_missing',
+            member_evidence_ids:['ev_meme_missing'],
+            member_ids_truncated:false,
+            caption_variant_count:2,
+            thumbnail_relative_path:'media/meme_missing.png',
+          },
+        ],
+      })
+      if(action==='chatlens_media_preview'){
+        if(payload?.evidence_id==='ev_meme_ok'){
+          return {
+            run_id:'run_memes',
+            evidence_id:'ev_meme_ok',
+            available:true,
+            data_url:'data:image/png;base64,AAAA',
+            mime:'image/png',
+            width:64,
+            height:64,
+            reason:null,
+          }
+        }
+        return {
+          run_id:'run_memes',
+          evidence_id:payload?.evidence_id,
+          available:false,
+          data_url:null,
+          mime:null,
+          width:null,
+          height:null,
+          reason:'file_missing',
+        }
+      }
+      return {}
+    })
+
+    render(<AnalyticsPage library={library} onConnect={vi.fn()} onImport={vi.fn()}/>)
+    await flushMicrotasks()
+
+    clickRecentRun('测试群 Alpha')
+    await flushMicrotasks()
+
+    const img=screen.getByAltText('高频梗图缩略图') as HTMLImageElement
+    expect(img.src).toBe('data:image/png;base64,AAAA')
+    expect(screen.getByLabelText('暂无本地缩略图')).toBeTruthy()
+    expect(mockCall).toHaveBeenCalledWith('chatlens_media_preview',{run_id:'run_memes',evidence_id:'ev_meme_ok'})
+    expect(mockCall).toHaveBeenCalledWith('chatlens_media_preview',{run_id:'run_memes',evidence_id:'ev_meme_missing'})
+  })
+
+  it('paginates older periods without duplicates and resets on mode switch', async ()=>{
+    const weekNew:ChatlensPeriod={
+      kind:'week',
+      start:'2026-12-07T00:00:00+08:00',
+      end:'2026-12-14T00:00:00+08:00',
+      time_range:{start:'2026-12-07T00:00:00+08:00',end:'2026-12-14T00:00:00+08:00'},
+      timezone:'Asia/Shanghai',
+      utc_offset_minutes:480,
+      label:'2026 第 50 周',
+      key:'week:2026-W50',
+    }
+    const weekBoundary:ChatlensPeriod={
+      kind:'week',
+      start:'2026-06-15T00:00:00+08:00',
+      end:'2026-06-22T00:00:00+08:00',
+      time_range:{start:'2026-06-15T00:00:00+08:00',end:'2026-06-22T00:00:00+08:00'},
+      timezone:'Asia/Shanghai',
+      utc_offset_minutes:480,
+      label:'2026 第 25 周',
+      key:'week:2026-W25',
+    }
+    const weekOlder:ChatlensPeriod={
+      kind:'week',
+      start:'2026-03-02T00:00:00+08:00',
+      end:'2026-03-09T00:00:00+08:00',
+      time_range:{start:'2026-03-02T00:00:00+08:00',end:'2026-03-09T00:00:00+08:00'},
+      timezone:'Asia/Shanghai',
+      utc_offset_minutes:480,
+      label:'2026 第 10 周',
+      key:'week:2026-W10',
+    }
+    const monthItem:ChatlensPeriod={
+      kind:'month',
+      start:'2026-12-01T00:00:00+08:00',
+      end:'2027-01-01T00:00:00+08:00',
+      time_range:{start:'2026-12-01T00:00:00+08:00',end:'2027-01-01T00:00:00+08:00'},
+      timezone:'Asia/Shanghai',
+      utc_offset_minutes:480,
+      label:'2026 年 12 月',
+      key:'month:2026-12',
+    }
+
+    let weekCalls=0
+    mockCall.mockImplementation(async (action:string,payload?:any)=>{
+      if(action==='chatlens_groups')return {groups:sampleGroups}
+      if(action==='chatlens_runs')return {runs:[]}
+      if(action==='chatlens_providers_status')return {available_ai_stages:[]}
+      if(action==='chatlens_group_members')return {members:sampleMembersAlpha}
+      if(action==='chatlens_periods'){
+        if(payload?.kind==='week'){
+          weekCalls+=1
+          if(weekCalls===1)return {periods:[weekBoundary,weekNew]}
+          return {periods:[weekOlder,weekBoundary]}
+        }
+        return {periods:[monthItem]}
+      }
+      return {}
+    })
+
+    render(<AnalyticsPage library={library} onConnect={vi.fn()} onImport={vi.fn()}/>)
+    await flushMicrotasks()
+
+    fireEvent.click(screen.getByRole('button',{name:'按周'}))
+    await flushMicrotasks()
+
+    const loadOlderBtn=screen.getByRole('button',{name:'加载更早周期'})
+    fireEvent.click(loadOlderBtn)
+    await flushMicrotasks()
+
+    const periodCalls=mockCall.mock.calls.filter(([a,p])=>a==='chatlens_periods'&&p.kind==='week')
+    expect(periodCalls).toHaveLength(2)
+    expect(periodCalls[1][1].end).toBe(periodCalls[0][1].start)
+
+    const dropdown=screen.getByRole('button',{name:/选择报告周期/})
+    fireEvent.keyDown(dropdown,{key:'ArrowDown'})
+    await flushMicrotasks()
+    const menuItems=screen.getAllByRole('menuitem')
+    expect(menuItems).toHaveLength(3)
+    expect(menuItems[0].textContent).toContain('2026 第 50 周')
+    expect(menuItems[1].textContent).toContain('2026 第 25 周')
+    expect(menuItems[2].textContent).toContain('2026 第 10 周')
+    fireEvent.click(menuItems[0])
+    await flushMicrotasks()
+
+    // Switch to month resets week periods
+    fireEvent.click(screen.getByRole('button',{name:'按月'}))
+    await flushMicrotasks()
+    expect(screen.getByRole('button',{name:/选择报告周期/}).textContent).toContain('2026 年 12 月')
   })
 })

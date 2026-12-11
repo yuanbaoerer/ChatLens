@@ -1,15 +1,17 @@
-import {type RefObject,useEffect,useMemo,useState} from 'react'
-import {Download,Flame,Hash,Image as ImageIcon,Quote,RefreshCw,Sparkles,Users,Wand2} from 'lucide-react'
+import {type RefObject,useEffect,useMemo,useRef,useState} from 'react'
+import {AlertTriangle,Download,Flame,Hash,Image as ImageIcon,Quote,RefreshCw,Sparkles,Users,Wand2} from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {Loader} from '@/components/ui/loader'
 import {PillDropdown} from '@/components/ui/pill-dropdown'
 import type {
   ChatlensGroupMember,
+  ChatlensMediaPreview,
   ChatlensMeme,
   ChatlensRepeater,
   ChatlensReport,
 } from '@/types/chatlens'
+import {call} from '../native'
 import {MemberPicker} from './MemberPicker'
 import {CoverageView} from './PreviewSection'
 import {
@@ -87,27 +89,102 @@ function RepeatersSection({
   </section>
 }
 
-function MemesSection({memes,onEvidence}:{memes:ChatlensMeme[];onEvidence:(ids:string[])=>void}){
+type MemePreviewState=
+  |{status:'loading'}
+  |{status:'ready';dataUrl:string;width:number|null;height:number|null}
+  |{status:'unavailable';reason:string|null}
+
+function MemesSection({runId,memes,onEvidence}:{runId:string;memes:ChatlensMeme[];onEvidence:(ids:string[])=>void}){
+  const visibleMemes=useMemo(()=>memes.slice(0,12),[memes])
+  const [previews,setPreviews]=useState<Record<string,MemePreviewState>>({})
+  const fetchedRef=useRef<Set<string>>(new Set())
+  const mountedRef=useRef(true)
+  const activeRunIdRef=useRef(runId)
+  activeRunIdRef.current=runId
+
+  useEffect(()=>{
+    mountedRef.current=true
+    return()=>{mountedRef.current=false}
+  },[])
+
+  useEffect(()=>{
+    fetchedRef.current.clear()
+    setPreviews({})
+  },[runId])
+
+  useEffect(()=>{
+    if(!runId||visibleMemes.length===0)return
+    for(const item of visibleMemes){
+      if(!item.thumbnail_relative_path||!item.representative_evidence_id)continue
+      const evidenceId=item.representative_evidence_id
+      const cacheKey=`${runId}:${evidenceId}`
+      if(fetchedRef.current.has(cacheKey))continue
+      fetchedRef.current.add(cacheKey)
+      setPreviews(prev=>({...prev,[cacheKey]:{status:'loading'}}))
+      void call('chatlens_media_preview',{run_id:runId,evidence_id:evidenceId})
+        .then((res:ChatlensMediaPreview|undefined)=>{
+          if(!mountedRef.current||activeRunIdRef.current!==runId)return
+          if(res&&res.available&&res.data_url){
+            setPreviews(prev=>({
+              ...prev,
+              [cacheKey]:{
+                status:'ready',
+                dataUrl:res.data_url as string,
+                width:res.width??null,
+                height:res.height??null,
+              },
+            }))
+          }else{
+            setPreviews(prev=>({
+              ...prev,
+              [cacheKey]:{status:'unavailable',reason:res?.reason??null},
+            }))
+          }
+        })
+        .catch(()=>{
+          if(!mountedRef.current||activeRunIdRef.current!==runId)return
+          setPreviews(prev=>({
+            ...prev,
+            [cacheKey]:{status:'unavailable',reason:'fetch_failed'},
+          }))
+        })
+    }
+  },[runId,visibleMemes])
+
   if(memes.length===0)return null
   return <section className={card}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex items-center gap-2"><ImageIcon className="size-4 text-primary"/><h3 className="text-sm font-medium">高频梗图与模板变体</h3></div>
       <span className="text-xs text-muted-foreground">{memes.length} 组</span>
     </div>
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">{memes.slice(0,12).map(item=>{
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">{visibleMemes.map(item=>{
       const ids=clusterEvidence(item as unknown as Record<string,unknown>)
       const isTemplate=item.relation==='same_meme_template'
+      const showSlot=Boolean(item.thumbnail_relative_path||item.representative_evidence_id)
+      const cacheKey=item.representative_evidence_id?`${runId}:${item.representative_evidence_id}`:''
+      const preview=cacheKey?previews[cacheKey]:undefined
       return <div key={item.cluster_id} className={subCard}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Badge variant={isTemplate?'outline':'secondary'}>{isTemplate?'同模板改字梗图':'完全相同梗图'}</Badge>
-          <span className="text-xs font-medium">{item.reuse_frequency} 次 · {item.unique_sender_count} 位群友</span>
+        <div className="flex items-start gap-3">
+          {showSlot&&<div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-muted/40">
+            {preview?.status==='ready'
+              ? <img src={preview.dataUrl} alt={isTemplate?'同模板梗图缩略图':'高频梗图缩略图'} className="h-full w-full object-cover"/>
+              : preview?.status==='loading'
+                ? <Loader size={14}/>
+                : <div className="flex flex-col items-center justify-center gap-0.5 text-[10px] text-muted-foreground" aria-label="暂无本地缩略图"><ImageIcon className="size-4 opacity-60"/><span>无预览</span></div>}
+          </div>}
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Badge variant={isTemplate?'outline':'secondary'}>{isTemplate?'同模板改字梗图':'完全相同梗图'}</Badge>
+              <span className="text-xs font-medium">{item.reuse_frequency} 次 · {item.unique_sender_count} 位群友</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              <span>类型：{item.media_kinds.join(' / ')||'图片'}</span>
+              {item.caption_variant_count>1&&<span>· {item.caption_variant_count} 种配文</span>}
+            </div>
+            {item.first_seen&&<p className="text-xs text-muted-foreground">{timeText(item.first_seen)} 至 {timeText(item.last_seen)}</p>}
+            {ids.length>0&&<button type="button" className="text-xs text-primary underline underline-offset-2" onClick={()=>onEvidence(ids)}>查看 {ids.length} 条原始证据</button>}
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-          <span>类型：{item.media_kinds.join(' / ')||'图片'}</span>
-          {item.caption_variant_count>1&&<span>· {item.caption_variant_count} 种配文</span>}
-        </div>
-        {item.first_seen&&<p className="text-xs text-muted-foreground">{timeText(item.first_seen)} 至 {timeText(item.last_seen)}</p>}
-        {ids.length>0&&<button type="button" className="text-xs text-primary underline underline-offset-2" onClick={()=>onEvidence(ids)}>查看 {ids.length} 条原始证据</button>}
       </div>
     })}</div>
   </section>
@@ -370,6 +447,161 @@ function DuplicateClustersSection({
   </section>
 }
 
+const REVIEW_PREVIEW_LIMIT=10
+const WEEKDAY_LABELS=['周一','周二','周三','周四','周五','周六','周日']
+
+const reviewRelationLabels:Record<string,string>={
+  near_duplicate:'近似图片候选',
+  same_meme_template:'同模板改字候选',
+  uncertain:'不确定候选',
+  review_required:'需复核聚类',
+}
+
+const reviewReasonLabels:Record<string,string>={
+  caption_changed:'配文不同',
+  aspect_changed:'比例差异较大',
+  duration_changed:'时长差异较大',
+  high_ambiguity:'语义歧义',
+  weak_evidence:'证据不足',
+  mixed_signals:'信号冲突',
+}
+
+interface ReviewDisplayItem{
+  key:string
+  sourceLabel:string
+  relationLabel:string
+  similarityText:string|null
+  reasonText:string|null
+  evidenceIds:string[]
+}
+
+function formatReviewReason(item:Record<string,unknown>):string|null{
+  if(Array.isArray(item.review_reasons)&&item.review_reasons.length>0){
+    return item.review_reasons.map(reason=>reviewReasonLabels[String(reason)]||String(reason)).join('、')
+  }
+  if(typeof item.reason==='string'&&item.reason.trim()){
+    return reviewReasonLabels[item.reason]||item.reason
+  }
+  return null
+}
+
+function formatSimilarity(item:Record<string,unknown>):string|null{
+  const value=typeof item.similarity==='number'
+    ? item.similarity
+    : typeof item.score==='number'
+      ? item.score
+      : null
+  if(value===null||!Number.isFinite(value))return null
+  return `相似度 ${value.toFixed(2)}`
+}
+
+function PendingReviewSection({
+  runId,
+  mediaNearCandidates,
+  uncertainItems,
+  onEvidence,
+}:{
+  runId:string
+  mediaNearCandidates:Record<string,unknown>[]
+  uncertainItems:Record<string,Record<string,unknown>[]>
+  onEvidence:(ids:string[])=>void
+}){
+  const [collapsed,setCollapsed]=useState(false)
+  const [showAll,setShowAll]=useState(false)
+
+  useEffect(()=>{
+    setCollapsed(false)
+    setShowAll(false)
+  },[runId])
+
+  const items=useMemo(()=>{
+    const list:ReviewDisplayItem[]=[]
+    const seenKeys=new Set<string>()
+    const pushItem=(
+      raw:Record<string,unknown>,
+      sourceLabel:string,
+      defaultRelation:string,
+      fallbackPrefix:string,
+      index:number,
+    )=>{
+      const evidenceIds=clusterEvidence(raw)
+      const explicitId=typeof raw.candidate_id==='string'&&raw.candidate_id
+        ? raw.candidate_id
+        : typeof raw.cluster_id==='string'&&raw.cluster_id
+          ? `${fallbackPrefix}:${raw.cluster_id}`
+          : ''
+      const dedupKey=explicitId||`${fallbackPrefix}:${evidenceIds.join(',')||index}`
+      if(seenKeys.has(dedupKey))return
+      seenKeys.add(dedupKey)
+      const rawRelation=typeof raw.relation==='string'&&raw.relation?raw.relation:defaultRelation
+      list.push({
+        key:dedupKey,
+        sourceLabel,
+        relationLabel:reviewRelationLabels[rawRelation]||rawRelation,
+        similarityText:formatSimilarity(raw),
+        reasonText:formatReviewReason(raw),
+        evidenceIds,
+      })
+    }
+
+    mediaNearCandidates.forEach((item,idx)=>pushItem(item,'图片近似','near_duplicate','media',idx))
+    ;(uncertainItems?.media_near||[]).forEach((item,idx)=>pushItem(item,'图片待定','uncertain','media',idx))
+    ;(uncertainItems?.semantic||[]).forEach((item,idx)=>pushItem(item,'语义待定','uncertain','semantic',idx))
+    ;(uncertainItems?.review_required_clusters||[]).forEach((item,idx)=>pushItem(item,'聚类复核','review_required','review_cluster',idx))
+    return list
+  },[mediaNearCandidates,uncertainItems])
+
+  if(items.length===0)return null
+  const visibleItems=showAll?items:items.slice(0,REVIEW_PREVIEW_LIMIT)
+
+  return <section className={card}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
+        <AlertTriangle className="size-4 text-amber-500"/>
+        <h3 className="text-sm font-medium">待复核：近重复与不确定项</h3>
+        <Badge variant="outline">{items.length} 项</Badge>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="h-7 rounded-full px-2.5 text-xs"
+        onClick={()=>setCollapsed(prev=>!prev)}
+      >
+        {collapsed?'展开列表':'收起列表'}
+      </Button>
+    </div>
+    {!collapsed&&<div className="space-y-2">
+      {visibleItems.map(item=><div key={item.key} className={subCard}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Badge variant="secondary">{item.relationLabel}</Badge>
+            <span className="text-muted-foreground">{item.sourceLabel}</span>
+            {item.similarityText&&<span className="font-medium text-foreground tabular-nums">{item.similarityText}</span>}
+            {item.reasonText&&<span className="text-muted-foreground">原因：{item.reasonText}</span>}
+          </div>
+          {item.evidenceIds.length>0&&<Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 rounded-full px-2.5 text-xs"
+            onClick={()=>onEvidence(item.evidenceIds)}
+          >
+            查看证据
+          </Button>}
+        </div>
+      </div>)}
+      {items.length>REVIEW_PREVIEW_LIMIT&&<button
+        type="button"
+        className="text-xs text-primary hover:underline"
+        onClick={()=>setShowAll(prev=>!prev)}
+      >
+        {showAll?'收起':`展开全部 (${items.length})`}
+      </button>}
+    </div>}
+  </section>
+}
+
 export function ReportView({
   report,
   members,
@@ -440,6 +672,16 @@ export function ReportView({
     ...report.semantic_updates.map(item=>({kind:'update' as const,item})),
     ...report.semantic_conflicts.map(item=>({kind:'conflict' as const,item})),
   ]
+  const hourDistribution=Array.isArray(activity?.hour_distribution)&&activity.hour_distribution.length===24
+    ? activity.hour_distribution
+    : null
+  const hasHourData=Boolean(hourDistribution&&hourDistribution.some(count=>count>0))
+  const maxHourCount=hasHourData&&hourDistribution?Math.max(1,...hourDistribution):1
+  const weekdayDistribution=Array.isArray(activity?.weekday_distribution)&&activity.weekday_distribution.length===7
+    ? activity.weekday_distribution
+    : null
+  const hasWeekdayData=Boolean(weekdayDistribution&&weekdayDistribution.some(count=>count>0))
+  const maxWeekdayCount=hasWeekdayData&&weekdayDistribution?Math.max(1,...weekdayDistribution):1
 
   return <div className="space-y-4">
     <section className={card}>
@@ -560,7 +802,7 @@ export function ReportView({
       </div>)}</div>
     </section>}
 
-    <MemesSection memes={report.memes} onEvidence={onEvidence}/>
+    <MemesSection runId={report.run_id} memes={report.memes} onEvidence={onEvidence}/>
 
     {semanticItems.length>0&&<section className={card}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -581,6 +823,13 @@ export function ReportView({
         </div>
       })}</div>
     </section>}
+
+    <PendingReviewSection
+      runId={report.run_id}
+      mediaNearCandidates={report.media_near_candidates}
+      uncertainItems={report.uncertain_items}
+      onEvidence={onEvidence}
+    />
 
     <section className={card}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -622,6 +871,69 @@ export function ReportView({
         <div className={metricTile}><span className="block text-muted-foreground">最忙小时</span><strong className="text-base">{activity.busiest_hour?`${activity.busiest_hour.hour}:00 · ${activity.busiest_hour.count}`:'—'}</strong></div>
         <div className={metricTile}><span className="block text-muted-foreground">分析消息</span><strong className="text-base">{activity.messages_analyzed}</strong></div>
       </div>
+      {(hasHourData||hasWeekdayData)&&<div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        {hasHourData&&hourDistribution&&<div className="space-y-2 rounded-xl border border-border bg-muted/20 p-3" style={{borderColor:'var(--border)'}}>
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-foreground">24 小时发言分布</span>
+            <span className="text-muted-foreground">0–23 时</span>
+          </div>
+          <div
+            role="list"
+            aria-label="24 小时发言分布"
+            className="items-end gap-1 h-20 pt-2"
+            style={{display:'grid',gridTemplateColumns:'repeat(24, minmax(0, 1fr))'}}
+          >
+            {hourDistribution.map((count,hour)=>{
+              const pct=count>0?Math.max(8,Math.round((count/maxHourCount)*100)):0
+              return <div
+                key={hour}
+                role="listitem"
+                aria-label={`${hour}时 ${count} 条`}
+                title={`${hour}时：${count} 条`}
+                className="flex h-full flex-col items-center justify-end"
+              >
+                <div
+                  className="w-full rounded-t-sm transition-all"
+                  style={{
+                    height:count>0?`${pct}%`:'2px',
+                    backgroundColor:count>0?'var(--primary)':'var(--muted)',
+                  }}
+                />
+              </div>
+            })}
+          </div>
+          <div className="flex justify-between text-[10px] text-muted-foreground tabular-nums">
+            <span>0时</span><span>6时</span><span>12时</span><span>18时</span><span>23时</span>
+          </div>
+        </div>}
+        {hasWeekdayData&&weekdayDistribution&&<div className="space-y-2 rounded-xl border border-border bg-muted/20 p-3" style={{borderColor:'var(--border)'}}>
+          <span className="block text-xs font-medium text-foreground">星期发言分布</span>
+          <div role="list" aria-label="星期发言分布" className="space-y-1.5">
+            {weekdayDistribution.map((count,idx)=>{
+              const label=WEEKDAY_LABELS[idx]||`周${idx+1}`
+              const pct=count>0?Math.max(6,Math.round((count/maxWeekdayCount)*100)):0
+              return <div
+                key={label}
+                role="listitem"
+                aria-label={`${label} ${count} 条`}
+                className="grid grid-cols-[2.5rem_1fr_3rem] items-center gap-2 text-xs"
+              >
+                <span className="text-muted-foreground">{label}</span>
+                <div className="h-2 overflow-hidden rounded-full" style={{backgroundColor:'var(--muted)'}}>
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{
+                      width:`${pct}%`,
+                      backgroundColor:count>0?'var(--primary)':'transparent',
+                    }}
+                  />
+                </div>
+                <span className="text-right tabular-nums text-muted-foreground">{count}</span>
+              </div>
+            })}
+          </div>
+        </div>}
+      </div>}
       {activity.top_senders?.length>0&&<div className="flex flex-wrap gap-1.5">{activity.top_senders.slice(0,6).map(sender=><span key={sender.sender} className={pillTag}>{senderName(sender.sender,memberLabels)} · {sender.count}</span>)}</div>}
       <p className="text-xs text-muted-foreground">媒体消息 {activity.media_messages} · 链接 {activity.link_messages} · 引用 {activity.reply_messages} · 转发 {activity.forward_messages}（子消息 {activity.forward_child_messages}）</p>
     </section>}
