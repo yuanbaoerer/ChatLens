@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import struct
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, UnidentifiedImageError
 
 from analytics.analyzer import (
     AnalysisContext,
@@ -65,10 +66,31 @@ _MAX_DURATION_DELTA = 0.25
 _UNCERTAIN_DURATION_DELTA = 0.05
 _DCT_SIZE = 32
 _HASH_SIZE = 8
-_COS = tuple(
-    tuple(math.cos((2 * position + 1) * frequency * math.pi / (2 * _DCT_SIZE)) for position in range(_DCT_SIZE))
+_COS_HALF = tuple(
+    tuple(math.cos((2 * position + 1) * frequency * math.pi / (2 * _DCT_SIZE)) for position in range(16))
     for frequency in range(_HASH_SIZE)
 )
+_C1 = _COS_HALF[1]
+_C2 = _COS_HALF[2][:8]
+_C3 = _COS_HALF[3]
+_C4 = _COS_HALF[4][:4]
+_C5 = _COS_HALF[5]
+_C6 = _COS_HALF[6][:8]
+_C7 = _COS_HALF[7]
+_SUPPORTED_IMAGE_FORMATS = tuple(sorted(SUPPORTED_IMAGE_FORMATS))
+_UNPACK_1024 = struct.Struct("1024B").unpack
+_EXIF_ORIENTATION_TAG = 274
+_EXIF_FORMATS = frozenset({"JPEG", "WEBP", "PNG"})
+_EXIF_SWAP_DIMENSIONS = frozenset({5, 6, 7, 8})
+_EXIF_TRANSPOSE_METHODS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
 
 
 @dataclass(frozen=True)
@@ -204,37 +226,277 @@ def _is_image_ref(ref: MediaRef, owner_kind: str) -> bool:
     )
 
 
-def _phash(image: Image.Image) -> int:
-    """Return a 63-bit DCT perceptual hash for a decoded image."""
-    if image.mode in ("RGBA", "LA") or "transparency" in image.info:
-        rgba = image.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        image = Image.alpha_composite(background, rgba)
-    gray = image.convert("L").resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS)
-    pixels = list(gray.getdata())
-    rows = [
-        pixels[offset:offset + _DCT_SIZE]
-        for offset in range(0, _DCT_SIZE * _DCT_SIZE, _DCT_SIZE)
-    ]
-    row_coefficients = [
-        [sum(row[x] * cos_u[x] for x in range(_DCT_SIZE)) for cos_u in _COS]
-        for row in rows
-    ]
-    coefficients: list[float] = []
-    for u in range(_HASH_SIZE):
-        for v in range(_HASH_SIZE):
-            if u == 0 and v == 0:
-                continue
-            cos_v = _COS[v]
-            coefficients.append(sum(
-                row_coefficients[y][u] * cos_v[y]
-                for y in range(_DCT_SIZE)
-            ))
-    threshold = sorted(coefficients)[len(coefficients) // 2]
+def _dct63(data: bytes) -> int:
+    """Compute 63-bit AC DCT hash from 32x32 grayscale row-major values."""
+    c1_0, c1_1, c1_2, c1_3, c1_4, c1_5, c1_6, c1_7, c1_8, c1_9, c1_10, c1_11, c1_12, c1_13, c1_14, c1_15 = _C1
+    c2_0, c2_1, c2_2, c2_3, c2_4, c2_5, c2_6, c2_7 = _C2
+    c3_0, c3_1, c3_2, c3_3, c3_4, c3_5, c3_6, c3_7, c3_8, c3_9, c3_10, c3_11, c3_12, c3_13, c3_14, c3_15 = _C3
+    c4_0, c4_1, c4_2, c4_3 = _C4
+    c5_0, c5_1, c5_2, c5_3, c5_4, c5_5, c5_6, c5_7, c5_8, c5_9, c5_10, c5_11, c5_12, c5_13, c5_14, c5_15 = _C5
+    c6_0, c6_1, c6_2, c6_3, c6_4, c6_5, c6_6, c6_7 = _C6
+    c7_0, c7_1, c7_2, c7_3, c7_4, c7_5, c7_6, c7_7, c7_8, c7_9, c7_10, c7_11, c7_12, c7_13, c7_14, c7_15 = _C7
+
+    px = _UNPACK_1024(data)
+    r0 = [0.0] * 32
+    r1 = [0.0] * 32
+    r2 = [0.0] * 32
+    r3 = [0.0] * 32
+    r4 = [0.0] * 32
+    r5 = [0.0] * 32
+    r6 = [0.0] * 32
+    r7 = [0.0] * 32
+
+    off = 0
+    for y in range(32):
+        (
+            x0, x1, x2, x3, x4, x5, x6, x7,
+            x8, x9, x10, x11, x12, x13, x14, x15,
+            x16, x17, x18, x19, x20, x21, x22, x23,
+            x24, x25, x26, x27, x28, x29, x30, x31,
+        ) = px[off:off + 32]
+        off += 32
+
+        e0 = x0 + x31; o0 = x0 - x31
+        e1 = x1 + x30; o1 = x1 - x30
+        e2 = x2 + x29; o2 = x2 - x29
+        e3 = x3 + x28; o3 = x3 - x28
+        e4 = x4 + x27; o4 = x4 - x27
+        e5 = x5 + x26; o5 = x5 - x26
+        e6 = x6 + x25; o6 = x6 - x25
+        e7 = x7 + x24; o7 = x7 - x24
+        e8 = x8 + x23; o8 = x8 - x23
+        e9 = x9 + x22; o9 = x9 - x22
+        e10 = x10 + x21; o10 = x10 - x21
+        e11 = x11 + x20; o11 = x11 - x20
+        e12 = x12 + x19; o12 = x12 - x19
+        e13 = x13 + x18; o13 = x13 - x18
+        e14 = x14 + x17; o14 = x14 - x17
+        e15 = x15 + x16; o15 = x15 - x16
+
+        ee0 = e0 + e15; eo0 = e0 - e15
+        ee1 = e1 + e14; eo1 = e1 - e14
+        ee2 = e2 + e13; eo2 = e2 - e13
+        ee3 = e3 + e12; eo3 = e3 - e12
+        ee4 = e4 + e11; eo4 = e4 - e11
+        ee5 = e5 + e10; eo5 = e5 - e10
+        ee6 = e6 + e9;  eo6 = e6 - e9
+        ee7 = e7 + e8;  eo7 = e7 - e8
+
+        r0[y] = ee0 + ee1 + ee2 + ee3 + ee4 + ee5 + ee6 + ee7
+        r2[y] = (
+            eo0 * c2_0 + eo1 * c2_1 + eo2 * c2_2 + eo3 * c2_3
+            + eo4 * c2_4 + eo5 * c2_5 + eo6 * c2_6 + eo7 * c2_7
+        )
+        r4[y] = (
+            (ee0 - ee7) * c4_0 + (ee1 - ee6) * c4_1
+            + (ee2 - ee5) * c4_2 + (ee3 - ee4) * c4_3
+        )
+        r6[y] = (
+            eo0 * c6_0 + eo1 * c6_1 + eo2 * c6_2 + eo3 * c6_3
+            + eo4 * c6_4 + eo5 * c6_5 + eo6 * c6_6 + eo7 * c6_7
+        )
+        r1[y] = (
+            o0 * c1_0 + o1 * c1_1 + o2 * c1_2 + o3 * c1_3
+            + o4 * c1_4 + o5 * c1_5 + o6 * c1_6 + o7 * c1_7
+            + o8 * c1_8 + o9 * c1_9 + o10 * c1_10 + o11 * c1_11
+            + o12 * c1_12 + o13 * c1_13 + o14 * c1_14 + o15 * c1_15
+        )
+        r3[y] = (
+            o0 * c3_0 + o1 * c3_1 + o2 * c3_2 + o3 * c3_3
+            + o4 * c3_4 + o5 * c3_5 + o6 * c3_6 + o7 * c3_7
+            + o8 * c3_8 + o9 * c3_9 + o10 * c3_10 + o11 * c3_11
+            + o12 * c3_12 + o13 * c3_13 + o14 * c3_14 + o15 * c3_15
+        )
+        r5[y] = (
+            o0 * c5_0 + o1 * c5_1 + o2 * c5_2 + o3 * c5_3
+            + o4 * c5_4 + o5 * c5_5 + o6 * c5_6 + o7 * c5_7
+            + o8 * c5_8 + o9 * c5_9 + o10 * c5_10 + o11 * c5_11
+            + o12 * c5_12 + o13 * c5_13 + o14 * c5_14 + o15 * c5_15
+        )
+        r7[y] = (
+            o0 * c7_0 + o1 * c7_1 + o2 * c7_2 + o3 * c7_3
+            + o4 * c7_4 + o5 * c7_5 + o6 * c7_6 + o7 * c7_7
+            + o8 * c7_8 + o9 * c7_9 + o10 * c7_10 + o11 * c7_11
+            + o12 * c7_12 + o13 * c7_13 + o14 * c7_14 + o15 * c7_15
+        )
+
+    coefficients: list[float] = [0.0] * 63
+    idx = 0
+    for u, col in enumerate((r0, r1, r2, r3, r4, r5, r6, r7)):
+        (
+            x0, x1, x2, x3, x4, x5, x6, x7,
+            x8, x9, x10, x11, x12, x13, x14, x15,
+            x16, x17, x18, x19, x20, x21, x22, x23,
+            x24, x25, x26, x27, x28, x29, x30, x31,
+        ) = col
+        e0 = x0 + x31; o0 = x0 - x31
+        e1 = x1 + x30; o1 = x1 - x30
+        e2 = x2 + x29; o2 = x2 - x29
+        e3 = x3 + x28; o3 = x3 - x28
+        e4 = x4 + x27; o4 = x4 - x27
+        e5 = x5 + x26; o5 = x5 - x26
+        e6 = x6 + x25; o6 = x6 - x25
+        e7 = x7 + x24; o7 = x7 - x24
+        e8 = x8 + x23; o8 = x8 - x23
+        e9 = x9 + x22; o9 = x9 - x22
+        e10 = x10 + x21; o10 = x10 - x21
+        e11 = x11 + x20; o11 = x11 - x20
+        e12 = x12 + x19; o12 = x12 - x19
+        e13 = x13 + x18; o13 = x13 - x18
+        e14 = x14 + x17; o14 = x14 - x17
+        e15 = x15 + x16; o15 = x15 - x16
+
+        ee0 = e0 + e15; eo0 = e0 - e15
+        ee1 = e1 + e14; eo1 = e1 - e14
+        ee2 = e2 + e13; eo2 = e2 - e13
+        ee3 = e3 + e12; eo3 = e3 - e12
+        ee4 = e4 + e11; eo4 = e4 - e11
+        ee5 = e5 + e10; eo5 = e5 - e10
+        ee6 = e6 + e9;  eo6 = e6 - e9
+        ee7 = e7 + e8;  eo7 = e7 - e8
+
+        if u:
+            coefficients[idx] = ee0 + ee1 + ee2 + ee3 + ee4 + ee5 + ee6 + ee7
+            idx += 1
+        coefficients[idx] = (
+            o0 * c1_0 + o1 * c1_1 + o2 * c1_2 + o3 * c1_3
+            + o4 * c1_4 + o5 * c1_5 + o6 * c1_6 + o7 * c1_7
+            + o8 * c1_8 + o9 * c1_9 + o10 * c1_10 + o11 * c1_11
+            + o12 * c1_12 + o13 * c1_13 + o14 * c1_14 + o15 * c1_15
+        )
+        coefficients[idx + 1] = (
+            eo0 * c2_0 + eo1 * c2_1 + eo2 * c2_2 + eo3 * c2_3
+            + eo4 * c2_4 + eo5 * c2_5 + eo6 * c2_6 + eo7 * c2_7
+        )
+        coefficients[idx + 2] = (
+            o0 * c3_0 + o1 * c3_1 + o2 * c3_2 + o3 * c3_3
+            + o4 * c3_4 + o5 * c3_5 + o6 * c3_6 + o7 * c3_7
+            + o8 * c3_8 + o9 * c3_9 + o10 * c3_10 + o11 * c3_11
+            + o12 * c3_12 + o13 * c3_13 + o14 * c3_14 + o15 * c3_15
+        )
+        coefficients[idx + 3] = (
+            (ee0 - ee7) * c4_0 + (ee1 - ee6) * c4_1
+            + (ee2 - ee5) * c4_2 + (ee3 - ee4) * c4_3
+        )
+        coefficients[idx + 4] = (
+            o0 * c5_0 + o1 * c5_1 + o2 * c5_2 + o3 * c5_3
+            + o4 * c5_4 + o5 * c5_5 + o6 * c5_6 + o7 * c5_7
+            + o8 * c5_8 + o9 * c5_9 + o10 * c5_10 + o11 * c5_11
+            + o12 * c5_12 + o13 * c5_13 + o14 * c5_14 + o15 * c5_15
+        )
+        coefficients[idx + 5] = (
+            eo0 * c6_0 + eo1 * c6_1 + eo2 * c6_2 + eo3 * c6_3
+            + eo4 * c6_4 + eo5 * c6_5 + eo6 * c6_6 + eo7 * c6_7
+        )
+        coefficients[idx + 6] = (
+            o0 * c7_0 + o1 * c7_1 + o2 * c7_2 + o3 * c7_3
+            + o4 * c7_4 + o5 * c7_5 + o6 * c7_6 + o7 * c7_7
+            + o8 * c7_8 + o9 * c7_9 + o10 * c7_10 + o11 * c7_11
+            + o12 * c7_12 + o13 * c7_13 + o14 * c7_14 + o15 * c7_15
+        )
+        idx += 7
+
+    threshold = sorted(coefficients)[31]
     bits = 0
     for value in coefficients:
         bits = (bits << 1) | (1 if value > threshold else 0)
     return bits
+
+
+def _palette_to_gray(image: Image.Image) -> Image.Image | None:
+    palette = image.getpalette()
+    if not palette:
+        return None
+    step = 4 if (image.palette is not None and image.palette.mode == "RGBA") else 3
+    n_colors = min(256, len(palette) // step)
+    trans = image.info.get("transparency")
+    lut = [0] * 256
+    if step == 4:
+        trans_int = trans if isinstance(trans, int) else -1
+        for idx in range(n_colors):
+            base = idx << 2
+            a = 0 if idx == trans_int else palette[base + 3]
+            if a == 0:
+                lut[idx] = 255
+            else:
+                l_val = (palette[base] * 19595 + palette[base + 1] * 38470 + palette[base + 2] * 7471 + 0x8000) >> 16
+                lut[idx] = l_val if a == 255 else (l_val * a + 255 * (255 - a) + 127) // 255
+    elif isinstance(trans, int):
+        for idx in range(n_colors):
+            if idx == trans:
+                lut[idx] = 255
+            else:
+                base = idx * 3
+                lut[idx] = (palette[base] * 19595 + palette[base + 1] * 38470 + palette[base + 2] * 7471 + 0x8000) >> 16
+    elif isinstance(trans, (bytes, bytearray)):
+        tlen = len(trans)
+        for idx in range(n_colors):
+            a = trans[idx] if idx < tlen else 255
+            if a == 0:
+                lut[idx] = 255
+            else:
+                base = idx * 3
+                l_val = (palette[base] * 19595 + palette[base + 1] * 38470 + palette[base + 2] * 7471 + 0x8000) >> 16
+                lut[idx] = l_val if a == 255 else (l_val * a + 255 * (255 - a) + 127) // 255
+    else:
+        for idx in range(n_colors):
+            base = idx * 3
+            lut[idx] = (palette[base] * 19595 + palette[base + 1] * 38470 + palette[base + 2] * 7471 + 0x8000) >> 16
+    return image.point(lut, mode="L")
+
+
+def _rgba_to_gray32(rgba: Image.Image) -> Image.Image:
+    pre = rgba.convert("RGBa")
+    if pre.size != (_DCT_SIZE, _DCT_SIZE):
+        pre = pre.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0)
+    r, g, b, a = pre.split()
+    l_pre = Image.merge("RGB", (r, g, b)).convert("L")
+    return ImageChops.add(l_pre, ImageChops.invert(a))
+
+
+def _to_gray32(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    mode = image.mode
+    if mode == "L":
+        if width == _DCT_SIZE and height == _DCT_SIZE:
+            return image
+        return image.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0)
+    if mode == "RGB" and width * height > 150_000 and width >= 192 and height >= 192:
+        return image.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0).convert("L")
+    gray = image.convert("L")
+    if width == _DCT_SIZE and height == _DCT_SIZE:
+        return gray
+    return gray.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0)
+
+
+def _phash(image: Image.Image, *, transpose: Image.Transpose | None = None) -> int:
+    """Return a 63-bit DCT perceptual hash for a decoded image."""
+    mode = image.mode
+    if mode == "RGBA":
+        gray = _rgba_to_gray32(image)
+    elif mode == "LA":
+        pre = image.convert("La")
+        if pre.size != (_DCT_SIZE, _DCT_SIZE):
+            pre = pre.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0)
+        l_band, a_band = pre.split()
+        gray = ImageChops.add(l_band, ImageChops.invert(a_band))
+    elif mode == "P" and ("transparency" in image.info or (image.palette is not None and image.palette.mode == "RGBA")):
+        pal_gray = _palette_to_gray(image)
+        if pal_gray is not None:
+            gray = (
+                pal_gray
+                if pal_gray.size == (_DCT_SIZE, _DCT_SIZE)
+                else pal_gray.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0)
+            )
+        else:
+            gray = _rgba_to_gray32(image.convert("RGBA"))
+    elif "transparency" in image.info:
+        gray = _rgba_to_gray32(image.convert("RGBA"))
+    else:
+        gray = _to_gray32(image)
+    if transpose is not None:
+        gray = gray.transpose(transpose)
+    return _dct63(gray.tobytes())
 
 
 def _sample_indices(frame_count: int, limit: int) -> tuple[int, ...]:
@@ -249,8 +511,9 @@ def _load_signature(path: Path, *, max_frames: int) -> _Signature | None:
     try:
         if path.stat().st_size > MAX_MEDIA_FILE_BYTES:
             return None
-        with Image.open(path, formats=tuple(sorted(SUPPORTED_IMAGE_FORMATS))) as opened:
-            if (opened.format or "").upper() not in SUPPORTED_IMAGE_FORMATS:
+        with Image.open(path, formats=_SUPPORTED_IMAGE_FORMATS) as opened:
+            fmt = (opened.format or "").upper()
+            if fmt not in SUPPORTED_IMAGE_FORMATS:
                 return None
             width, height = opened.size
             if width <= 0 or height <= 0:
@@ -261,20 +524,48 @@ def _load_signature(path: Path, *, max_frames: int) -> _Signature | None:
             if width * height * frame_count > MAX_IMAGE_TOTAL_PIXELS:
                 return None
             if frame_count == 1:
-                frame = ImageOps.exif_transpose(opened)
-                if frame is None:
-                    return None
-                return _Signature(frame.size, 1, (_phash(frame),), None)
+                if fmt == "TIFF":
+                    # TiffImageFile auto-rotates size on open and pixels/tag 274 during load().
+                    opened.load()
+                    width, height = opened.size
+                    orientation = opened.getexif().get(_EXIF_ORIENTATION_TAG, 1)
+                elif fmt in _EXIF_FORMATS:
+                    orientation = opened.getexif().get(_EXIF_ORIENTATION_TAG, 1)
+                else:
+                    orientation = 1
+                dimensions = (height, width) if orientation in _EXIF_SWAP_DIMENSIONS else (width, height)
+                method = _EXIF_TRANSPOSE_METHODS.get(orientation)
+                if fmt == "JPEG":
+                    opened.draft("L", (128, 128))
+                return _Signature(dimensions, 1, (_phash(opened, transpose=method),), None)
             samples = set(_sample_indices(frame_count, max_frames))
             hashes: list[int] = []
             duration_ms = 0
-            for index in range(frame_count):
-                opened.seek(index)
-                # Pillow WebP exposes duration only after the frame is loaded.
-                opened.load()
-                duration_ms += int(opened.info.get("duration", 0) or 0)
-                if index in samples:
-                    hashes.append(_phash(opened.copy()))
+            if fmt == "GIF":
+                full_box = (0, 0, width, height)
+                can_skip_disposal = 0 in samples
+                last_sample = max(samples) if samples else -1
+                for index in range(frame_count):
+                    opened.seek(index)
+                    duration_ms += int(opened.info.get("duration", 0) or 0)
+                    if index in samples:
+                        opened.load()
+                        hashes.append(_phash(opened))
+                    elif index > last_sample or (
+                        can_skip_disposal
+                        and index >= 1
+                        and getattr(opened, "disposal_method", 0) == 2
+                        and getattr(opened, "dispose_extent", None) == full_box
+                    ):
+                        opened.tile = []
+            else:
+                for index in range(frame_count):
+                    opened.seek(index)
+                    # Pillow WebP exposes duration only after the frame is loaded.
+                    opened.load()
+                    duration_ms += int(opened.info.get("duration", 0) or 0)
+                    if index in samples:
+                        hashes.append(_phash(opened))
             return _Signature((width, height), frame_count, tuple(hashes), duration_ms)
     except (
         UnidentifiedImageError,

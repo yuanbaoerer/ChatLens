@@ -19,7 +19,7 @@ from analytics.analyzer import (
     Cancellation,
     ProgressReporter,
 )
-from analytics.analyzers.media_duplicates import MediaDuplicateAnalyzer
+from analytics.analyzers.media_duplicates import MediaDuplicateAnalyzer, _load_signature
 from analytics.models import (
     ForwardChild,
     MediaQuality,
@@ -733,6 +733,119 @@ class MediaDuplicateTests(unittest.TestCase):
         self.assertEqual(repeaters[0]["sender"], "u_bob")
         self.assertEqual(repeaters[0]["media_repeats"], 1)
         self.assertEqual(repeaters[0]["sample_evidence_ids"], ["msg-2"])
+
+    def test_exif_orientation_jpeg_and_tiff_match_unrotated_image(self):
+        picture = Image.new("RGB", (96, 64), "white")
+        draw = ImageDraw.Draw(picture)
+        draw.rectangle((6, 6, 40, 26), fill="navy")
+        draw.rectangle((64, 40, 88, 56), fill="crimson")
+
+        ref_path = self.save_image("ref.png", picture)
+
+        jpg_rot = picture.transpose(Image.Transpose.ROTATE_90)
+        jpg_exif = jpg_rot.getexif()
+        jpg_exif[274] = 6
+        jpg_path = self.media_root / "rot6.jpg"
+        jpg_rot.save(jpg_path, format="JPEG", quality=95, exif=jpg_exif)
+
+        tif_rot = picture.transpose(Image.Transpose.ROTATE_270)
+        tif_exif = tif_rot.getexif()
+        tif_exif[274] = 8
+        tif_path = self.media_root / "rot8.tif"
+        tif_rot.save(tif_path, format="TIFF", exif=tif_exif)
+
+        for path in (ref_path, jpg_path, tif_path):
+            sig = _load_signature(path, max_frames=5)
+            self.assertIsNotNone(sig)
+            self.assertEqual(sig.dimensions, (96, 64))
+
+        self.add_media("ref.png", dimensions=None)
+        self.add_media("rot6.jpg", dimensions=None)
+        self.add_media("rot8.tif", dimensions=None)
+
+        result = self.analyze(media_root=self.media_root)
+
+        self.assertEqual(result.output["rejected"], [])
+        self.assertEqual(len(result.output["candidates"]), 3)
+        for candidate in result.output["candidates"]:
+            self.assertEqual(candidate["relation"], "near_duplicate")
+            self.assertLessEqual(candidate["hamming_distance"], 2)
+
+    def test_transparent_palette_la_and_rgba_match_white_background_rgb(self):
+        rgb = Image.new("RGB", (96, 64), "white")
+        draw_rgb = ImageDraw.Draw(rgb)
+        draw_rgb.rectangle((8, 8, 42, 34), fill=(20, 60, 180))
+        draw_rgb.rectangle((56, 28, 86, 56), fill=(180, 40, 40))
+        self.add_media("ref_rgb.png", picture=rgb)
+
+        rgba = Image.new("RGBA", (96, 64), (0, 0, 0, 0))
+        draw_rgba = ImageDraw.Draw(rgba)
+        draw_rgba.rectangle((8, 8, 42, 34), fill=(20, 60, 180, 255))
+        draw_rgba.rectangle((56, 28, 86, 56), fill=(180, 40, 40, 255))
+        self.add_media("fg_rgba.png", picture=rgba)
+        self.add_media("fg_la.png", picture=rgba.convert("LA"))
+
+        pal = Image.new("P", (96, 64), 0)
+        pal.putpalette([0, 0, 0, 20, 60, 180, 180, 40, 40])
+        draw_pal = ImageDraw.Draw(pal)
+        draw_pal.rectangle((8, 8, 42, 34), fill=1)
+        draw_pal.rectangle((56, 28, 86, 56), fill=2)
+        (self.media_root / "fg_p_int.png").write_bytes(b"")
+        pal.save(self.media_root / "fg_p_int.png", format="PNG", transparency=0)
+        self.add_media("fg_p_int.png")
+        pal.save(self.media_root / "fg_p_bytes.png", format="PNG", transparency=bytes([0, 255, 255]))
+        self.add_media("fg_p_bytes.png")
+
+        result = self.analyze(media_root=self.media_root)
+
+        self.assertEqual(result.output["rejected"], [])
+        self.assertEqual(len(result.output["candidates"]), 10)
+        for candidate in result.output["candidates"]:
+            self.assertEqual(candidate["relation"], "near_duplicate")
+            self.assertLessEqual(candidate["hamming_distance"], 2)
+
+    def test_gif_disposal_two_many_frames_matches_and_detects_sampled_diff(self):
+        def make_frames(alter_mid: bool) -> list[Image.Image]:
+            frames: list[Image.Image] = []
+            for idx in range(12):
+                frame = Image.new("P", (64, 48), 0)
+                frame.putpalette([255, 255, 255, 20, 40, 160, 200, 30, 30])
+                draw = ImageDraw.Draw(frame)
+                if alter_mid and idx == 6:
+                    draw.rectangle((30, 20, 60, 44), fill=2)
+                else:
+                    x0 = 4 + idx * 2
+                    draw.rectangle((x0, 6, x0 + 18, 28), fill=1)
+                frames.append(frame)
+            return frames
+
+        base = make_frames(alter_mid=False)
+        near = [frame.resize((60, 45), Image.Resampling.NEAREST) for frame in base]
+        changed = make_frames(alter_mid=True)
+        for name, frames in (("base.gif", base), ("near.gif", near), ("changed.gif", changed)):
+            path = self.media_root / name
+            frames[0].save(
+                path,
+                format="GIF",
+                save_all=True,
+                append_images=frames[1:],
+                duration=60,
+                loop=0,
+                transparency=0,
+                disposal=2,
+            )
+            self.add_media(name, kind="emoji")
+
+        result = self.analyze(media_root=self.media_root, config={"max_frames": 3})
+
+        near_pairs = {
+            tuple(sorted((item["left_evidence_id"], item["right_evidence_id"])))
+            for item in result.output["candidates"]
+            if item["relation"] == "near_duplicate"
+        }
+        self.assertIn(("msg-1", "msg-2"), near_pairs)
+        self.assertNotIn(("msg-1", "msg-3"), near_pairs)
+        self.assertGreater(result.output["coverage"]["near_excluded"]["visual_distance"], 0)
 
 
 if __name__ == "__main__":
