@@ -56,7 +56,8 @@ function buildSectionPatch(draft:SectionDraft,timeout:number){
   }
 }
 
-function keyBadge(section:ChatlensProviderSectionStatus,persistenceMode:'dpapi'|'session_only'){
+function keyBadge(section:ChatlensProviderSectionStatus,persistenceMode:'dpapi'|'session_only',clearPending=false){
+  if(clearPending)return {label:'保存后将清除已存密钥',variant:'destructive' as const}
   if(section.has_saved_key)return {label:'已加密保存',variant:'secondary' as const}
   if(section.has_session_key)return {label:'仅本次会话有效',variant:'secondary' as const}
   if(section.has_env_key)return {label:'环境变量已就绪',variant:'secondary' as const}
@@ -67,7 +68,7 @@ function keyBadge(section:ChatlensProviderSectionStatus,persistenceMode:'dpapi'|
 }
 
 function ProviderCard({
-  kind,title,subtitle,draft,status,presets,persistenceMode,onChange,onClearKey,
+  kind,title,subtitle,draft,status,presets,persistenceMode,disabled=false,onChange,onClearKey,
 }:{
   kind:'generation'|'decision'
   title:string
@@ -76,11 +77,12 @@ function ProviderCard({
   status:ChatlensProviderSectionStatus
   presets:ChatlensProviderPreset[]
   persistenceMode:'dpapi'|'session_only'
+  disabled?:boolean
   onChange:(next:SectionDraft)=>void
   onClearKey:()=>void
 }){
   const baseId=useId()
-  const badge=keyBadge(status,persistenceMode)
+  const badge=keyBadge(status,persistenceMode,draft.clear_api_key)
   const selectedPreset=presets.find(item=>item.id===draft.profile)
   const [fetchedModels,setFetchedModels]=useState<string[]>([])
   const [fetchedHost,setFetchedHost]=useState('')
@@ -183,7 +185,7 @@ function ProviderCard({
         kind,
         config:buildSectionPatch(draft,timeout),
       })
-      const msg=`连接正常 · 模型 ${result.model_id} · ${result.latency_ms} ms`
+      const msg=`连接已验证 · 模型 ${result.model_id} · ${result.latency_ms} ms`
       setProbeNotice(msg)
       toast.success(`${title} 连接测试通过`,{description:msg})
     }catch(reason){
@@ -209,6 +211,7 @@ function ProviderCard({
       <Switch
         id={`${baseId}-enabled`}
         aria-label={`启用${title}`}
+        disabled={disabled}
         checked={draft.enabled}
         onCheckedChange={enabled=>onChange({...draft,enabled})}
       />
@@ -220,6 +223,7 @@ function ProviderCard({
         frosted
         align="start"
         ariaLabel={`${title}预设`}
+        disabled={disabled}
         value={draft.profile}
         onChange={handleProfile}
         options={presets.map(item=>({value:item.id,label:item.label}))}
@@ -236,6 +240,7 @@ function ProviderCard({
       <div className="flex items-center gap-2">
         <Input
           id={`${baseId}-model`}
+          disabled={disabled}
           className="h-9 flex-1 min-w-0 rounded-xl bg-card text-[13px] font-mono"
           value={draft.model}
           placeholder={selectedPreset?.default_model||''}
@@ -250,6 +255,7 @@ function ProviderCard({
         />
         {modelChoices.length>0&&<SearchableSelect
           align="end"
+          disabled={disabled}
           ariaLabel={fetchedModels.length>0?'从已拉取模型选择':'从离线预设选择'}
           placeholder={modelChoices.includes(draft.model)?draft.model:'选择模型'}
           searchPlaceholder="搜索兼容模型 ID…"
@@ -259,6 +265,7 @@ function ProviderCard({
           value={modelChoices.includes(draft.model)?draft.model:''}
           onChange={model=>{
             setProbeError('')
+            setProbeNotice('')
             setModelMismatchWarning('')
             onChange({...draft,model})
           }}
@@ -274,6 +281,7 @@ function ProviderCard({
       </label>
       <Input
         id={`${baseId}-endpoint`}
+        disabled={disabled}
         className="h-9 rounded-xl bg-card text-[13px]"
         value={draft.endpoint}
         placeholder={selectedPreset?.endpoint||'https://api.example.com/v1/chat/completions'}
@@ -302,6 +310,7 @@ function ProviderCard({
           id={`${baseId}-key`}
           type="password"
           autoComplete="new-password"
+          disabled={disabled}
           className="h-9 flex-1 min-w-0 rounded-xl bg-card text-[13px]"
           value={draft.api_key}
           placeholder={
@@ -313,19 +322,31 @@ function ProviderCard({
           }
           onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,api_key:event.target.value,clear_api_key:false})}}
         />
-        {(status.has_saved_key||status.has_session_key)&&!draft.clear_api_key&&(
+        {(status.has_saved_key||status.has_session_key)&&(draft.clear_api_key ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={disabled}
+            className="h-9 shrink-0 rounded-xl px-2.5 text-xs"
+            onClick={()=>{setProbeError('');setProbeNotice('');onChange({...draft,clear_api_key:false})}}
+          >
+            撤销清除
+          </Button>
+        ) : (
           <Button
             type="button"
             size="icon"
             variant="ghost"
+            disabled={disabled}
             className="h-9 w-9 shrink-0 rounded-xl text-muted-foreground hover:text-destructive"
             title="清除已保存密钥"
             aria-label={`清除${title}密钥`}
-            onClick={onClearKey}
+            onClick={()=>{setProbeError('');setProbeNotice('');onClearKey()}}
           >
             <Trash2 className="w-4 h-4"/>
           </Button>
-        )}
+        ))}
       </div>
     </div>
 
@@ -334,9 +355,10 @@ function ProviderCard({
         <label htmlFor={`${baseId}-env`} className="block text-muted-foreground whitespace-nowrap">环境变量名</label>
         <Input
           id={`${baseId}-env`}
+          disabled={disabled}
           className="h-9 rounded-xl bg-card text-[13px] font-mono"
           value={draft.api_key_env}
-          onChange={event=>onChange({...draft,api_key_env:event.target.value})}
+          onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,api_key_env:event.target.value})}}
         />
       </div>
       <div className="space-y-1.5">
@@ -346,6 +368,7 @@ function ProviderCard({
           type="number"
           min={5}
           max={maxTimeout}
+          disabled={disabled}
           className="h-9 rounded-xl bg-card text-[13px] tabular-nums"
           value={draft.timeout_seconds}
           onChange={event=>onChange({...draft,timeout_seconds:event.target.value})}
@@ -359,10 +382,11 @@ function ProviderCard({
       </label>
       <Input
         id={`${baseId}-session`}
+        disabled={disabled}
         className="h-9 rounded-xl bg-card text-[13px] font-mono"
         value={draft.session_id}
         placeholder="留空将在请求时自动附带 ses_chatlens_..."
-        onChange={event=>onChange({...draft,session_id:event.target.value})}
+        onChange={event=>{setProbeError('');setProbeNotice('');onChange({...draft,session_id:event.target.value})}}
       />
     </div>}
 
@@ -372,7 +396,7 @@ function ProviderCard({
         size="sm"
         variant="outline"
         className="h-8 rounded-full text-xs"
-        disabled={probing!==null}
+        disabled={disabled||probing!==null}
         onClick={()=>void fetchModels()}
       >
         {probing==='models'?<Loader size={13}/>:<RefreshCw className="w-3.5 h-3.5"/>}
@@ -383,7 +407,7 @@ function ProviderCard({
         size="sm"
         variant="outline"
         className="h-8 rounded-full text-xs"
-        disabled={probing!==null}
+        disabled={disabled||probing!==null}
         onClick={()=>void testConnection()}
       >
         {probing==='test'?<Loader size={13}/>:<Zap className="w-3.5 h-3.5"/>}
@@ -391,14 +415,14 @@ function ProviderCard({
       </Button>
     </div>
 
-    {probeNotice&&<p className="flex items-start gap-1.5 text-xs text-green-600 dark:text-green-400">
+    {probeNotice&&<p role="status" aria-live="polite" className="flex items-start gap-1.5 text-xs text-green-600 dark:text-green-400">
       <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5"/><span>{probeNotice}</span>
     </p>}
-    {modelMismatchWarning&&<p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-300">
+    {modelMismatchWarning&&<p role="status" aria-live="polite" className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-300">
       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5"/><span>{modelMismatchWarning}</span>
     </p>}
-    {probeError&&<p className="text-xs text-red-600 dark:text-red-300">{probeError}</p>}
-    {status.error&&<p className="text-xs text-red-600 dark:text-red-300">{status.error}</p>}
+    {probeError&&<p role="alert" className="text-xs text-red-600 dark:text-red-300">{probeError}</p>}
+    {status.error&&<p role="alert" className="text-xs text-red-600 dark:text-red-300">{status.error}</p>}
   </div>
 }
 
@@ -472,6 +496,7 @@ export function ProviderSettings({demo=false}:{demo?:boolean}){
         status={status.generation}
         presets={status.presets.generation}
         persistenceMode={status.persistence_mode}
+        disabled={busy}
         onChange={setGen}
         onClearKey={()=>setGen({...gen,api_key:'',clear_api_key:true})}
       />
@@ -483,6 +508,7 @@ export function ProviderSettings({demo=false}:{demo?:boolean}){
         status={status.decision}
         presets={status.presets.decision}
         persistenceMode={status.persistence_mode}
+        disabled={busy}
         onChange={setDec}
         onClearKey={()=>setDec({...dec,api_key:'',clear_api_key:true})}
       />
