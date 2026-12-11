@@ -860,4 +860,81 @@ describe('AnalyticsPage',()=>{
     await flushMicrotasks()
     expect(screen.getByRole('button',{name:/选择报告周期/}).textContent).toContain('2026 年 12 月')
   })
+
+  it('gates embedding stage by available_ai_stages, stays offline by default, and forwards embedding when opted in', async ()=>{
+    // 1) Unavailable: checkbox disabled + friendly hint, preview sends empty ai_stages
+    mockCall.mockImplementation(async (action:string)=>{
+      if(action==='chatlens_groups')return {groups:sampleGroups}
+      if(action==='chatlens_runs')return {runs:[]}
+      if(action==='chatlens_providers_status')return {available_ai_stages:['objective_roast']}
+      if(action==='chatlens_group_members')return {members:sampleMembersAlpha}
+      if(action==='chatlens_preview')return makePreview()
+      return {}
+    })
+
+    const {unmount}=render(<AnalyticsPage library={library} onConnect={vi.fn()} onImport={vi.fn()}/>)
+    await flushMicrotasks()
+
+    const disabledEmbeddingCheckbox=screen.getByRole('checkbox',{name:'语义向量检索（Embedding）'}) as HTMLButtonElement
+    expect(disabledEmbeddingCheckbox.disabled).toBe(true)
+    expect(disabledEmbeddingCheckbox.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText(/未配置时默认使用本地哈希召回/)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button',{name:'预览覆盖范围'}))
+    await flushMicrotasks()
+    expect(mockCall).toHaveBeenCalledWith('chatlens_preview',expect.objectContaining({
+      options:expect.objectContaining({ai_stages:[]}),
+    }))
+    unmount()
+
+    // 2) Available: checkbox enabled, unchecked by default, forwards 'embedding' on preview & start when checked
+    mockCall.mockReset()
+    mockCall.mockImplementation(async (action:string,payload?:any)=>{
+      if(action==='chatlens_groups')return {groups:sampleGroups}
+      if(action==='chatlens_runs')return {runs:[]}
+      if(action==='chatlens_providers_status')return {available_ai_stages:['embedding','objective_roast']}
+      if(action==='chatlens_group_members')return {members:sampleMembersAlpha}
+      if(action==='chatlens_preview'){
+        const base=makePreview()
+        return {
+          ...base,
+          consent:{
+            ...base.consent,
+            network_required:true,
+            requested_ai_stages:payload?.options?.ai_stages||[],
+            available_ai_stages:['embedding','objective_roast'],
+          },
+        }
+      }
+      if(action==='chatlens_start')return {run_id:'run_emb'}
+      if(action==='chatlens_status')return makeRun('run_emb','succeeded')
+      if(action==='chatlens_report')return makeReport('run_emb')
+      return {}
+    })
+
+    render(<AnalyticsPage library={library} onConnect={vi.fn()} onImport={vi.fn()}/>)
+    await flushMicrotasks()
+
+    const enabledEmbeddingCheckbox=screen.getByRole('checkbox',{name:'语义向量检索（Embedding）'}) as HTMLButtonElement
+    expect(enabledEmbeddingCheckbox.disabled).toBe(false)
+    expect(enabledEmbeddingCheckbox.getAttribute('aria-checked')).toBe('false')
+
+    fireEvent.click(enabledEmbeddingCheckbox)
+    expect(enabledEmbeddingCheckbox.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(screen.getByRole('button',{name:'预览覆盖范围'}))
+    await flushMicrotasks()
+
+    expect(mockCall).toHaveBeenCalledWith('chatlens_preview',expect.objectContaining({
+      options:expect.objectContaining({ai_stages:['embedding']}),
+    }))
+
+    fireEvent.click(screen.getByRole('checkbox',{name:/我已确认覆盖范围/}))
+    fireEvent.click(screen.getByRole('button',{name:'开始分析'}))
+    await flushMicrotasks()
+
+    expect(mockCall).toHaveBeenCalledWith('chatlens_start',expect.objectContaining({
+      options:expect.objectContaining({ai_stages:['embedding']}),
+    }))
+  })
 })

@@ -276,9 +276,21 @@ export interface ChatlensProviderSectionStatus{
   has_session_key:boolean
   has_env_key:boolean
   key_source:'saved'|'session'|'env'|'none'
+  key_persistence?:string
   ready:boolean
+  requires_api_key?:boolean
+  issues?:string[]
+  default_model?:string
+  suggested_models?:string[]
   error:string|null
+  json_mode?:boolean
+  extra_headers?:Record<string,string>
+  max_calls?:number
+  max_input_tokens?:number
+  max_output_tokens?:number
 }
+
+export type ChatlensProviderSection=ChatlensProviderSectionStatus
 
 export interface ChatlensProviderPreset{
   id:string
@@ -288,6 +300,7 @@ export interface ChatlensProviderPreset{
   suggested_models?:string[]
   api_key_env:string
   requires_endpoint:boolean
+  requires_api_key?:boolean
 }
 
 export interface ChatlensProviderModelsResult{
@@ -314,10 +327,12 @@ export interface ChatlensProvidersStatus{
   persistence_mode:'dpapi'|'session_only'
   generation:ChatlensProviderSectionStatus
   decision:ChatlensProviderSectionStatus
+  embedding?:ChatlensProviderSectionStatus
   available_ai_stages:string[]
   presets:{
     generation:ChatlensProviderPreset[]
     decision:ChatlensProviderPreset[]
+    embedding?:ChatlensProviderPreset[]
   }
 }
 

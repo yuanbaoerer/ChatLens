@@ -6,6 +6,12 @@
 
 ## 2026-12-11
 
+### 阶段 C AI 弹性、可选语义向量检索与 CI 完整性门禁（`feat/stage-c-ai-embedding-resilience`）
+- **AI 分块进度与部分失败降级**：`SummaryComposer` / `TopicComposer` 与 `ai_stages.py` 接入单调逐 chunk 进度回调；多 chunk 场景下单个 chunk 遭遇瞬态 `GenerationError` 时保留成功 chunk 结果并在 `coverage`/`diagnostics` 显式记录失败块数（全块失败、预算耗尽、配置错误与取消仍显式抛出）。
+- **可选语义向量检索（Embedding）与 Provider 兼容增强**：新增 opt-in `OpenAICompatibleEmbeddingProvider`（支持 `openai-compatible` / `ollama-local`、外发前脱敏、批处理与 L2 归一化）；`AnalysisService.submit()` 新增 `override_analyzers` 供 `WorkflowService` 按需替换 `text.embedding.retrieval`（默认仍保持零联网本地哈希检索）；`ProviderSettingsStore` 与设置页补齐 `json_mode` 开关、预算上限、受限校验 `extra_headers` 及可选 Embedding 配置与连通探针。
+- **Windows 验收门禁**：`scripts/windows_acceptance.py` 新增 `--require-complete` 并在 `.github/workflows/windows-acceptance.yml` 启用，禁止 CI 静默跳过必检项。
+- **回归**：Analytics 增至 429 个测试（1 个 Windows 专属跳过）、Moect WSL 基线 8 个测试全绿；前端 Vitest 增至 40 个测试，`tsc --noEmit` 与 Vite 构建通过。
+
 ### 阶段 B 只读本地媒体解析、报告/导出体验与大群性能优化（`feat/stage-b-media-ux-perf`）
 - **直连只读媒体解析**：`SqliteArchiveAdapter` 新增跨平台只读 `approved_root` 与本地已解码图片索引（零写入、不引入 Win32 解密模块），打通 `media.duplicates` 精确与近重复图片检测；加密 `.dat` 诚实标记为 `unsupported`，缺失标记为 `missing`。
 - **大群性能与缓存上限**：报告媒体路径查找由 $O(M \times C)$ 降为单遍 $O(M)$ 索引；命中报告缓存不再重复扫描群列表；`AnalyticsBridge` 预览期释放锁避免阻塞轮询；`stage_cache` 新增 `total_bytes` 统计、64 MiB LRU 字节上限与 `chatlens_cache_stats` / `chatlens_cache_clear`；新增 `chatlens_media_preview` 服务端只读缩略图端点与非阻塞 PNG 体积估算 / 按需海报预览缓存。

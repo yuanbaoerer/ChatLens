@@ -722,16 +722,19 @@ export function AnalyticsPage({
             </div>
             <div className="space-y-2">{aiStageOptions.map(stage=>{
               const available=availableStages.includes(stage.id)
+              const unconfiguredHint=stage.id==='embedding'
+                ? '未配置时默认使用本地哈希召回；如需启用请先在设置中配置 Embedding 模型'
+                : '需在设置中配置并启用对应模型'
               return <div key={stage.id} className="space-y-0.5">
                 <SelectionCheckbox
                   showLabel
                   disabled={!available}
-                  title={available?stage.desc:'请先在“设置 → AI 模型与语义引擎”中启用对应模型'}
+                  title={available?stage.desc:unconfiguredHint}
                   label={stage.label}
                   checked={activeAiStages.includes(stage.id)}
                   onCheckedChange={checked=>toggleAiStage(stage.id,checked)}
                 />
-                <p className="pl-6 text-[11px] text-muted-foreground">{available?stage.desc:'需在设置中配置并启用对应模型'}</p>
+                <p className="pl-6 text-[11px] text-muted-foreground">{available?stage.desc:unconfiguredHint}</p>
               </div>
             })}</div>
           </div>
