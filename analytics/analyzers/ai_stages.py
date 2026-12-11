@@ -52,8 +52,8 @@ class SemanticDecisionAnalyzer(Analyzer):
     ) -> None:
         self.provider = provider
         self.policy = policy
-        self.config = config
-        self._clusterer = SemanticClusterer(provider, policy=policy, config=config)
+        self.config = config or SemanticClusteringConfig()
+        self._clusterer = SemanticClusterer(provider, policy=policy, config=self.config)
 
     def run(
         self,
@@ -67,8 +67,18 @@ class SemanticDecisionAnalyzer(Analyzer):
         retrieval_output = context.stage_outputs.get("text.embedding.retrieval")
         if retrieval_output is None:
             raise SemanticClusteringInputError("missing text.embedding.retrieval output")
+        effective_config = self.config
+        if not effective_config.redact_terms:
+            terms = _context_redact_terms(context)
+            if terms:
+                effective_config = replace(effective_config, redact_terms=terms)
+        clusterer = (
+            self._clusterer
+            if effective_config is self.config
+            else SemanticClusterer(self.provider, policy=self.policy, config=effective_config)
+        )
         progress(0.25, "evaluating semantic candidates")
-        result = self._clusterer.run(
+        result = clusterer.run(
             snapshot,
             retrieval_output,
             cancellation=cancellation,

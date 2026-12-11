@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -25,11 +27,13 @@ from analytics.models import (
     TimeRange,
 )
 from analytics.providers.decision import (
+    DecisionBudget,
     DecisionQuestion,
     MockDecisionProvider,
     create_jev_provider,
 )
 from analytics.providers.generation import (
+    GenerationBudget,
     GenerationError,
     MockGenerationProvider,
     create_generation_provider,
@@ -943,6 +947,142 @@ class WorkflowServiceTests(unittest.TestCase):
         report = broken.report(run_id)
         self.assertIsNone(report.member_focus)
         self.assertIn("member_focus_unavailable:snapshot_unavailable", report.limitations)
+
+    def test_non_terminal_report_is_not_cached_and_status_change_invalidates_cache(self):
+        started = threading.Event()
+        release = threading.Event()
+        slow = SyntheticAnalyzer(
+            "slow.stage",
+            result=AnalysisResult(output={"ok": True}, evidence_ids=()),
+            started=started,
+            release=release,
+        )
+        service = AnalysisService(AnalyzerRegistry((slow,)), self.root / "slow-cache")
+        self.addCleanup(service.close)
+        workflow = WorkflowService(self.adapter, service)
+        preview = workflow.preview("g1", options=WorkflowOptions(consent=True))
+        run_id = workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        self.assertTrue(started.wait(2))
+        try:
+            running_report = workflow.report(run_id)
+            self.assertEqual(running_report.run_status, "running")
+            self.assertEqual(len(workflow._report_cache), 0)
+        finally:
+            release.set()
+        record = service.wait(run_id, timeout=5)
+        self.assertEqual(record.status, RunStatus.succeeded)
+        finished_report = workflow.report(run_id)
+        self.assertEqual(finished_report.run_status, "succeeded")
+        self.assertEqual(len(workflow._report_cache), 1)
+        self.assertIs(workflow.report(run_id), finished_report)
+
+    def test_run_ai_requests_evicted_with_run_snapshots_and_cleared_on_close(self):
+        workflow = WorkflowService(self.adapter, self.analysis, max_snapshot_cache=2)
+        run_ids: list[str] = []
+        for _ in range(3):
+            preview = workflow.preview("g1", options=WorkflowOptions(consent=True))
+            run_id = workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+            self.analysis.wait(run_id, timeout=10)
+            run_ids.append(run_id)
+        self.assertEqual(len(workflow._run_snapshots), 2)
+        self.assertEqual(len(workflow._run_ai_requests), 2)
+        self.assertNotIn(run_ids[0], workflow._run_ai_requests)
+        self.assertIn(run_ids[1], workflow._run_ai_requests)
+        self.assertIn(run_ids[2], workflow._run_ai_requests)
+        workflow.close()
+        self.assertEqual(workflow._run_ai_requests, {})
+
+    def test_provider_budgets_isolated_per_run_and_jev_redacts_member_terms(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-jev-redact",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-jev-redact",
+            message_id="m-1",
+            sender_pseudonym="u_a",
+            sent_at=STAMP,
+            kind="text",
+            text="Alice scheduled the quarterly release readiness review for Friday morning.",
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-jev-redact",
+            message_id="m-2",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=30),
+            kind="text",
+            text="Bob said Alice scheduled the quarterly release readiness review for Friday morning!",
+        ))
+        snapshot = builder.build()
+        adapter = _FakeAdapter(
+            [GroupInfo("synthetic-source", "synthetic-account", "g-jev-redact", "Jev Group", 2)],
+            {"g-jev-redact": snapshot},
+        )
+        seen_candidates: list[tuple[str, str]] = []
+
+        def jev_responder(candidate, _questions):
+            seen_candidates.append((candidate.older_text, candidate.newer_text))
+            return {
+                DecisionQuestion.same_event: 0.96,
+                DecisionQuestion.equivalent_claims: 0.96,
+                DecisionQuestion.new_material_claim: 0.04,
+                DecisionQuestion.contradiction: 0.01,
+                DecisionQuestion.same_meme_template: 0.02,
+            }
+
+        decision = MockDecisionProvider(
+            responder=jev_responder,
+            budget=DecisionBudget(max_calls=1),
+        )
+        generation = MockGenerationProvider(
+            responder=lambda _req: {
+                "topics": [{"label": "Release readiness", "evidence_ids": ["m-1"]}]
+            },
+            budget=GenerationBudget(max_calls=1, max_input_tokens=50_000, max_output_tokens=4000),
+        )
+        workflow = WorkflowService(
+            adapter,
+            self.analysis,
+            decision_provider=decision,
+            generation_provider=generation,
+            redact_terms=("Alice", "Bob"),
+            utc_offset_minutes=480,
+        )
+        options = WorkflowOptions(consent=True, ai_stages=("jev", "topics"))
+        first_preview = workflow.preview("g-jev-redact", options=options)
+        first_run = workflow.start(first_preview.preview_id, options=options)
+        first_record = self.analysis.wait(first_run, timeout=10)
+        self.assertEqual(first_record.status, RunStatus.succeeded)
+        self.assertEqual(len(seen_candidates), 1)
+        older_sent, newer_sent = seen_candidates[0]
+        self.assertNotIn("Alice", older_sent)
+        self.assertNotIn("Alice", newer_sent)
+        self.assertNotIn("Bob", newer_sent)
+        self.assertIn("[成员]", older_sent)
+        self.assertIn("[成员]", newer_sent)
+
+        # Second run on the same WorkflowService gets fresh per-run budgets and succeeds.
+        second_preview = workflow.preview("g-jev-redact", options=options)
+        second_run = workflow.start(second_preview.preview_id, options=options)
+        second_record = self.analysis.wait(second_run, timeout=10)
+        self.assertEqual(second_record.status, RunStatus.succeeded)
+
+    def test_export_report_to_restricts_posix_file_permissions(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permissions check")
+        preview = self.workflow.preview("g1")
+        run_id = self.workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        self.analysis.wait(run_id, timeout=10)
+        export_dir = self.root / "exports-perms"
+        res = self.workflow.export_report_to(run_id, export_dir, format="json")
+        mode = stat.S_IMODE(Path(res["path"]).stat().st_mode)
+        self.assertEqual(mode, 0o600)
 
 
 if __name__ == "__main__":

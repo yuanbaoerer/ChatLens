@@ -263,6 +263,73 @@ class JsonlAdapterTests(OfflineTestCase):
         self.assertEqual(coverage.media_dates_by_kind["image"].latest_at, instant(11))
         self.assertNotIn("chatrecord", coverage.media_dates_by_kind)
 
+    def test_unknown_timezone_and_invalid_timestamps_emit_diagnostics(self):
+        meta = dict(self.metadata, time_zone="Mars/Olympus")
+        records = [
+            {
+                "local_id": 1,
+                "server_id": "bad-1",
+                "shard": 0,
+                "create_time": "not-a-timestamp",
+                "kind": "text",
+                "text": "Malformed create_time",
+                "sender_wxid": "wxid_a",
+                "sender": "Alice",
+                "session": GROUP,
+            },
+            {
+                "local_id": 2,
+                "server_id": "bad-2",
+                "shard": 0,
+                "kind": "text",
+                "text": "Missing timestamp",
+                "sender_wxid": "wxid_a",
+                "sender": "Alice",
+                "session": GROUP,
+            },
+            {
+                "local_id": 3,
+                "server_id": "ok-3",
+                "shard": 0,
+                "create_time": 1_800_000_000,
+                "kind": "chatrecord",
+                "text": "Forward parent",
+                "sender_wxid": "wxid_a",
+                "sender": "Alice",
+                "session": GROUP,
+                "forward": {
+                    "messages": [
+                        {
+                            "server_id": "child-bad-ts",
+                            "create_time": "bad-child-ts",
+                            "kind": "text",
+                            "text": "Child with bad timestamp",
+                            "sender_wxid": "wxid_b",
+                            "sender": "Bob",
+                        },
+                        {
+                            "server_id": "child-inherit-ts",
+                            "kind": "text",
+                            "text": "Child inheriting parent timestamp",
+                            "sender_wxid": "wxid_b",
+                            "sender": "Bob",
+                        },
+                    ]
+                },
+            },
+        ]
+        write_export(self.path, meta, records)
+        snapshot = self.adapter.build_snapshot(GROUP)
+        self.assertEqual(snapshot.coverage.timezone, "Asia/Shanghai")
+        self.assertIn("unknown_timezone_fallback:Mars/Olympus", snapshot.diagnostics)
+        self.assertIn("invalid_timestamp_fallback:count=3", snapshot.diagnostics)
+
+        # Valid fixture has neither fallback diagnostic.
+        clean_path, clean_meta, clean_records = export_fixture(self.root / "clean-export")
+        clean_snapshot = JsonlExportAdapter(clean_path).build_snapshot(GROUP)
+        self.assertFalse(any(d.startswith("unknown_timezone_fallback") for d in clean_snapshot.diagnostics))
+        self.assertFalse(any(d.startswith("invalid_timestamp_fallback") for d in clean_snapshot.diagnostics))
+
 
 class SqliteAdapterTests(OfflineTestCase):
     def test_shards_quotes_nested_forward_and_read_only(self):

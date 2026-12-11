@@ -499,6 +499,31 @@ class SemanticClusteringTests(unittest.TestCase):
         # Both clusters are flagged review_required due to cross_cluster_bridge, so repeat_senders is empty.
         self.assertEqual(result3.repeat_senders, ())
 
+    def test_redact_terms_masks_member_names_before_provider(self):
+        first = self.add("Alice booked conference room A for Friday", offset=0)
+        second = self.add("Bob confirmed Alice booked conference room A for Friday", offset=60)
+        seen: list[tuple[str, str]] = []
+
+        def responder(candidate, _questions):
+            seen.append((candidate.older_text, candidate.newer_text))
+            return answer()
+
+        result = self.run_cluster(
+            MockDecisionProvider(responder=responder),
+            [self.candidate(first, second)],
+            config=SemanticClusteringConfig(redact_terms=("Alice", "Bob")),
+        )
+        self.assertEqual(len(result.clusters), 1)
+        self.assertEqual(len(seen), 1)
+        older_sent, newer_sent = seen[0]
+        self.assertNotIn("Alice", older_sent)
+        self.assertNotIn("Alice", newer_sent)
+        self.assertNotIn("Bob", newer_sent)
+        self.assertIn("[成员]", older_sent)
+        self.assertIn("[成员]", newer_sent)
+        with self.assertRaises(ValueError):
+            SemanticClusteringConfig(redact_terms=("A",))
+
 
 if __name__ == "__main__":
     unittest.main()

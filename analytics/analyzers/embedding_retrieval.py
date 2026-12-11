@@ -29,6 +29,7 @@ Configuration (``AnalysisContext.config``):
 """
 from __future__ import annotations
 
+from collections import deque
 import heapq
 import math
 import unicodedata
@@ -213,9 +214,8 @@ class EmbeddingRetrievalAnalyzer(Analyzer):
         blank = 0
         placeholder = 0
         short = 0
-        text_truncated = 0
         items_truncated = 0
-        items: list[_Occurrence] = []
+        item_buffer: deque[_Occurrence] = deque(maxlen=config.max_items)
 
         for evidence_id, kind, text, sent_at in _iter_occurrences(snapshot):
             owners_scanned += 1
@@ -236,18 +236,16 @@ class EmbeddingRetrievalAnalyzer(Analyzer):
             if len(normalized) < config.min_text_chars:
                 short += 1
                 continue
-            if len(items) >= config.max_items:
+            if len(item_buffer) >= config.max_items:
                 items_truncated += 1
-                continue
-            embedding_text = normalized[:config.max_text_chars]
-            if len(normalized) > config.max_text_chars:
-                text_truncated += 1
-            items.append(_Occurrence(
+            item_buffer.append(_Occurrence(
                 evidence_id=evidence_id,
                 text=normalized,
-                embedding_text=embedding_text,
+                embedding_text=normalized[:config.max_text_chars],
                 sent_at=sent_at,
             ))
+        items = list(item_buffer)
+        text_truncated = sum(1 for item in items if len(item.text) > config.max_text_chars)
         cancellation.check()
         progress(0.35, "embedding unique texts")
 

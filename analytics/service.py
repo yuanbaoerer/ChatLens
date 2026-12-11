@@ -4,14 +4,15 @@ This module is the typed seam between the existing pywebview bridge and the
 analysis service. It deliberately contains no HTTP server, no GUI toolkit and no
 detector logic: the bridge only forwards typed actions.
 
-CL-11 wires group selection, date-range coverage preview, consent, background
-start, progress polling and cancellation. AI stages (Jev/objective-roast/topics)
-are declared unavailable here because provider pipelines are wired in later
-phases; the preview says so and start refuses rather than pretending to run them.
+It wires group selection, date-range coverage preview, explicit consent,
+background start, progress polling, cancellation, optional opt-in AI stages
+(Jev semantic clustering, objective/roast summary, and topic labeling when
+configured), report composition/caching, evidence lookup, and redacted export.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
 import json
 import os
@@ -26,7 +27,7 @@ from typing import Any
 
 from analytics.adapters.base import ChatSourceAdapter
 from analytics.analysis_service import AnalysisService
-from analytics.analysis_store import RunRecord, RunStatus, StageStatus
+from analytics.analysis_store import RunRecord, RunStatus, StageRecord, StageStatus
 from analytics.analyzer import AnalysisContext, Analyzer
 from analytics.analyzers.ai_stages import (
     SemanticDecisionAnalyzer,
@@ -115,6 +116,26 @@ def _bounded_int(name: str, value: Any, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
     return value
+
+def _stage_cache_fingerprint(stage: StageRecord) -> tuple[Any, ...]:
+    output_digest = hashlib.sha256(
+        json.dumps(
+            dict(stage.output),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    return (
+        stage.analyzer_id,
+        stage.status.value,
+        stage.error_type,
+        stage.diagnostics,
+        len(stage.evidence_ids),
+        output_digest,
+    )
+
 
 
 def _normalize_focus_senders(
@@ -738,6 +759,27 @@ class WorkflowService:
         if self._generation_provider is not None and getattr(self._generation_provider, "enabled", True) is True:
             available.extend(("objective_roast", "topics"))
         return tuple(available)
+    def _for_run_decision_provider(self) -> DecisionProvider | None:
+        provider = self._decision_provider
+        if provider is None:
+            return None
+        factory = getattr(provider, "with_fresh_budget", None)
+        if callable(factory):
+            if self._redact_terms:
+                try:
+                    return factory(redaction_terms=self._redact_terms)
+                except TypeError:
+                    return factory()
+            return factory()
+        return provider
+
+    def _for_run_generation_provider(self) -> GenerationProvider | None:
+        provider = self._generation_provider
+        if provider is None:
+            return None
+        factory = getattr(provider, "with_fresh_budget", None)
+        return factory() if callable(factory) else provider
+
 
     def _consent_preview(self, snapshot: Snapshot, options: WorkflowOptions) -> ConsentPreview:
         available = self._available_ai_stages()
@@ -771,7 +813,9 @@ class WorkflowService:
             if "redacted_text_snippets" not in data_categories:
                 data_categories.append("redacted_text_snippets")
             if message_count >= 2:
-                jev_calls = min(200, message_count)
+                decision_budget = getattr(self._decision_provider, "budget", None)
+                max_jev_calls = getattr(decision_budget, "max_calls", None) or 200
+                jev_calls = min(max_jev_calls, message_count)
                 estimated_calls += jev_calls
                 estimated_tokens += jev_calls * 300
 
@@ -927,25 +971,26 @@ class WorkflowService:
         extra_analyzers: list[Analyzer] = []
         providers_used: list[str] = []
         models_used: list[str] = []
-        if "jev" in selected.ai_stages and self._decision_provider is not None:
+        run_decision = self._for_run_decision_provider()
+        run_generation = self._for_run_generation_provider()
+        if "jev" in selected.ai_stages and run_decision is not None:
             extra_analyzers.append(
                 SemanticDecisionAnalyzer(
-                    self._decision_provider,
+                    run_decision,
                     policy=self._decision_policy,
                 )
             )
-            caps = self._decision_provider.capabilities()
+            caps = run_decision.capabilities()
             providers_used.append(caps.provider_id)
             models_used.append(caps.model_id)
-        if "objective_roast" in selected.ai_stages and self._generation_provider is not None:
-            extra_analyzers.append(SummaryAnalyzer(self._generation_provider))
-            providers_used.append(getattr(self._generation_provider, "provider_id", "generation"))
-            models_used.append(getattr(self._generation_provider, "model_id", "unknown"))
-        if "topics" in selected.ai_stages and self._generation_provider is not None:
-            extra_analyzers.append(TopicAnalyzer(self._generation_provider))
-            providers_used.append(getattr(self._generation_provider, "provider_id", "generation"))
-            models_used.append(getattr(self._generation_provider, "model_id", "unknown"))
-
+        if "objective_roast" in selected.ai_stages and run_generation is not None:
+            extra_analyzers.append(SummaryAnalyzer(run_generation))
+            providers_used.append(getattr(run_generation, "provider_id", "generation"))
+            models_used.append(getattr(run_generation, "model_id", "unknown"))
+        if "topics" in selected.ai_stages and run_generation is not None:
+            extra_analyzers.append(TopicAnalyzer(run_generation))
+            providers_used.append(getattr(run_generation, "provider_id", "generation"))
+            models_used.append(getattr(run_generation, "model_id", "unknown"))
         context = AnalysisContext(
             config_version="cl-12-gui-v1",
             config=config,
@@ -972,10 +1017,15 @@ class WorkflowService:
     ) -> None:
         self._run_snapshots.pop(run_id, None)
         self._run_snapshots[run_id] = snapshot
+        self._run_ai_requests.pop(run_id, None)
         self._run_ai_requests[run_id] = ai_stages
         while len(self._run_snapshots) > self._max_snapshot_cache:
             oldest = next(iter(self._run_snapshots))
             self._run_snapshots.pop(oldest, None)
+            self._run_ai_requests.pop(oldest, None)
+        while len(self._run_ai_requests) > self._max_snapshot_cache:
+            oldest = next(iter(self._run_ai_requests))
+            self._run_ai_requests.pop(oldest, None)
 
     def _resolve_snapshot(self, record: RunRecord, *, rebuild: bool = False) -> Snapshot | None:
         with self._lock:
@@ -1387,6 +1437,8 @@ class WorkflowService:
         cache_key = (
             run_id,
             record.snapshot_id,
+            record.status.value,
+            tuple(_stage_cache_fingerprint(stage) for stage in record.stages),
             snapshot is not None,
             focus_senders,
             self._file_signature(self._quote_selection_path(run_id)),
@@ -1438,7 +1490,7 @@ class WorkflowService:
             merged_banter["entries"] = merged_entries
             merged_banter["active_key"] = active_key
             report = replace(report, banter=merged_banter)
-        if not extra_limitations:
+        if record.status.is_terminal and not extra_limitations:
             with self._lock:
                 self._report_cache.pop(cache_key, None)
                 self._report_cache[cache_key] = report
@@ -1587,8 +1639,9 @@ class WorkflowService:
                 ],
             }
 
+        run_generation = self._for_run_generation_provider() or self._generation_provider
         try:
-            entry = SummaryComposer(self._generation_provider).render_banter(
+            entry = SummaryComposer(run_generation).render_banter(
                 facts_list,
                 context_payload,
                 style=style,
@@ -1740,7 +1793,9 @@ class WorkflowService:
         path = _unique_export_path(target, name, format)
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_bytes(raw_bytes)
+        ensure_private_file(temporary)
         os.replace(temporary, path)
+        ensure_private_file(path)
         return {
             "run_id": run_id,
             "format": format,

@@ -5,6 +5,7 @@ logs prompts, responses, endpoints with credentials, or API keys. The real
 provider is disabled unless ``enabled=True`` is supplied by the caller.
 """
 from __future__ import annotations
+import copy
 
 import http.client
 import json
@@ -461,6 +462,14 @@ class GenerationBudget:
             if self.max_total_tokens is not None and self._input_tokens + self._output_tokens > self.max_total_tokens:
                 raise GenerationBudgetExceeded("generation total token budget exceeded")
 
+    def fresh_copy(self) -> "GenerationBudget":
+        return GenerationBudget(
+            max_calls=self.max_calls,
+            max_input_tokens=self.max_input_tokens,
+            max_output_tokens=self.max_output_tokens,
+            max_total_tokens=self.max_total_tokens,
+        )
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -540,6 +549,13 @@ class MockGenerationProvider:
     def calls(self) -> int:
         with self._lock:
             return self._calls
+
+    def with_fresh_budget(self) -> "MockGenerationProvider":
+        if self.budget is None:
+            return self
+        clone = copy.copy(self)
+        clone.budget = self.budget.fresh_copy()
+        return clone
 
     def generate(
         self,
@@ -694,6 +710,17 @@ class OpenAICompatibleGenerationProvider:
     @property
     def endpoint_host(self) -> str:
         return self._endpoint_host
+
+    @property
+    def budget(self) -> GenerationBudget | None:
+        return self._budget
+
+    def with_fresh_budget(self) -> "OpenAICompatibleGenerationProvider":
+        if self._budget is None:
+            return self
+        clone = copy.copy(self)
+        clone._budget = self._budget.fresh_copy()
+        return clone
 
     def __repr__(self) -> str:
         return (

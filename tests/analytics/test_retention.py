@@ -119,6 +119,23 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(result, RetentionPurgeResult((), 0, 0, 0, 0))
         self.assertEqual(result.to_dict()["deleted"], 0)
 
+    def test_purge_retention_sweeps_orphan_run_dirs_and_keeps_valid_and_files(self):
+        service = self.service()
+        ids = self.run_ids(service, 2)
+        runs_root = service.workspace / "runs"
+        orphan = runs_root / "orphan-dir-123"
+        orphan.mkdir(parents=True, exist_ok=True)
+        (orphan / "stale.json").write_text("{}", encoding="utf-8")
+        non_dir = runs_root / "marker.txt"
+        non_dir.write_text("ignore", encoding="utf-8")
+        (service.run_workspace(ids[1]) / "keep.txt").write_text("valid", encoding="utf-8")
+
+        result = service.purge_retention(RetentionPolicy(max_runs=1))
+        self.assertEqual(result.deleted, 1)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(non_dir.is_file())
+        self.assertTrue(service.run_workspace(ids[1]).is_dir())
+
     def test_invalid_policy(self):
         with self.assertRaises(ValueError):
             RetentionPolicy()

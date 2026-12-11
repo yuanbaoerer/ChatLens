@@ -30,6 +30,7 @@ from analytics.providers.decision import (
     DEFAULT_API_KEY_ENV as DEFAULT_JEV_API_KEY_ENV,
     DEFAULT_MODEL as DEFAULT_JEV_MODEL,
     JEV_PROVIDER_PROFILES,
+    DecisionBudget,
     DecisionCandidate,
     DecisionConfigurationError,
     DecisionError,
@@ -41,6 +42,7 @@ from analytics.providers.decision import (
 from analytics.providers.generation import (
     DEFAULT_API_KEY_ENV as DEFAULT_GENERATION_API_KEY_ENV,
     GENERATION_PROVIDER_PROFILES,
+    GenerationBudget,
     GenerationConfigurationError,
     GenerationError,
     GenerationHTTPError,
@@ -60,6 +62,25 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _DEFAULT_GENERATION_MODEL = "gpt-4o-mini"
 _MAX_MODELS_RESPONSE_BYTES = 1_000_000
 _MAX_MODELS_COUNT = 200
+_GENERATION_BUDGET_BOUNDS: dict[str, tuple[int, int, int]] = {
+    "max_calls": (40, 1, 500),
+    "max_input_tokens": (240_000, 1000, 2_000_000),
+    "max_output_tokens": (24_000, 256, 200_000),
+}
+_DECISION_BUDGET_BOUNDS: dict[str, tuple[int, int, int]] = {
+    "max_calls": (200, 1, 2000),
+}
+
+
+def _budget_bounds(kind: str) -> dict[str, tuple[int, int, int]]:
+    return _GENERATION_BUDGET_BOUNDS if kind == "generation" else _DECISION_BUDGET_BOUNDS
+
+
+def _bounded_int_or_default(value: Any, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        return default
+    return value
+
 _GENERATION_PROFILE_MODELS: dict[str, tuple[str, tuple[str, ...]]] = {
     "openai-compatible": ("gpt-4o-mini", ("gpt-4o-mini", "gpt-4.1-mini", "deepseek-chat")),
     "opencode-go": (
@@ -165,6 +186,9 @@ def _default_generation_config() -> dict[str, Any]:
         "model": _DEFAULT_GENERATION_MODEL,
         "api_key_env": DEFAULT_GENERATION_API_KEY_ENV,
         "timeout_seconds": 60.0,
+        "max_calls": _GENERATION_BUDGET_BOUNDS["max_calls"][0],
+        "max_input_tokens": _GENERATION_BUDGET_BOUNDS["max_input_tokens"][0],
+        "max_output_tokens": _GENERATION_BUDGET_BOUNDS["max_output_tokens"][0],
         "session_id": None,
         "protected_api_key": None,
     }
@@ -178,6 +202,7 @@ def _default_decision_config() -> dict[str, Any]:
         "model": DEFAULT_JEV_MODEL,
         "api_key_env": DEFAULT_JEV_API_KEY_ENV,
         "timeout_seconds": 30.0,
+        "max_calls": _DECISION_BUDGET_BOUNDS["max_calls"][0],
         "session_id": None,
         "protected_api_key": None,
     }
@@ -463,7 +488,7 @@ class ProviderSettingsStore:
         protected = data.get("protected_api_key")
         if not isinstance(protected, str) or not protected.strip():
             protected = None
-        return {
+        sanitized = {
             "enabled": bool(data.get("enabled") is True),
             "profile": profile,
             "endpoint": endpoint,
@@ -473,6 +498,9 @@ class ProviderSettingsStore:
             "session_id": session_id,
             "protected_api_key": protected,
         }
+        for key, (default_val, minimum, maximum) in _budget_bounds(kind).items():
+            sanitized[key] = _bounded_int_or_default(data.get(key), default_val, minimum, maximum)
+        return sanitized
 
     def _write_locked(self) -> None:
         ensure_private_directory(self._workspace, exist_ok=True)
@@ -563,6 +591,7 @@ class ProviderSettingsStore:
         *,
         allow_persist_encrypt: bool = True,
     ) -> tuple[dict[str, Any], str | None, bool]:
+        budget_bounds = _budget_bounds(kind)
         allowed_keys = {
             "enabled",
             "profile",
@@ -573,6 +602,7 @@ class ProviderSettingsStore:
             "session_id",
             "api_key",
             "clear_api_key",
+            *budget_bounds.keys(),
         }
         unknown = set(patch) - allowed_keys
         if unknown:
@@ -646,6 +676,13 @@ class ProviderSettingsStore:
             or not 5.0 <= float(timeout) <= max_timeout
         ):
             raise ProviderSettingsError(f"timeout_seconds must be between 5 and {int(max_timeout)}")
+        budget_values: dict[str, int] = {}
+        for key, (default_val, minimum, maximum) in budget_bounds.items():
+            raw_budget = patch.get(key, current.get(key, default_val))
+            if isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or not minimum <= raw_budget <= maximum:
+                raise ProviderSettingsError(f"{key} must be an integer between {minimum} and {maximum}")
+            budget_values[key] = raw_budget
+
 
         if "session_id" in patch:
             session_id = _normalize_session_id(patch["session_id"])
@@ -683,6 +720,7 @@ class ProviderSettingsStore:
             "model": model,
             "api_key_env": api_key_env,
             "timeout_seconds": float(timeout),
+            **budget_values,
             "session_id": session_id,
             "protected_api_key": protected,
         }
@@ -1009,7 +1047,7 @@ class ProviderSettingsStore:
             has_auth = bool(resolved_key)
         ready = bool(cfg.get("enabled") and endpoint_host and has_auth and config_error is None)
 
-        return {
+        status_payload: dict[str, Any] = {
             "enabled": bool(cfg.get("enabled")),
             "profile": cfg.get("profile"),
             "endpoint": endpoint,
@@ -1025,6 +1063,9 @@ class ProviderSettingsStore:
             "ready": ready,
             "error": config_error,
         }
+        for key, (default_val, minimum, maximum) in _budget_bounds(kind).items():
+            status_payload[key] = _bounded_int_or_default(cfg.get(key), default_val, minimum, maximum)
+        return status_payload
 
     def public_status(self) -> dict[str, Any]:
         """Return non-secret status for UI rendering and consent previews."""
@@ -1058,6 +1099,12 @@ class ProviderSettingsStore:
             dec_status = self._section_status("decision", self._decision)
             if dec_status["ready"]:
                 dec_key, _src, _err = self._resolve_key("decision", self._decision)
+                decision_budget = DecisionBudget(
+                    max_calls=_bounded_int_or_default(
+                        self._decision.get("max_calls"),
+                        *_DECISION_BUDGET_BOUNDS["max_calls"],
+                    ),
+                )
                 decision_provider = create_jev_provider(
                     self._decision["profile"],
                     endpoint=self._decision["endpoint"],
@@ -1068,11 +1115,26 @@ class ProviderSettingsStore:
                     enabled=True,
                     session_id=self._effective_session_id(self._decision),
                     max_retries=2,
+                    budget=decision_budget,
                 )
 
             gen_status = self._section_status("generation", self._generation)
             if gen_status["ready"]:
                 gen_key, _src, _err = self._resolve_key("generation", self._generation)
+                generation_budget = GenerationBudget(
+                    max_calls=_bounded_int_or_default(
+                        self._generation.get("max_calls"),
+                        *_GENERATION_BUDGET_BOUNDS["max_calls"],
+                    ),
+                    max_input_tokens=_bounded_int_or_default(
+                        self._generation.get("max_input_tokens"),
+                        *_GENERATION_BUDGET_BOUNDS["max_input_tokens"],
+                    ),
+                    max_output_tokens=_bounded_int_or_default(
+                        self._generation.get("max_output_tokens"),
+                        *_GENERATION_BUDGET_BOUNDS["max_output_tokens"],
+                    ),
+                )
                 generation_provider = create_generation_provider(
                     self._generation["profile"],
                     endpoint=self._generation["endpoint"],
@@ -1083,6 +1145,6 @@ class ProviderSettingsStore:
                     enabled=True,
                     session_id=self._effective_session_id(self._generation),
                     max_retries=2,
+                    budget=generation_budget,
                 )
-
             return decision_provider, generation_provider
