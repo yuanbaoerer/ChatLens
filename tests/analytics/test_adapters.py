@@ -11,9 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from analytics.adapters import ChatSourceAdapter, JsonlExportAdapter, SqliteArchiveAdapter
+from analytics.analyzer import AnalysisContext, Cancellation, ProgressReporter
+from analytics.analyzers.media_duplicates import MediaDuplicateAnalyzer
 from analytics.models import MediaQuality, MediaRole, MediaStatus, TimeRange, TypeCoverage
 from analytics.privacy import Pseudonymizer, resolve_safe_path
 from analytics.snapshot import SnapshotBuilder
@@ -338,6 +340,7 @@ class SqliteAdapterTests(OfflineTestCase):
         before = source_files(root)
         with SqliteArchiveAdapter(library) as adapter:
             group, = adapter.list_groups()
+            self.assertIsNone(adapter.approved_root)
             self.assertEqual((group.group_id, group.message_count_hint), (GROUP, None))
             with self.assertRaises(KeyError):
                 list(adapter.iter_messages(DIRECT))
@@ -455,6 +458,248 @@ class SqliteAdapterTests(OfflineTestCase):
             self.assertIsNone(group.message_count_hint)
         finally:
             adapter.close()
+
+    def test_approved_root_detection_precedence_and_symlink_safety(self):
+        root = self.root / "detect_db"
+        library = sqlite_fixture(root)
+        explicit_dir = self.root / "explicit_media"
+        media_key_dir = self.root / "library_media_root"
+        assets_dir = self.root / "library_assets_root"
+        auto_media = root / "media"
+        auto_resources = root / "resources"
+        auto_attach = root / "attach"
+        for path in (explicit_dir, media_key_dir, assets_dir, auto_media, auto_resources, auto_attach):
+            path.mkdir(parents=True)
+
+        with SqliteArchiveAdapter(
+            {**library, "media_root": str(media_key_dir), "assets_root": str(assets_dir)},
+            media_root=explicit_dir,
+        ) as adapter:
+            self.assertEqual(adapter.approved_root, explicit_dir.resolve())
+
+        with SqliteArchiveAdapter({**library, "media_root": str(media_key_dir), "assets_root": str(assets_dir)}) as adapter:
+            self.assertEqual(adapter.approved_root, media_key_dir.resolve())
+
+        with SqliteArchiveAdapter({**library, "assets_root": str(assets_dir)}) as adapter:
+            self.assertEqual(adapter.approved_root, assets_dir.resolve())
+
+        with SqliteArchiveAdapter(library) as adapter:
+            self.assertEqual(adapter.approved_root, auto_media.resolve())
+
+        auto_media.rmdir()
+        with SqliteArchiveAdapter(library) as adapter:
+            self.assertEqual(adapter.approved_root, auto_resources.resolve())
+
+        auto_resources.rmdir()
+        with SqliteArchiveAdapter(library) as adapter:
+            self.assertEqual(adapter.approved_root, auto_attach.resolve())
+
+        auto_attach.rmdir()
+        outside_dir = self.root / "outside_media"
+        outside_dir.mkdir()
+        (root / "media").symlink_to(outside_dir)
+        with SqliteArchiveAdapter(library) as adapter:
+            self.assertIsNone(adapter.approved_root)
+
+    def test_plain_media_resolution_and_duplicate_detection_end_to_end(self):
+        root = self.root / "media_db"
+        library = sqlite_fixture(root)
+        media_dir = root / "media"
+        (media_dir / "2026-01").mkdir(parents=True)
+        (media_dir / "emoji").mkdir(parents=True)
+        (media_dir / "thumbs").mkdir(parents=True)
+
+        def make_sample_png(dest: Path, size=(64, 48)) -> bytes:
+            img = Image.new("RGB", size, "white")
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((size[0] // 8, size[1] // 8, size[0] - size[0] // 8, size[1] - size[1] // 8), fill="navy")
+            draw.rectangle((size[0] // 4, size[1] // 4, size[0] // 2, size[1] // 2), fill="gold")
+            img.save(dest, format="PNG")
+            return dest.read_bytes()
+
+        md5_exact_a = "11111111111111111111111111111111"
+        md5_exact_b = "22222222222222222222222222222222"
+        md5_near_c = "33333333333333333333333333333333"
+        md5_gif_d = "44444444444444444444444444444444"
+        md5_dat_e = "55555555555555555555555555555555"
+        md5_missing_f = "66666666666666666666666666666666"
+        md5_thumb_g = "77777777777777777777777777777777"
+        md5_corrupt_h = "88888888888888888888888888888888"
+        md5_escape_i = "99999999999999999999999999999999"
+        md5_fwd_j = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        png_bytes_a = make_sample_png(media_dir / "2026-01" / f"{md5_exact_a}.png", size=(64, 48))
+        (media_dir / f"{md5_exact_b}.png").write_bytes(png_bytes_a)
+        make_sample_png(media_dir / f"{md5_near_c}.png", size=(96, 72))
+
+        frame1 = Image.new("RGB", (32, 32), "red")
+        frame2 = Image.new("RGB", (32, 32), "blue")
+        frame1.save(
+            media_dir / "emoji" / f"{md5_gif_d}.gif",
+            format="GIF",
+            save_all=True,
+            append_images=[frame2],
+            duration=120,
+            loop=0,
+        )
+        (media_dir / f"{md5_dat_e}.dat").write_bytes(b"\x07\x08V2\x08\x07encrypted-payload")
+        make_sample_png(media_dir / f"{md5_thumb_g}_thumb.png", size=(16, 12))
+        (media_dir / f"{md5_corrupt_h}.png").write_bytes(b"not-a-valid-png")
+        outside_secret = self.root / "outside_secret.png"
+        make_sample_png(outside_secret, size=(32, 32))
+        (media_dir / f"{md5_escape_i}.png").symlink_to(outside_secret)
+        escape_dir = self.root / "outside_dir"
+        escape_dir.mkdir()
+        make_sample_png(escape_dir / f"{md5_missing_f}.png", size=(32, 32))
+        (media_dir / "linked_dir").symlink_to(escape_dir)
+        make_sample_png(media_dir / f"{md5_fwd_j}.png", size=(40, 40))
+
+        fwd_xml = f"""<msg><appmsg><type>19</type><title>MediaFwd</title><recorditem>
+            <recordinfo><datalist>
+                <dataitem datatype="2" dataid="{md5_fwd_j}"><fromusr>{BOB}</fromusr></dataitem>
+            </datalist></recordinfo></recorditem></appmsg></msg>"""
+
+        table = _table(GROUP)
+        with closing(sqlite3.connect(root / "message/message_0.db")) as db, db:
+            db.execute(f"DELETE FROM {table}")
+            rows = [
+                (10, "1001", 3, 1, STAMP + 10, f'{ALICE}:\n<msg><img md5="{md5_exact_a}" /></msg>', None),
+                (11, "1002", 3, 2, STAMP + 11, f'{BOB}:\n<msg><img md5="{md5_exact_b}" /></msg>', None),
+                (12, "1003", 3, 1, STAMP + 12, f'{ALICE}:\n<msg><img md5="{md5_near_c}" /></msg>', None),
+                (13, "1004", 47, 2, STAMP + 13, f'{BOB}:\n<msg><emoji md5="{md5_gif_d}" /></msg>', None),
+                (14, "1005", 3, 1, STAMP + 14, f'{ALICE}:\n<msg><img md5="{md5_dat_e}" /></msg>', None),
+                (15, "1006", 3, 2, STAMP + 15, f'{BOB}:\n<msg><img md5="{md5_missing_f}" /></msg>', None),
+                (16, "1007", 3, 1, STAMP + 16, f'{ALICE}:\n<msg><img/></msg>', None),
+                (17, "1008", 3, 2, STAMP + 17, f'{BOB}:\n<msg><img md5="{md5_thumb_g}" /></msg>', None),
+                (18, "1009", 3, 1, STAMP + 18, f'{ALICE}:\n<msg><img md5="{md5_corrupt_h}" /></msg>', None),
+                (19, "1010", 3, 2, STAMP + 19, f'{BOB}:\n<msg><img md5="{md5_escape_i}" /></msg>', None),
+                (20, "1011", 34, 1, STAMP + 20, f'{ALICE}:\n<msg><voicemsg voicelength="2000" /></msg>', None),
+                (21, "1012", 49, 2, STAMP + 21, f'{BOB}:\n{fwd_xml}', None),
+            ]
+            db.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        with closing(sqlite3.connect(root / "message/message_1.db")) as db, db:
+            db.execute(f"DELETE FROM {table}")
+
+        before_db = source_files(root)
+        before_media = source_files(media_dir)
+
+        with SqliteArchiveAdapter(library) as adapter:
+            self.assertEqual(adapter.approved_root, media_dir.resolve())
+            snapshot = adapter.build_snapshot(GROUP)
+            by_srv = {msg.local_evidence.server_id: msg for msg in snapshot.messages}
+
+            ref_a, = by_srv["1001"].media_refs
+            self.assertEqual(ref_a.status, MediaStatus.readable)
+            self.assertEqual(ref_a.role, MediaRole.main)
+            self.assertEqual(ref_a.quality, MediaQuality.original)
+            self.assertEqual(ref_a.relative_path, f"2026-01/{md5_exact_a}.png")
+            self.assertEqual(ref_a.mime, "image/png")
+            self.assertEqual(ref_a.dimensions, (64, 48))
+            self.assertEqual(ref_a.frame_count, 1)
+            self.assertFalse(ref_a.is_animated)
+            self.assertEqual(ref_a.content_hash, hashlib.sha256(png_bytes_a).hexdigest())
+
+            ref_gif, = by_srv["1004"].media_refs
+            self.assertEqual(ref_gif.status, MediaStatus.readable)
+            self.assertEqual(ref_gif.kind, "emoji")
+            self.assertEqual(ref_gif.mime, "image/gif")
+            self.assertEqual(ref_gif.dimensions, (32, 32))
+            self.assertEqual(ref_gif.frame_count, 2)
+            self.assertTrue(ref_gif.is_animated)
+
+            ref_dat, = by_srv["1005"].media_refs
+            self.assertEqual(ref_dat.status, MediaStatus.unsupported)
+            self.assertEqual(ref_dat.reason, "encrypted_dat_requires_windows_decrypt")
+            self.assertIsNone(ref_dat.relative_path)
+
+            ref_missing, = by_srv["1006"].media_refs
+            self.assertEqual(ref_missing.status, MediaStatus.missing)
+            self.assertEqual(ref_missing.reason, "media_file_not_found")
+            self.assertIsNone(ref_missing.relative_path)
+
+            ref_noref, = by_srv["1007"].media_refs
+            self.assertEqual(ref_noref.status, MediaStatus.not_requested)
+            self.assertEqual(ref_noref.reason, "media_reference_unavailable")
+
+            ref_thumb, = by_srv["1008"].media_refs
+            self.assertEqual(ref_thumb.status, MediaStatus.readable)
+            self.assertEqual(ref_thumb.role, MediaRole.thumbnail)
+            self.assertEqual(ref_thumb.quality, MediaQuality.thumbnail)
+            self.assertEqual(ref_thumb.relative_path, f"{md5_thumb_g}_thumb.png")
+
+            ref_corrupt, = by_srv["1009"].media_refs
+            self.assertEqual(ref_corrupt.status, MediaStatus.failed)
+            self.assertEqual(ref_corrupt.reason, "corrupt_image")
+
+            ref_escape, = by_srv["1010"].media_refs
+            self.assertEqual(ref_escape.status, MediaStatus.missing)
+            self.assertIsNone(ref_escape.relative_path)
+
+            ref_voice, = by_srv["1011"].media_refs
+            self.assertEqual(ref_voice.status, MediaStatus.not_requested)
+
+            fwd_child, = by_srv["1012"].forward_children
+            fwd_ref, = fwd_child.media_refs
+            self.assertEqual(fwd_ref.status, MediaStatus.readable)
+            self.assertEqual(fwd_ref.relative_path, f"{md5_fwd_j}.png")
+            self.assertEqual(fwd_ref.dimensions, (40, 40))
+
+            analyzer = MediaDuplicateAnalyzer()
+            result = analyzer.run(
+                snapshot,
+                AnalysisContext(
+                    workspace=self.root / "ws",
+                    config={"media_root": str(adapter.approved_root)},
+                ),
+                Cancellation(),
+                ProgressReporter(lambda _p, _m: None),
+            )
+            clusters = result.output["clusters"]
+            exact_clusters = [c for c in clusters if c["relation"] == "exact_duplicate"]
+            self.assertEqual(len(exact_clusters), 1)
+            self.assertEqual(
+                set(exact_clusters[0]["member_evidence_ids"]),
+                {by_srv["1001"].message_id, by_srv["1002"].message_id},
+            )
+            near_candidates = [c for c in result.output["candidates"] if c["relation"] == "near_duplicate"]
+            self.assertEqual(len(near_candidates), 1)
+            pair_ids = {near_candidates[0]["left_evidence_id"], near_candidates[0]["right_evidence_id"]}
+            self.assertEqual(pair_ids, {by_srv["1001"].message_id, by_srv["1003"].message_id})
+
+        self.assertEqual(before_db, source_files(root))
+        self.assertEqual(before_media, source_files(media_dir))
+
+    def test_packed_info_data_and_bounded_media_index(self):
+        root = self.root / "packed_db"
+        library = sqlite_fixture(root)
+        media_dir = self.root / "external_media"
+        media_dir.mkdir()
+
+        digest_hex = "fedcba9876543210fedcba9876543210"
+        packed_blob = b"\x12\x10" + bytes.fromhex(digest_hex)
+        img = Image.new("RGB", (24, 24), "green")
+        img.save(media_dir / f"{digest_hex}.png", format="PNG")
+        (media_dir / "zzzz_extra1.png").write_bytes((media_dir / f"{digest_hex}.png").read_bytes())
+        (media_dir / "zzzz_extra2.png").write_bytes((media_dir / f"{digest_hex}.png").read_bytes())
+
+        table = _table(GROUP)
+        with closing(sqlite3.connect(root / "message/message_0.db")) as db, db:
+            db.execute(f"DELETE FROM {table}")
+            db.execute(f"ALTER TABLE {table} ADD COLUMN packed_info_data BLOB")
+            db.execute(
+                f"INSERT INTO {table} (local_id, server_id, local_type, real_sender_id, create_time, message_content, compress_content, packed_info_data) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                (1, "2001", 3, 1, STAMP + 30, f"{ALICE}:\n<msg><img/></msg>", packed_blob),
+            )
+        with closing(sqlite3.connect(root / "message/message_1.db")) as db, db:
+            db.execute(f"DELETE FROM {table}")
+
+        with SqliteArchiveAdapter(library, media_root=media_dir, max_indexed_files=2) as adapter:
+            snapshot = adapter.build_snapshot(GROUP)
+            msg, = snapshot.messages
+            ref, = msg.media_refs
+            self.assertEqual(ref.status, MediaStatus.readable)
+            self.assertEqual(ref.relative_path, f"{digest_hex}.png")
+            self.assertIn("sqlite_media_index_truncated:2", snapshot.diagnostics)
 
 
 class PrivacyAndTimeTests(OfflineTestCase):
