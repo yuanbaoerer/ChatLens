@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from analytics.analysis_store import RunRecord, StageRecord, StageStatus
-from analytics.models import ForwardChild, Message, MediaRole, Snapshot
+from analytics.models import ForwardChild, MediaRef, MediaRole, Message, Snapshot
 from analytics.privacy import redact_text
 from analytics.prompts import BANTER_STYLES
 from analytics.reporting.member_focus import compute_member_focus
@@ -488,23 +488,45 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return numerator / denominator
 
 
+def _first_media_path(media_refs: Sequence[MediaRef]) -> str | None:
+    for ref in media_refs:
+        if ref.role is not MediaRole.thumbnail and ref.relative_path:
+            return ref.relative_path
+    return None
+
+
+def _build_media_path_index(snapshot: Snapshot | None) -> dict[str, str]:
+    if snapshot is None:
+        return {}
+    index: dict[str, str] = {}
+    for message in snapshot.messages:
+        if message.message_id and message.message_id not in index:
+            path = _first_media_path(message.media_refs)
+            if path is not None:
+                index[message.message_id] = path
+        stack = list(message.forward_children)
+        while stack:
+            child = stack.pop()
+            if child.child_id and child.child_id not in index:
+                child_path = _first_media_path(child.media_refs)
+                if child_path is not None:
+                    index[child.child_id] = child_path
+            if child.forward_children:
+                stack.extend(child.forward_children)
+    return index
+
+
 def _representative_media_path(snapshot: Snapshot | None, evidence_id: str) -> str | None:
     if snapshot is None or not evidence_id:
         return None
     for message in snapshot.messages:
         if message.message_id == evidence_id:
-            for ref in message.media_refs:
-                if ref.role is not MediaRole.thumbnail and ref.relative_path:
-                    return ref.relative_path
-            return None
+            return _first_media_path(message.media_refs)
         stack = list(message.forward_children)
         while stack:
             child = stack.pop()
             if child.child_id == evidence_id:
-                for ref in child.media_refs:
-                    if ref.role is not MediaRole.thumbnail and ref.relative_path:
-                        return ref.relative_path
-                return None
+                return _first_media_path(child.media_refs)
             stack.extend(child.forward_children)
     return None
 
@@ -791,7 +813,9 @@ class ReportComposer:
         media_near_candidates: list[dict[str, Any]] = []
         media_near_uncertain: list[dict[str, Any]] = []
         if media_out is not None:
-            for cluster in media_out.get("clusters", ()):
+            clusters = media_out.get("clusters", ())
+            media_path_index = _build_media_path_index(snapshot) if clusters else {}
+            for cluster in clusters:
                 if not isinstance(cluster, Mapping):
                     continue
                 rep_id = str(cluster.get("representative_evidence_id", ""))
@@ -810,7 +834,7 @@ class ReportComposer:
                     "member_evidence_ids": list(cluster.get("member_evidence_ids", ())),
                     "member_ids_truncated": bool(cluster.get("member_ids_truncated", False)),
                     "caption_variant_count": int(cluster.get("caption_variant_count", 1)),
-                    "thumbnail_relative_path": _representative_media_path(snapshot, rep_id),
+                    "thumbnail_relative_path": media_path_index.get(rep_id),
                 }
                 memes.append(entry)
                 if relation == "exact_duplicate":

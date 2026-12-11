@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from analytics.analyzer import (
     AnalysisCancelled,
@@ -192,6 +192,7 @@ class AnalysisService:
         clock: Callable[[], datetime] | None = None,
         cache_enabled: bool = True,
         max_cache_entries: int = 500,
+        max_cache_bytes: int | None = 64 * 1024 * 1024,
         retention_policy: RetentionPolicy | None = None,
     ) -> None:
         if not isinstance(registry, AnalyzerRegistry):
@@ -206,6 +207,12 @@ class AnalysisService:
             or not 1 <= max_cache_entries <= 100_000
         ):
             raise ValueError("max_cache_entries must be an integer between 1 and 100000")
+        if max_cache_bytes is not None and (
+            isinstance(max_cache_bytes, bool)
+            or not isinstance(max_cache_bytes, int)
+            or max_cache_bytes < 1
+        ):
+            raise ValueError("max_cache_bytes must be a positive integer or None")
         if retention_policy is not None and not isinstance(retention_policy, RetentionPolicy):
             raise TypeError("retention_policy must be a RetentionPolicy or None")
         self.workspace = Path(workspace).resolve()
@@ -228,6 +235,7 @@ class AnalysisService:
             self.queue_capacity = queue_capacity
             self.cache_enabled = cache_enabled
             self.max_cache_entries = max_cache_entries
+            self.max_cache_bytes = max_cache_bytes
             self.retention_policy = retention_policy
             self._clock = clock or (lambda: datetime.now(timezone.utc))
 
@@ -361,6 +369,17 @@ class AnalysisService:
     def list_runs(self, limit: int = 50) -> tuple[RunRecord, ...]:
         """Return recent run records, newest first."""
         return self.store.list_runs(limit)
+
+    def cache_stats(self) -> dict[str, int]:
+        """Return current deterministic stage cache counts and total payload bytes."""
+        return self.store.cache_stats()
+
+    def clear_cache(self) -> dict[str, Any]:
+        """Clear all deterministic stage cache entries and return updated stats."""
+        with self._state_lock:
+            cleared = self.store.clear_stage_cache()
+            stats = self.store.cache_stats()
+        return {"cleared_entries": cleared, **stats}
 
     def delete_run(self, run_id: str) -> bool:
         """Delete a finished/cancelled/interrupted run and its workspace artifacts."""
@@ -786,7 +805,10 @@ class AnalysisService:
                             result=result,
                             now=self._now(),
                         )
-                        self.store.prune_stage_cache(self.max_cache_entries)
+                        self.store.prune_stage_cache(
+                            self.max_cache_entries,
+                            max_bytes=self.max_cache_bytes,
+                        )
                     except Exception as error:
                         LOG.warning(
                             "analysis cache write failed run_id=%s analyzer=%s error=%s",

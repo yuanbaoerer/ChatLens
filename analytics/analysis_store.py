@@ -907,31 +907,68 @@ class RunStore:
             )
             return cursor.rowcount == 1
 
-    def prune_stage_cache(self, max_entries: int = 1000) -> int:
-        """Delete least-recently-used entries beyond ``max_entries``."""
+    def prune_stage_cache(self, max_entries: int = 1000, max_bytes: int | None = None) -> int:
+        """Delete least-recently-used entries beyond ``max_entries`` or ``max_bytes``."""
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= 100_000:
             raise ValueError("max_entries must be an integer between 1 and 100000")
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or max_bytes < 0
+        ):
+            raise ValueError("max_bytes must be a non-negative integer or None")
         with self._connect() as connection:
-            keys = [
-                row["cache_key"]
-                for row in connection.execute(
-                    "SELECT cache_key FROM stage_cache ORDER BY last_used_at DESC, cache_key DESC"
-                ).fetchall()
-            ]
-            excess = keys[max_entries:]
-            if excess:
+            rows = connection.execute(
+                """
+                SELECT cache_key, LENGTH(CAST(result_json AS BLOB)) AS byte_size
+                FROM stage_cache
+                ORDER BY last_used_at ASC, created_at ASC, cache_key ASC
+                """
+            ).fetchall()
+            excess_count = max(0, len(rows) - max_entries)
+            to_delete = [row["cache_key"] for row in rows[:excess_count]]
+            if max_bytes is not None:
+                remaining = rows[excess_count:]
+                total_bytes = sum(int(row["byte_size"]) for row in remaining)
+                for row in remaining:
+                    if total_bytes <= max_bytes:
+                        break
+                    to_delete.append(row["cache_key"])
+                    total_bytes -= int(row["byte_size"])
+            if to_delete:
                 connection.executemany(
                     "DELETE FROM stage_cache WHERE cache_key = ?",
-                    [(key,) for key in excess],
+                    [(key,) for key in to_delete],
                 )
-            return len(excess)
+            return len(to_delete)
+
+    def clear_stage_cache(self) -> int:
+        """Delete all stage cache entries and return the number removed."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT COUNT(*) AS count FROM stage_cache").fetchone()
+            deleted = int(row["count"]) if row is not None else 0
+            if deleted:
+                connection.execute("DELETE FROM stage_cache")
+            connection.commit()
+            return deleted
 
     def cache_stats(self) -> dict[str, int]:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT COUNT(*) AS entries, COALESCE(SUM(hit_count), 0) AS hits FROM stage_cache"
+                """
+                SELECT
+                    COUNT(*) AS entries,
+                    COALESCE(SUM(hit_count), 0) AS hits,
+                    COALESCE(SUM(LENGTH(CAST(result_json AS BLOB))), 0) AS total_bytes
+                FROM stage_cache
+                """
             ).fetchone()
-        return {"entries": int(row["entries"]), "hits": int(row["hits"])}
+        return {
+            "entries": int(row["entries"]),
+            "hits": int(row["hits"]),
+            "total_bytes": int(row["total_bytes"]),
+        }
 
     def _run_record(self, run: sqlite3.Row, stage_rows: list[sqlite3.Row]) -> RunRecord:
         stages = tuple(self._stage_record(row) for row in stage_rows)

@@ -30,7 +30,13 @@ from analytics.models import (
 from analytics.providers.decision import DecisionQuestion, MockDecisionProvider
 from analytics.providers.generation import MockGenerationProvider
 from analytics.reporting.member_focus import compute_member_focus
-from analytics.reporting.report import REPORT_VERSION, ReportComposer, lookup_evidence
+from analytics.reporting.report import (
+    REPORT_VERSION,
+    ReportComposer,
+    _build_media_path_index,
+    _representative_media_path,
+    lookup_evidence,
+)
 from analytics.snapshot import SnapshotBuilder
 from tests.analytics.analysis_fakes import SyntheticAnalyzer
 
@@ -820,6 +826,158 @@ class ReportComposerTests(unittest.TestCase):
         self.assertFalse(truncated["summary"]["pairwise_skipped"])
         self.assertTrue(truncated["summary"]["pairwise_truncated"])
         self.assertEqual(len(truncated["pairwise_overlap"]), 30)
+
+    def test_media_path_index_maps_top_level_and_nested_forward_children(self):
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media-index",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media-index",
+            message_id="m-top-img",
+            sender_pseudonym="u_a",
+            sent_at=STAMP,
+            kind="image",
+            text="",
+            media_refs=(
+                MediaRef(
+                    media_id="m-top-thumb",
+                    kind="image",
+                    relative_path="thumbs/top.jpg",
+                    role=MediaRole.thumbnail,
+                    quality=MediaQuality.thumbnail,
+                    status=MediaStatus.readable,
+                ),
+                MediaRef(
+                    media_id="m-top-main",
+                    kind="image",
+                    relative_path="media/top.png",
+                    role=MediaRole.main,
+                    quality=MediaQuality.original,
+                    status=MediaStatus.readable,
+                ),
+            ),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media-index",
+            message_id="m-fwd-wrap",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=5),
+            kind="chatrecord",
+            text="Bundle",
+            forward_children=(
+                ForwardChild(
+                    child_id="m-fwd-wrap/f0",
+                    sender_pseudonym="u_c",
+                    sent_at=STAMP + timedelta(seconds=5),
+                    kind="chatrecord",
+                    text="",
+                    forward_children=(
+                        ForwardChild(
+                            child_id="m-fwd-wrap/f0/inner",
+                            sender_pseudonym="u_c",
+                            sent_at=STAMP + timedelta(seconds=5),
+                            kind="emoji",
+                            text="",
+                            media_refs=(
+                                MediaRef(
+                                    media_id="inner-thumb",
+                                    kind="emoji",
+                                    relative_path="thumbs/inner.png",
+                                    role=MediaRole.thumbnail,
+                                    quality=MediaQuality.thumbnail,
+                                    status=MediaStatus.readable,
+                                ),
+                                MediaRef(
+                                    media_id="inner-main",
+                                    kind="emoji",
+                                    relative_path="media/inner.gif",
+                                    role=MediaRole.main,
+                                    quality=MediaQuality.original,
+                                    status=MediaStatus.readable,
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media-index",
+            message_id="m-thumb-only",
+            sender_pseudonym="u_a",
+            sent_at=STAMP + timedelta(seconds=10),
+            kind="image",
+            text="",
+            media_refs=(
+                MediaRef(
+                    media_id="thumb-only",
+                    kind="image",
+                    relative_path="thumbs/only.jpg",
+                    role=MediaRole.thumbnail,
+                    quality=MediaQuality.thumbnail,
+                    status=MediaStatus.readable,
+                ),
+            ),
+        ))
+        snapshot = builder.build()
+
+        index = _build_media_path_index(snapshot)
+        self.assertEqual(index, {
+            "m-top-img": "media/top.png",
+            "m-fwd-wrap/f0/inner": "media/inner.gif",
+        })
+        self.assertEqual(_build_media_path_index(None), {})
+        for eid in ("m-top-img", "m-fwd-wrap/f0/inner", "m-thumb-only", "missing"):
+            self.assertEqual(index.get(eid), _representative_media_path(snapshot, eid))
+
+        fake_media = SyntheticAnalyzer(
+            "media.duplicates",
+            result=AnalysisResult(
+                output={
+                    "clusters": [
+                        {
+                            "cluster_id": "mc-1",
+                            "relation": "exact_duplicate",
+                            "media_kinds": ["image"],
+                            "occurrence_count": 2,
+                            "unique_sender_count": 2,
+                            "representative_evidence_id": "m-top-img",
+                            "member_evidence_ids": ["m-top-img", "m-thumb-only"],
+                        },
+                        {
+                            "cluster_id": "mc-2",
+                            "relation": "exact_duplicate",
+                            "media_kinds": ["emoji"],
+                            "occurrence_count": 2,
+                            "unique_sender_count": 1,
+                            "representative_evidence_id": "m-fwd-wrap/f0/inner",
+                            "member_evidence_ids": ["m-fwd-wrap/f0/inner"],
+                        },
+                    ],
+                    "candidates": [],
+                    "coverage": {"eligible": 2, "analyzed": 2, "exact_clusters": 2},
+                },
+                evidence_ids=("m-top-img", "m-fwd-wrap/f0/inner"),
+            ),
+        )
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service = AnalysisService(AnalyzerRegistry((fake_media,)), tmp / "ws-index")
+        self.addCleanup(service.close)
+        run_id = service.submit(snapshot)
+        record = service.wait(run_id, timeout=10)
+        report = ReportComposer().compose(record, snapshot=snapshot)
+        by_cluster = {item["cluster_id"]: item["thumbnail_relative_path"] for item in report.memes}
+        self.assertEqual(by_cluster["mc-1"], "media/top.png")
+        self.assertEqual(by_cluster["mc-2"], "media/inner.gif")
 
 
 if __name__ == "__main__":
