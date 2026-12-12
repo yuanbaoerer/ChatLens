@@ -66,6 +66,10 @@ _MAX_DURATION_DELTA = 0.25
 _UNCERTAIN_DURATION_DELTA = 0.05
 _DCT_SIZE = 32
 _HASH_SIZE = 8
+# Near-flat thumbnails have little AC energy; check brightness only when
+# both frames are near-flat. These are 8-bit normalized luminance values.
+_FLAT_LUMA_RANGE = 8
+_MAX_FLAT_LUMA_DELTA = 24
 _COS_HALF = tuple(
     tuple(math.cos((2 * position + 1) * frequency * math.pi / (2 * _DCT_SIZE)) for position in range(16))
     for frequency in range(_HASH_SIZE)
@@ -178,10 +182,16 @@ class _Owner:
 
 
 @dataclass(frozen=True)
+class _FrameFingerprint:
+    phash: int
+    flat_luma: float | None
+
+
+@dataclass(frozen=True)
 class _Signature:
     dimensions: tuple[int, int]
     frame_count: int
-    frame_hashes: tuple[int, ...]
+    frames: tuple[_FrameFingerprint, ...]
     duration_ms: int | None
 
 
@@ -469,8 +479,8 @@ def _to_gray32(image: Image.Image) -> Image.Image:
     return gray.resize((_DCT_SIZE, _DCT_SIZE), Image.Resampling.LANCZOS, reducing_gap=3.0)
 
 
-def _phash(image: Image.Image, *, transpose: Image.Transpose | None = None) -> int:
-    """Return a 63-bit DCT perceptual hash for a decoded image."""
+def _gray_for_phash(image: Image.Image, *, transpose: Image.Transpose | None = None) -> Image.Image:
+    """Prepare the normalized thumbnail shared by hash and flat-fill comparison."""
     mode = image.mode
     if mode == "RGBA":
         gray = _rgba_to_gray32(image)
@@ -496,7 +506,21 @@ def _phash(image: Image.Image, *, transpose: Image.Transpose | None = None) -> i
         gray = _to_gray32(image)
     if transpose is not None:
         gray = gray.transpose(transpose)
-    return _dct63(gray.tobytes())
+    return gray
+
+
+def _phash(image: Image.Image, *, transpose: Image.Transpose | None = None) -> int:
+    """Return a 63-bit DCT perceptual hash for a decoded image."""
+    return _dct63(_gray_for_phash(image, transpose=transpose).tobytes())
+
+
+def _frame_fingerprint(
+    image: Image.Image, *, transpose: Image.Transpose | None = None,
+) -> _FrameFingerprint:
+    gray = _gray_for_phash(image, transpose=transpose)
+    lo, hi = gray.getextrema()
+    flat_luma = (lo + hi) / 2 if hi - lo <= _FLAT_LUMA_RANGE else None
+    return _FrameFingerprint(_dct63(gray.tobytes()), flat_luma)
 
 
 def _sample_indices(frame_count: int, limit: int) -> tuple[int, ...]:
@@ -537,9 +561,9 @@ def _load_signature(path: Path, *, max_frames: int) -> _Signature | None:
                 method = _EXIF_TRANSPOSE_METHODS.get(orientation)
                 if fmt == "JPEG":
                     opened.draft("L", (128, 128))
-                return _Signature(dimensions, 1, (_phash(opened, transpose=method),), None)
+                return _Signature(dimensions, 1, (_frame_fingerprint(opened, transpose=method),), None)
             samples = set(_sample_indices(frame_count, max_frames))
-            hashes: list[int] = []
+            fingerprints: list[_FrameFingerprint] = []
             duration_ms = 0
             if fmt == "GIF":
                 full_box = (0, 0, width, height)
@@ -550,7 +574,7 @@ def _load_signature(path: Path, *, max_frames: int) -> _Signature | None:
                     duration_ms += int(opened.info.get("duration", 0) or 0)
                     if index in samples:
                         opened.load()
-                        hashes.append(_phash(opened))
+                        fingerprints.append(_frame_fingerprint(opened))
                     elif index > last_sample or (
                         can_skip_disposal
                         and index >= 1
@@ -565,8 +589,8 @@ def _load_signature(path: Path, *, max_frames: int) -> _Signature | None:
                     opened.load()
                     duration_ms += int(opened.info.get("duration", 0) or 0)
                     if index in samples:
-                        hashes.append(_phash(opened))
-            return _Signature((width, height), frame_count, tuple(hashes), duration_ms)
+                        fingerprints.append(_frame_fingerprint(opened))
+            return _Signature((width, height), frame_count, tuple(fingerprints), duration_ms)
     except (
         UnidentifiedImageError,
         Image.DecompressionBombError,
@@ -665,7 +689,7 @@ class MediaDuplicateAnalyzer(Analyzer):
     """Exact and near duplicate detection for local image, GIF and sticker bytes."""
 
     analyzer_id = "media.duplicates"
-    version = "2"
+    version = "3"
     supported_message_types = frozenset()
     estimated_workload = 4
 
@@ -870,6 +894,7 @@ class MediaDuplicateAnalyzer(Analyzer):
             "aspect": 0,
             "duration": 0,
             "visual_distance": 0,
+            "flat_luma": 0,
         }
         pairs_compared = 0
         pair_limit_reached = False
@@ -984,8 +1009,8 @@ class MediaDuplicateAnalyzer(Analyzer):
                     add_rejected("duration", left_hash, right_hash)
                     continue
                 distance = max(
-                    (left_frame ^ right_frame).bit_count()
-                    for left_frame, right_frame in zip(left.frame_hashes, right.frame_hashes)
+                    (left_frame.phash ^ right_frame.phash).bit_count()
+                    for left_frame, right_frame in zip(left.frames, right.frames)
                 )
                 if distance > config.phash_threshold:
                     near_excluded["visual_distance"] += 1
@@ -997,6 +1022,22 @@ class MediaDuplicateAnalyzer(Analyzer):
                         aspect_delta=round(aspect_delta, 4),
                         duration_delta=round(duration_delta, 4),
                         frame_count=[left.frame_count, right.frame_count],
+                    )
+                    continue
+                flat_luma_delta = max(
+                    (
+                        abs(left_frame.flat_luma - right_frame.flat_luma)
+                        for left_frame, right_frame in zip(left.frames, right.frames)
+                        if left_frame.flat_luma is not None and right_frame.flat_luma is not None
+                    ),
+                    default=0.0,
+                )
+                if flat_luma_delta > _MAX_FLAT_LUMA_DELTA:
+                    near_excluded["flat_luma"] += 1
+                    add_rejected(
+                        "flat_luma", left_hash, right_hash,
+                        hamming_distance=distance,
+                        flat_luma_delta=flat_luma_delta,
                     )
                     continue
                 left_group = groups[left_hash]

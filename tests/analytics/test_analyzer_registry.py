@@ -70,7 +70,7 @@ class AnalyzerRegistryTests(unittest.TestCase):
                 "text.embedding.retrieval",
             ],
         )
-        self.assertEqual([analyzer.version for analyzer in registry], ["1", "2", "2", "1"])
+        self.assertEqual([analyzer.version for analyzer in registry], ["1", "3", "2", "1"])
 
 
 if __name__ == "__main__":

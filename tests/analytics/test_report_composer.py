@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -316,6 +317,26 @@ class ReportComposerTests(unittest.TestCase):
             self.assertEqual(report.sections["jev"].status, "available")
             self.assertEqual(report.sections["objective_roast"].status, "available")
             self.assertEqual(report.sections["topics"].status, "available")
+
+            diagnostic = "partial_chunk_failures:1/2"
+            for analyzer_id, affected, unaffected in (
+                ("narrative.summary", "objective_roast", "topics"),
+                ("narrative.topics", "topics", "objective_roast"),
+            ):
+                with self.subTest(analyzer_id=analyzer_id):
+                    partial_record = replace(record, stages=tuple(
+                        replace(stage, diagnostics=(*stage.diagnostics, diagnostic))
+                        if stage.analyzer_id == analyzer_id else stage
+                        for stage in record.stages
+                    ))
+                    partial_report = ReportComposer().compose(partial_record, snapshot=snapshot)
+                    self.assertEqual(partial_report.run_status, RunStatus.succeeded.value)
+                    self.assertEqual(partial_report.sections[affected].status, "partial")
+                    self.assertEqual(partial_report.sections[affected].reason, "partial_coverage")
+                    self.assertIn(diagnostic, partial_report.sections[affected].diagnostics)
+                    self.assertEqual(partial_report.sections[unaffected].status, "available")
+                    self.assertEqual(partial_report.narrative, report.narrative)
+                    self.assertEqual(partial_report.topics, report.topics)
             self.assertTrue(report.narrative["quotes"])
             self.assertIn(
                 report.narrative["quotes"][0]["text"],

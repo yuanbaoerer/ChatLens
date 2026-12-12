@@ -734,6 +734,24 @@ class MediaDuplicateTests(unittest.TestCase):
         self.assertEqual(repeaters[0]["media_repeats"], 1)
         self.assertEqual(repeaters[0]["sample_evidence_ids"], ["msg-2"])
 
+    def test_flat_fills_with_different_luminance_are_not_near_duplicates(self):
+        self.add_media("black.png", picture=Image.new("RGB", (32, 32), (0, 0, 0)))
+        self.add_media("white.png", picture=Image.new("RGB", (32, 32), (255, 255, 255)))
+        self.add_media("off-white.png", picture=Image.new("RGB", (32, 32), (245, 245, 245)))
+
+        result = self.analyze(media_root=self.media_root)
+
+        self.assertEqual(
+            {
+                tuple(sorted((item["left_evidence_id"], item["right_evidence_id"])))
+                for item in result.output["candidates"]
+            },
+            {("msg-2", "msg-3")},
+        )
+        self.assertEqual(result.output["candidates"][0]["relation"], "near_duplicate")
+        self.assertEqual(result.output["coverage"]["near_excluded"]["flat_luma"], 2)
+        self.assertTrue(all(item["reason"] == "flat_luma" for item in result.output["rejected"]))
+
     def test_exif_orientation_jpeg_and_tiff_match_unrotated_image(self):
         picture = Image.new("RGB", (96, 64), "white")
         draw = ImageDraw.Draw(picture)

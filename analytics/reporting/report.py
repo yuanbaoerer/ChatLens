@@ -1102,7 +1102,7 @@ class ReportComposer:
                         if "objective_roast" in disabled or summary_stage is None
                         else None
                     ),
-                    partial_diagnostics=("messages_truncated:", "chunks_truncated", "style_skipped"),
+                    partial_diagnostics=("messages_truncated:", "chunks_truncated", "style_skipped", "partial_chunk_failures:"),
                 )
             ),
             "topics": (
@@ -1112,7 +1112,7 @@ class ReportComposer:
                     "topics",
                     topic_stage,
                     disabled_reason="not_enabled" if "topics" in disabled or topic_stage is None else None,
-                    partial_diagnostics=("messages_truncated:", "chunks_truncated", "topics_truncated:"),
+                    partial_diagnostics=("messages_truncated:", "chunks_truncated", "topics_truncated:", "partial_chunk_failures:"),
                 )
             ),
         }
