@@ -808,3 +808,97 @@ class AnalyticsBridgeTests(unittest.TestCase):
             release.set()
             in_flight.join(timeout=5)
         self.assertIn("value", preview_result)
+
+    def test_bridge_wires_opt_in_embedding_provider(self):
+        seen_posts: list[tuple[dict[str, str], dict]] = []
+
+        class _EmbHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = json.dumps({
+                        "data": [{"id": "nomic-embed-text", "type": "embedding", "api": {"embeddings": {}}}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                seen_posts.append((headers, payload))
+                texts = list(payload.get("input") or [])
+                data = [
+                    {"index": idx, "embedding": [1.0, float(idx + 1)]}
+                    for idx in range(len(texts))
+                ]
+                body = json.dumps({"data": data}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _EmbHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        status = self.bridge.dispatch(
+            "chatlens_providers_set",
+            {
+                "embedding": {
+                    "enabled": True,
+                    "profile": "ollama-local",
+                    "endpoint": f"{base}/v1",
+                    "model": "nomic-embed-text",
+                    "extra_headers": {"X-Trace": "bridge-emb"},
+                },
+            },
+        )
+        self.assertIn("embedding", status["available_ai_stages"])
+        self.assertEqual(status["embedding"]["endpoint"], f"{base}/v1/embeddings")
+
+        models = self.bridge.dispatch("chatlens_providers_models", {"kind": "embedding"})
+        self.assertEqual(models["models"], ["nomic-embed-text"])
+
+        probe = self.bridge.dispatch("chatlens_providers_test", {"kind": "embedding"})
+        self.assertTrue(probe["ok"])
+        self.assertEqual(seen_posts[-1][0].get("x-trace"), "bridge-emb")
+        self.assertEqual(seen_posts[-1][1]["input"], ["ping"])
+        seen_posts.clear()
+
+        # Default run without ai_stages=["embedding"] stays offline.
+        _, offline_run = self.start_run()
+        self.assertEqual(self.wait_for_run(offline_run)["status"], "succeeded")
+        self.assertEqual(seen_posts, [])
+
+        # Opt-in embedding run calls the configured endpoint with extra_headers.
+        preview = self.bridge.dispatch(
+            "chatlens_preview",
+            {
+                "group_id": GROUP,
+                "options": {"ai_stages": ["embedding"]},
+            },
+        )
+        self.assertTrue(preview["consent"]["network_required"])
+        self.assertIn("ollama-local:nomic-embed-text", preview["consent"]["providers"])
+        run_id = self.bridge.dispatch(
+            "chatlens_start",
+            {
+                "preview_id": preview["preview_id"],
+                "options": {"consent": True, "ai_stages": ["embedding"]},
+            },
+        )["run_id"]
+        self.assertEqual(self.wait_for_run(run_id)["status"], "succeeded")
+        self.assertTrue(seen_posts)
+        self.assertEqual(seen_posts[-1][0].get("x-trace"), "bridge-emb")

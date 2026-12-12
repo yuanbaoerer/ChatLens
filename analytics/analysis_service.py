@@ -22,6 +22,7 @@ from analytics.analyzer import (
     AnalysisResult,
     Analyzer,
     AnalyzerRegistry,
+    AnalyzerRegistryError,
     Cancellation,
     ProgressReporter,
 )
@@ -273,6 +274,7 @@ class AnalysisService:
         context: AnalysisContext | None = None,
         *,
         extra_analyzers: Iterable[Analyzer] = (),
+        override_analyzers: Iterable[Analyzer] = (),
     ) -> str:
         """Persist a queued run and enqueue it; returns the new run ID."""
         if not isinstance(snapshot, Snapshot):
@@ -280,8 +282,51 @@ class AnalysisService:
         if context is not None and not isinstance(context, AnalysisContext):
             raise TypeError("context must be an AnalysisContext or None")
         extras = tuple(extra_analyzers)
-        if extras:
-            plan = AnalyzerRegistry(tuple(self.registry.analyzers) + extras).plan()
+        overrides = tuple(override_analyzers)
+        if extras or overrides:
+            base_analyzers = list(self.registry.analyzers)
+            if overrides:
+                base_ids = {analyzer.analyzer_id for analyzer in base_analyzers}
+                extra_ids = {getattr(analyzer, "analyzer_id", None) for analyzer in extras}
+                override_map: dict[str, Analyzer] = {}
+                for analyzer in overrides:
+                    if not isinstance(analyzer, Analyzer):
+                        raise TypeError("override_analyzers entries must be Analyzer instances")
+                    analyzer_id = getattr(analyzer, "analyzer_id", None)
+                    if (
+                        not isinstance(analyzer_id, str)
+                        or not analyzer_id
+                        or analyzer_id != analyzer_id.strip()
+                    ):
+                        raise AnalyzerRegistryError(
+                            "invalid_analyzer_id",
+                            "analyzer_id must be a non-empty string without surrounding whitespace",
+                            analyzer_ids=(str(analyzer_id or ""),),
+                        )
+                    if analyzer_id not in base_ids:
+                        raise AnalyzerRegistryError(
+                            "unknown_override_analyzer",
+                            f"override analyzer_id is not registered: {analyzer_id}",
+                            analyzer_ids=(analyzer_id,),
+                        )
+                    if analyzer_id in override_map:
+                        raise AnalyzerRegistryError(
+                            "duplicate_analyzer_id",
+                            f"duplicate override analyzer_id: {analyzer_id}",
+                            analyzer_ids=(analyzer_id,),
+                        )
+                    if analyzer_id in extra_ids:
+                        raise AnalyzerRegistryError(
+                            "duplicate_analyzer_id",
+                            f"override analyzer_id conflicts with extra_analyzers: {analyzer_id}",
+                            analyzer_ids=(analyzer_id,),
+                        )
+                    override_map[analyzer_id] = analyzer
+                base_analyzers = [
+                    override_map.get(analyzer.analyzer_id, analyzer)
+                    for analyzer in base_analyzers
+                ]
+            plan = AnalyzerRegistry(tuple(base_analyzers) + extras).plan()
         else:
             plan = self.registry.plan()
         now = self._now()

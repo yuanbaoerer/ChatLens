@@ -33,7 +33,7 @@ jobs:
         run: npm ci --prefix frontend
 
       - name: Run Windows acceptance
-        run: python scripts/windows_acceptance.py --output windows-acceptance.json
+        run: python scripts/windows_acceptance.py --require-complete --output windows-acceptance.json
 
       - name: Windows test diagnostics
         if: failure()

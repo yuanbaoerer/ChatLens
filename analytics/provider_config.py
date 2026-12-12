@@ -53,6 +53,14 @@ from analytics.providers.generation import (
     _validate_endpoint,
     create_generation_provider,
 )
+from analytics.providers.embedding import (
+    EMBEDDING_PROVIDER_PROFILES,
+    EmbeddingConfigurationError,
+    EmbeddingError,
+    EmbeddingHTTPError,
+    OpenAICompatibleEmbeddingProvider,
+    create_embedding_provider,
+)
 
 _PROVIDERS_FILE = "providers.json"
 _DPAPI_ENTROPY = b"ChatLens provider credential v1"
@@ -62,6 +70,17 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _DEFAULT_GENERATION_MODEL = "gpt-4o-mini"
 _MAX_MODELS_RESPONSE_BYTES = 1_000_000
 _MAX_MODELS_COUNT = 200
+_EXTRA_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_FORBIDDEN_EXTRA_HEADERS = frozenset({
+    "authorization",
+    "host",
+    "content-length",
+    "content-type",
+    "x-api-key",
+    "x-opencode-session",
+})
+_MAX_EXTRA_HEADERS = 8
+_MAX_EXTRA_HEADER_VALUE_CHARS = 256
 _GENERATION_BUDGET_BOUNDS: dict[str, tuple[int, int, int]] = {
     "max_calls": (40, 1, 500),
     "max_input_tokens": (240_000, 1000, 2_000_000),
@@ -73,7 +92,11 @@ _DECISION_BUDGET_BOUNDS: dict[str, tuple[int, int, int]] = {
 
 
 def _budget_bounds(kind: str) -> dict[str, tuple[int, int, int]]:
-    return _GENERATION_BUDGET_BOUNDS if kind == "generation" else _DECISION_BUDGET_BOUNDS
+    if kind == "generation":
+        return _GENERATION_BUDGET_BOUNDS
+    if kind == "decision":
+        return _DECISION_BUDGET_BOUNDS
+    return {}
 
 
 def _bounded_int_or_default(value: Any, default: int, minimum: int, maximum: int) -> int:
@@ -121,6 +144,16 @@ _DECISION_PROFILE_MODELS: dict[str, tuple[str, ...]] = {
     "opencode-zen": ("jev-1.14", "jev-1.13", "jev-1.13-free", "gemini-decision-1", "gpt-6-luna-decision"),
     "opencode-console": ("jev-1.14", "jev-1.13", "jev-1.13-free", "gemini-decision-1", "gpt-6-luna-decision"),
     "custom": ("jev-latest", "jev-1.14"),
+}
+_EMBEDDING_PROFILE_MODELS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "openai-compatible": (
+        "text-embedding-3-small",
+        ("text-embedding-3-small", "text-embedding-3-large", "BAAI/bge-m3"),
+    ),
+    "ollama-local": (
+        "nomic-embed-text",
+        ("nomic-embed-text", "bge-m3", "mxbai-embed-large"),
+    ),
 }
 
 SecretProtector = Callable[[bytes, bool], bytes]
@@ -186,6 +219,8 @@ def _default_generation_config() -> dict[str, Any]:
         "model": _DEFAULT_GENERATION_MODEL,
         "api_key_env": DEFAULT_GENERATION_API_KEY_ENV,
         "timeout_seconds": 60.0,
+        "json_mode": True,
+        "extra_headers": {},
         "max_calls": _GENERATION_BUDGET_BOUNDS["max_calls"][0],
         "max_input_tokens": _GENERATION_BUDGET_BOUNDS["max_input_tokens"][0],
         "max_output_tokens": _GENERATION_BUDGET_BOUNDS["max_output_tokens"][0],
@@ -202,8 +237,23 @@ def _default_decision_config() -> dict[str, Any]:
         "model": DEFAULT_JEV_MODEL,
         "api_key_env": DEFAULT_JEV_API_KEY_ENV,
         "timeout_seconds": 30.0,
+        "extra_headers": {},
         "max_calls": _DECISION_BUDGET_BOUNDS["max_calls"][0],
         "session_id": None,
+        "protected_api_key": None,
+    }
+
+
+def _default_embedding_config() -> dict[str, Any]:
+    preset = EMBEDDING_PROVIDER_PROFILES["openai-compatible"]
+    return {
+        "enabled": False,
+        "profile": "openai-compatible",
+        "endpoint": preset["endpoint"],
+        "model": preset["model"],
+        "api_key_env": preset["api_key_env"],
+        "timeout_seconds": 30.0,
+        "extra_headers": {},
         "protected_api_key": None,
     }
 
@@ -254,6 +304,28 @@ def _decision_presets() -> list[dict[str, Any]]:
             "requires_endpoint": preset["endpoint"] is None,
         }
         for key, preset in JEV_PROVIDER_PROFILES.items()
+    ]
+
+
+def _embedding_presets() -> list[dict[str, Any]]:
+    labels = {
+        "openai-compatible": "OpenAI 兼容接口",
+        "ollama-local": "本地 Ollama",
+    }
+    return [
+        {
+            "id": key,
+            "label": labels.get(key, key),
+            "endpoint": preset["endpoint"],
+            "default_model": preset["model"],
+            "suggested_models": list(
+                (_EMBEDDING_PROFILE_MODELS.get(key) or (preset["model"], ()))[1]
+            ),
+            "api_key_env": preset["api_key_env"],
+            "requires_endpoint": preset.get("endpoint") is None,
+            "requires_api_key": bool(preset.get("requires_api_key", True)),
+        }
+        for key, preset in EMBEDDING_PROVIDER_PROFILES.items()
     ]
 
 
@@ -322,6 +394,67 @@ def _normalize_decision_endpoint(profile: str, endpoint: str | None) -> str | No
     return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
 
 
+
+def _normalize_embedding_endpoint(profile: str, endpoint: str | None) -> str | None:
+    if endpoint is None or not isinstance(endpoint, str):
+        return None
+    cleaned = endpoint.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned
+    path = parsed.path.rstrip("/")
+    new_path: str | None = None
+    if path.endswith("/inference/go"):
+        new_path = f"{path}/openai/v1/embeddings"
+    elif path.endswith(("/openai/v1", "/zen/go/v1", "/zen/v1", "/v1")):
+        new_path = f"{path}/embeddings"
+    elif not path and profile == "ollama-local":
+        new_path = "/v1/embeddings"
+    if new_path is None:
+        return cleaned
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
+
+
+def _normalize_extra_headers_map(value: Any) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ProviderSettingsError("extra_headers must be a mapping")
+    if len(value) > _MAX_EXTRA_HEADERS:
+        raise ProviderSettingsError(f"extra_headers may contain at most {_MAX_EXTRA_HEADERS} entries")
+    cleaned: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for raw_key, raw_val in value.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ProviderSettingsError("extra_headers keys must be non-empty strings")
+        if not isinstance(raw_val, str):
+            raise ProviderSettingsError("extra_headers values must be strings")
+        key = raw_key.strip()
+        if not _EXTRA_HEADER_NAME_RE.match(key):
+            raise ProviderSettingsError(
+                "extra_headers header names must be 1-64 alphanumeric or '-' characters"
+            )
+        lower = key.lower()
+        if lower in _FORBIDDEN_EXTRA_HEADERS:
+            raise ProviderSettingsError(f"extra_headers cannot override reserved header: {lower}")
+        if lower in seen_lower:
+            raise ProviderSettingsError(f"extra_headers contains duplicate header: {lower}")
+        if _CONTROL_CHAR_RE.search(raw_val):
+            raise ProviderSettingsError("extra_headers values must not contain control characters")
+        val = raw_val.strip()
+        if not val or len(val) > _MAX_EXTRA_HEADER_VALUE_CHARS:
+            raise ProviderSettingsError(
+                f"extra_headers values must be 1-{_MAX_EXTRA_HEADER_VALUE_CHARS} characters"
+            )
+        seen_lower.add(lower)
+        cleaned[key] = val
+    return cleaned
+
 def _models_urls(endpoint: str) -> tuple[str, ...]:
     parsed = urlsplit(endpoint.strip())
     path = parsed.path.rstrip("/")
@@ -331,6 +464,8 @@ def _models_urls(endpoint: str) -> tuple[str, ...]:
         base = path[:-len("/responses")]
     elif path.endswith("/systemone"):
         base = path[:-len("/systemone")]
+    elif path.endswith("/embeddings"):
+        base = path[:-len("/embeddings")]
     else:
         base = path
     prefixes = [base]
@@ -357,12 +492,16 @@ def _is_compatible_model_item(kind: str, item: Any) -> bool:
     if isinstance(api, Mapping) and api:
         if kind == "generation":
             return "chat-completions" in api
+        if kind == "embedding":
+            return "embeddings" in api
         return "systemone" in api
     item_type = item.get("type")
     if isinstance(item_type, str) and item_type.strip():
         normalized_type = item_type.strip().lower()
         if kind == "generation":
             return normalized_type in ("chat", "text", "completion")
+        if kind == "embedding":
+            return normalized_type in ("embedding", "embeddings")
         return normalized_type == "decision"
     return True
 
@@ -424,6 +563,7 @@ class ProviderSettingsStore:
         self._default_opencode_session = f"ses_chatlens_{uuid.uuid4().hex[:16]}"
         self._generation = _default_generation_config()
         self._decision = _default_decision_config()
+        self._embedding = _default_embedding_config()
         self._loaded = False
 
     @property
@@ -450,10 +590,19 @@ class ProviderSettingsStore:
             self._generation = self._sanitize_loaded_section("generation", raw["generation"])
         if isinstance(raw.get("decision"), Mapping):
             self._decision = self._sanitize_loaded_section("decision", raw["decision"])
+        if isinstance(raw.get("embedding"), Mapping):
+            self._embedding = self._sanitize_loaded_section("embedding", raw["embedding"])
 
     def _sanitize_loaded_section(self, kind: str, data: Mapping[str, Any]) -> dict[str, Any]:
-        defaults = _default_generation_config() if kind == "generation" else _default_decision_config()
-        profiles = GENERATION_PROVIDER_PROFILES if kind == "generation" else JEV_PROVIDER_PROFILES
+        if kind == "generation":
+            defaults = _default_generation_config()
+            profiles: Mapping[str, Mapping[str, Any]] = GENERATION_PROVIDER_PROFILES
+        elif kind == "decision":
+            defaults = _default_decision_config()
+            profiles = JEV_PROVIDER_PROFILES
+        else:
+            defaults = _default_embedding_config()
+            profiles = EMBEDDING_PROVIDER_PROFILES
         profile = str(data.get("profile") or defaults["profile"]).strip().lower().replace("_", "-")
         if profile not in profiles:
             profile = defaults["profile"]
@@ -465,39 +614,52 @@ class ProviderSettingsStore:
             endpoint = endpoint.strip()
             if kind == "generation":
                 endpoint = _normalize_generation_endpoint(profile, endpoint)
-            else:
+            elif kind == "decision":
                 endpoint = _normalize_decision_endpoint(profile, endpoint)
+            else:
+                endpoint = _normalize_embedding_endpoint(profile, endpoint)
         else:
             endpoint = preset["endpoint"]
-        default_model = (
-            _generation_default_model(profile)
-            if kind == "generation"
-            else (preset.get("model") or DEFAULT_JEV_MODEL)
-        )
+        if kind == "generation":
+            default_model = _generation_default_model(profile)
+        elif kind == "decision":
+            default_model = preset.get("model") or DEFAULT_JEV_MODEL
+        else:
+            default_model = preset.get("model") or "text-embedding-3-small"
         model = str(data.get("model") or "").strip() or default_model
         api_key_env = str(data.get("api_key_env") or "").strip()
         if not _ENV_NAME_RE.match(api_key_env):
             api_key_env = preset["api_key_env"]
+        max_timeout = 180.0 if kind == "generation" else 120.0
         timeout = data.get("timeout_seconds", defaults["timeout_seconds"])
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 5.0 <= float(timeout) <= 180.0:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 5.0 <= float(timeout) <= max_timeout:
             timeout = defaults["timeout_seconds"]
         try:
-            session_id = _normalize_session_id(data.get("session_id"))
+            extra_headers = _normalize_extra_headers_map(data.get("extra_headers"))
         except ProviderSettingsError:
-            session_id = None
+            extra_headers = {}
         protected = data.get("protected_api_key")
         if not isinstance(protected, str) or not protected.strip():
             protected = None
-        sanitized = {
+        sanitized: dict[str, Any] = {
             "enabled": bool(data.get("enabled") is True),
             "profile": profile,
             "endpoint": endpoint,
             "model": model,
             "api_key_env": api_key_env,
             "timeout_seconds": float(timeout),
-            "session_id": session_id,
+            "extra_headers": extra_headers,
             "protected_api_key": protected,
         }
+        if kind == "generation":
+            raw_json_mode = data.get("json_mode", True)
+            sanitized["json_mode"] = raw_json_mode if isinstance(raw_json_mode, bool) else True
+        if kind in ("generation", "decision"):
+            try:
+                session_id = _normalize_session_id(data.get("session_id"))
+            except ProviderSettingsError:
+                session_id = None
+            sanitized["session_id"] = session_id
         for key, (default_val, minimum, maximum) in _budget_bounds(kind).items():
             sanitized[key] = _bounded_int_or_default(data.get(key), default_val, minimum, maximum)
         return sanitized
@@ -510,6 +672,7 @@ class ProviderSettingsStore:
             "version": 1,
             "generation": dict(self._generation),
             "decision": dict(self._decision),
+            "embedding": dict(self._embedding),
         }
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
@@ -553,7 +716,8 @@ class ProviderSettingsStore:
         api_key_env = cfg["api_key_env"]
         timeout = cfg["timeout_seconds"]
         enabled = bool(cfg.get("enabled"))
-        session_id = self._effective_session_id(cfg)
+        extra_headers = cfg.get("extra_headers") or None
+        session_id = self._effective_session_id(cfg) if kind in ("generation", "decision") else None
         try:
             if kind == "generation":
                 provider = create_generation_provider(
@@ -564,11 +728,26 @@ class ProviderSettingsStore:
                     api_key_env=api_key_env,
                     timeout=timeout,
                     enabled=enabled,
+                    json_mode=bool(cfg.get("json_mode", True)),
+                    extra_headers=extra_headers,
                     session_id=session_id,
                     max_retries=2,
                 )
                 return provider.endpoint_host
-            provider = create_jev_provider(
+            if kind == "embedding":
+                emb_provider = create_embedding_provider(
+                    profile,
+                    model=model,
+                    endpoint=endpoint,
+                    api_key=api_key,
+                    api_key_env=api_key_env,
+                    timeout=timeout,
+                    enabled=enabled,
+                    extra_headers=extra_headers,
+                    max_retries=2,
+                )
+                return emb_provider.endpoint_host
+            dec_provider = create_jev_provider(
                 profile,
                 model=model,
                 endpoint=endpoint,
@@ -576,11 +755,16 @@ class ProviderSettingsStore:
                 api_key_env=api_key_env,
                 timeout=timeout,
                 enabled=enabled,
+                extra_headers=extra_headers,
                 session_id=session_id,
                 max_retries=2,
             )
-            return provider.endpoint_host
-        except (GenerationConfigurationError, DecisionConfigurationError) as error:
+            return dec_provider.endpoint_host
+        except (
+            GenerationConfigurationError,
+            DecisionConfigurationError,
+            EmbeddingConfigurationError,
+        ) as error:
             raise ProviderSettingsError(str(error)) from error
 
     def _merge_section(
@@ -599,16 +783,25 @@ class ProviderSettingsStore:
             "model",
             "api_key_env",
             "timeout_seconds",
-            "session_id",
+            "extra_headers",
             "api_key",
             "clear_api_key",
             *budget_bounds.keys(),
         }
+        if kind in ("generation", "decision"):
+            allowed_keys.add("session_id")
+        if kind == "generation":
+            allowed_keys.add("json_mode")
         unknown = set(patch) - allowed_keys
         if unknown:
             raise ProviderSettingsError(f"unknown {kind} provider fields")
 
-        profiles = GENERATION_PROVIDER_PROFILES if kind == "generation" else JEV_PROVIDER_PROFILES
+        if kind == "generation":
+            profiles: Mapping[str, Mapping[str, Any]] = GENERATION_PROVIDER_PROFILES
+        elif kind == "decision":
+            profiles = JEV_PROVIDER_PROFILES
+        else:
+            profiles = EMBEDDING_PROVIDER_PROFILES
         old_profile = current["profile"]
         profile = patch.get("profile", old_profile)
         if not isinstance(profile, str) or not profile.strip():
@@ -641,13 +834,15 @@ class ProviderSettingsStore:
             endpoint = _normalize_generation_endpoint(profile, endpoint)
         elif kind == "decision" and isinstance(endpoint, str):
             endpoint = _normalize_decision_endpoint(profile, endpoint)
+        elif kind == "embedding" and isinstance(endpoint, str):
+            endpoint = _normalize_embedding_endpoint(profile, endpoint)
 
-        old_default_model = (
-            _generation_default_model(old_profile) if kind == "generation" else old_preset.get("model")
-        )
-        new_default_model = (
-            _generation_default_model(profile) if kind == "generation" else new_preset.get("model")
-        )
+        if kind == "generation":
+            old_default_model = _generation_default_model(old_profile)
+            new_default_model = _generation_default_model(profile)
+        else:
+            old_default_model = old_preset.get("model")
+            new_default_model = new_preset.get("model")
         if "model" in patch:
             raw_model = patch["model"]
             if not isinstance(raw_model, str) or not raw_model.strip():
@@ -684,11 +879,24 @@ class ProviderSettingsStore:
             budget_values[key] = raw_budget
 
 
-        if "session_id" in patch:
-            session_id = _normalize_session_id(patch["session_id"])
+        if "extra_headers" in patch:
+            extra_headers = _normalize_extra_headers_map(patch["extra_headers"])
         else:
-            session_id = _normalize_session_id(current.get("session_id"))
+            extra_headers = _normalize_extra_headers_map(current.get("extra_headers"))
 
+        json_mode: bool | None = None
+        if kind == "generation":
+            raw_json_mode = patch.get("json_mode", current.get("json_mode", True))
+            if not isinstance(raw_json_mode, bool):
+                raise ProviderSettingsError("json_mode must be a boolean")
+            json_mode = raw_json_mode
+
+        session_id: str | None = None
+        if kind in ("generation", "decision"):
+            if "session_id" in patch:
+                session_id = _normalize_session_id(patch["session_id"])
+            else:
+                session_id = _normalize_session_id(current.get("session_id"))
         clear_key = patch.get("clear_api_key", False)
         if not isinstance(clear_key, bool):
             raise ProviderSettingsError("clear_api_key must be a boolean")
@@ -713,17 +921,21 @@ class ProviderSettingsStore:
                 else:
                     protected = None
 
-        next_cfg = {
+        next_cfg: dict[str, Any] = {
             "enabled": enabled,
             "profile": profile,
             "endpoint": endpoint,
             "model": model,
             "api_key_env": api_key_env,
             "timeout_seconds": float(timeout),
+            "extra_headers": extra_headers,
             **budget_values,
-            "session_id": session_id,
             "protected_api_key": protected,
         }
+        if json_mode is not None:
+            next_cfg["json_mode"] = json_mode
+        if kind in ("generation", "decision"):
+            next_cfg["session_id"] = session_id
 
         validation_key = new_api_key
         if validation_key is None and not clear_key:
@@ -738,11 +950,16 @@ class ProviderSettingsStore:
         kind: str,
         draft: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str | None]:
-        if kind not in ("generation", "decision"):
-            raise ProviderSettingsError("kind must be 'generation' or 'decision'")
+        if kind not in ("generation", "decision", "embedding"):
+            raise ProviderSettingsError("kind must be 'generation', 'decision', or 'embedding'")
         with self._lock:
             self._ensure_loaded()
-            current = dict(self._generation if kind == "generation" else self._decision)
+            if kind == "generation":
+                current = dict(self._generation)
+            elif kind == "decision":
+                current = dict(self._decision)
+            else:
+                current = dict(self._embedding)
             if draft is not None:
                 if not isinstance(draft, Mapping):
                     raise ProviderSettingsError("config must be a mapping")
@@ -767,18 +984,20 @@ class ProviderSettingsStore:
             return merged, resolved_key
 
     def update(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate and update generation and/or decision provider configuration."""
+        """Validate and update generation, decision, and/or embedding provider configuration."""
         if not isinstance(payload, Mapping):
             raise ProviderSettingsError("payload must be a mapping")
-        unknown = set(payload) - {"generation", "decision"}
+        unknown = set(payload) - {"generation", "decision", "embedding"}
         if unknown:
             raise ProviderSettingsError("unknown provider settings sections")
         with self._lock:
             self._ensure_loaded()
             next_gen = dict(self._generation)
             next_dec = dict(self._decision)
+            next_emb = dict(self._embedding)
             gen_key_update: tuple[str | None, bool] = (None, False)
             dec_key_update: tuple[str | None, bool] = (None, False)
+            emb_key_update: tuple[str | None, bool] = (None, False)
 
             if "generation" in payload and payload["generation"] is not None:
                 if not isinstance(payload["generation"], Mapping):
@@ -792,12 +1011,20 @@ class ProviderSettingsStore:
                 next_dec, new_key, clear_key = self._merge_section("decision", self._decision, payload["decision"])
                 dec_key_update = (new_key, clear_key)
 
+            if "embedding" in payload and payload["embedding"] is not None:
+                if not isinstance(payload["embedding"], Mapping):
+                    raise ProviderSettingsError("embedding settings must be a mapping")
+                next_emb, new_key, clear_key = self._merge_section("embedding", self._embedding, payload["embedding"])
+                emb_key_update = (new_key, clear_key)
+
             self._generation = next_gen
             self._decision = next_dec
+            self._embedding = next_emb
 
             for kind, (new_key, clear_key) in (
                 ("generation", gen_key_update),
                 ("decision", dec_key_update),
+                ("embedding", emb_key_update),
             ):
                 if clear_key:
                     self._session_keys.pop(kind, None)
@@ -822,13 +1049,17 @@ class ProviderSettingsStore:
             raise ProviderSettingsError(f"endpoint is required for profile: {cfg.get('profile')}")
         normalized_ep, host = _validate_endpoint(endpoint, ProviderSettingsError, label=kind)
 
-        headers: dict[str, str] = {
-            "Accept": "application/json",
-            "User-Agent": "ChatLens/1.0",
-        }
+        headers: dict[str, str] = {}
+        extra_headers = cfg.get("extra_headers")
+        if isinstance(extra_headers, Mapping):
+            for h_key, h_val in extra_headers.items():
+                if isinstance(h_key, str) and isinstance(h_val, str):
+                    headers[h_key] = h_val
+        headers["Accept"] = "application/json"
+        headers["User-Agent"] = "ChatLens/1.0"
         if resolved_key:
             headers["Authorization"] = f"Bearer {resolved_key}"
-        session_id = self._effective_session_id(cfg)
+        session_id = self._effective_session_id(cfg) if kind in ("generation", "decision") else None
         if session_id is not None:
             headers["x-opencode-session"] = session_id
 
@@ -941,7 +1172,8 @@ class ProviderSettingsStore:
         if require_key and not resolved_key:
             raise ProviderSettingsError("请先填写 API Key 或配置环境变量，再测试连接")
 
-        session_id = self._effective_session_id(cfg)
+        session_id = self._effective_session_id(cfg) if kind in ("generation", "decision") else None
+        extra_headers = cfg.get("extra_headers") or None
         timeout = min(float(cfg.get("timeout_seconds", 60.0)), 20.0)
         started = time.monotonic()
 
@@ -955,6 +1187,8 @@ class ProviderSettingsStore:
                     api_key_env=str(cfg["api_key_env"]),
                     timeout=timeout,
                     enabled=True,
+                    json_mode=bool(cfg.get("json_mode", True)),
+                    extra_headers=extra_headers,
                     session_id=session_id,
                     max_retries=0,
                 )
@@ -986,6 +1220,34 @@ class ProviderSettingsStore:
                 "used_session_header": session_id is not None,
             }
 
+        if kind == "embedding":
+            try:
+                emb_provider = create_embedding_provider(
+                    profile,
+                    model=str(cfg["model"]),
+                    endpoint=normalized_ep,
+                    api_key=resolved_key,
+                    api_key_env=str(cfg["api_key_env"]),
+                    timeout=timeout,
+                    enabled=True,
+                    extra_headers=extra_headers,
+                    max_retries=0,
+                )
+                batch = emb_provider.embed(["ping"])
+            except EmbeddingHTTPError as error:
+                raise ProviderSettingsError(_http_error_hint(kind, profile, error.status_code)) from error
+            except EmbeddingError as error:
+                raise ProviderSettingsError(str(error)) from error
+            latency_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+            return {
+                "ok": True,
+                "kind": kind,
+                "endpoint_host": host,
+                "model_id": batch.model_id,
+                "latency_ms": latency_ms,
+                "used_session_header": False,
+            }
+
         try:
             jev = create_jev_provider(
                 profile,
@@ -995,6 +1257,7 @@ class ProviderSettingsStore:
                 api_key_env=str(cfg["api_key_env"]),
                 timeout=timeout,
                 enabled=True,
+                extra_headers=extra_headers,
                 session_id=session_id,
                 max_retries=0,
             )
@@ -1022,6 +1285,14 @@ class ProviderSettingsStore:
             "used_session_header": session_id is not None,
         }
 
+    def test_connection(
+        self,
+        kind: str,
+        draft: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Alias for ``test_provider``."""
+        return self.test_provider(kind, draft)
+
     def _section_status(self, kind: str, cfg: Mapping[str, Any]) -> dict[str, Any]:
         resolved_key, key_source, key_error = self._resolve_key(kind, cfg)
         endpoint = cfg.get("endpoint")
@@ -1041,11 +1312,36 @@ class ProviderSettingsStore:
         env_val = self._env.get(env_name) if env_name else None
         has_env = isinstance(env_val, str) and bool(env_val.strip())
 
-        if kind == "generation":
+        profile = str(cfg.get("profile") or "")
+        if kind in ("generation", "embedding"):
             has_auth = bool(resolved_key) or _is_local_http(endpoint)
+            if isinstance(endpoint, str) and endpoint.strip():
+                requires_api_key = not _is_local_http(endpoint)
+            elif kind == "embedding":
+                preset = EMBEDDING_PROVIDER_PROFILES.get(profile) or {}
+                requires_api_key = bool(preset.get("requires_api_key", True))
+            else:
+                requires_api_key = True
         else:
             has_auth = bool(resolved_key)
+            requires_api_key = True
         ready = bool(cfg.get("enabled") and endpoint_host and has_auth and config_error is None)
+
+        if kind == "generation":
+            default_model = _generation_default_model(profile)
+            suggested_models = list(
+                (_GENERATION_PROFILE_MODELS.get(profile) or (_DEFAULT_GENERATION_MODEL, ()))[1]
+            )
+        elif kind == "decision":
+            preset = JEV_PROVIDER_PROFILES.get(profile) or {}
+            default_model = str(preset.get("model") or DEFAULT_JEV_MODEL)
+            suggested_models = list(_DECISION_PROFILE_MODELS.get(profile, (default_model,)))
+        else:
+            preset = EMBEDDING_PROVIDER_PROFILES.get(profile) or {}
+            default_model = str(preset.get("model") or "text-embedding-3-small")
+            suggested_models = list(
+                (_EMBEDDING_PROFILE_MODELS.get(profile) or (default_model, ()))[1]
+            )
 
         status_payload: dict[str, Any] = {
             "enabled": bool(cfg.get("enabled")),
@@ -1054,15 +1350,24 @@ class ProviderSettingsStore:
             "endpoint_host": endpoint_host,
             "model": cfg.get("model"),
             "api_key_env": env_name,
-            "timeout_seconds": float(cfg.get("timeout_seconds", 60.0)),
-            "session_id": cfg.get("session_id"),
+            "timeout_seconds": float(cfg.get("timeout_seconds", 60.0 if kind == "generation" else 30.0)),
+            "extra_headers": dict(cfg.get("extra_headers") or {}),
             "has_saved_key": has_saved,
             "has_session_key": has_session,
             "has_env_key": has_env,
             "key_source": key_source,
+            "key_persistence": self.persistence_mode,
             "ready": ready,
+            "requires_api_key": requires_api_key,
+            "issues": [config_error] if config_error else [],
+            "default_model": default_model,
+            "suggested_models": suggested_models,
             "error": config_error,
         }
+        if kind in ("generation", "decision"):
+            status_payload["session_id"] = cfg.get("session_id")
+        if kind == "generation":
+            status_payload["json_mode"] = bool(cfg.get("json_mode", True))
         for key, (default_val, minimum, maximum) in _budget_bounds(kind).items():
             status_payload[key] = _bounded_int_or_default(cfg.get(key), default_val, minimum, maximum)
         return status_payload
@@ -1073,19 +1378,24 @@ class ProviderSettingsStore:
             self._ensure_loaded()
             gen_status = self._section_status("generation", self._generation)
             dec_status = self._section_status("decision", self._decision)
+            emb_status = self._section_status("embedding", self._embedding)
             available: list[str] = []
             if dec_status["ready"]:
                 available.append("jev")
             if gen_status["ready"]:
                 available.extend(("objective_roast", "topics"))
+            if emb_status["ready"]:
+                available.append("embedding")
             return {
                 "persistence_mode": self.persistence_mode,
                 "generation": gen_status,
                 "decision": dec_status,
+                "embedding": emb_status,
                 "available_ai_stages": available,
                 "presets": {
                     "generation": _generation_presets(),
                     "decision": _decision_presets(),
+                    "embedding": _embedding_presets(),
                 },
             }
 
@@ -1113,6 +1423,7 @@ class ProviderSettingsStore:
                     api_key_env=self._decision["api_key_env"],
                     timeout=self._decision["timeout_seconds"],
                     enabled=True,
+                    extra_headers=self._decision.get("extra_headers") or None,
                     session_id=self._effective_session_id(self._decision),
                     max_retries=2,
                     budget=decision_budget,
@@ -1143,8 +1454,30 @@ class ProviderSettingsStore:
                     api_key_env=self._generation["api_key_env"],
                     timeout=self._generation["timeout_seconds"],
                     enabled=True,
+                    json_mode=bool(self._generation.get("json_mode", True)),
+                    extra_headers=self._generation.get("extra_headers") or None,
                     session_id=self._effective_session_id(self._generation),
                     max_retries=2,
                     budget=generation_budget,
                 )
             return decision_provider, generation_provider
+
+    def build_embedding_provider(self) -> OpenAICompatibleEmbeddingProvider | None:
+        """Instantiate an enabled and ready OpenAICompatibleEmbeddingProvider."""
+        with self._lock:
+            self._ensure_loaded()
+            emb_status = self._section_status("embedding", self._embedding)
+            if not emb_status["ready"]:
+                return None
+            emb_key, _src, _err = self._resolve_key("embedding", self._embedding)
+            return create_embedding_provider(
+                self._embedding["profile"],
+                endpoint=self._embedding["endpoint"],
+                model=self._embedding["model"],
+                api_key=emb_key,
+                api_key_env=self._embedding["api_key_env"],
+                timeout=self._embedding["timeout_seconds"],
+                enabled=True,
+                extra_headers=self._embedding.get("extra_headers") or None,
+                max_retries=2,
+            )

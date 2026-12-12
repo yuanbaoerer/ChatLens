@@ -15,6 +15,7 @@ from analytics.provider_config import (
     ProviderSettingsStore,
     _models_urls,
     _normalize_decision_endpoint,
+    _normalize_embedding_endpoint,
 )
 
 
@@ -583,6 +584,232 @@ class ProviderSettingsStoreTests(unittest.TestCase):
         ):
             with self.subTest(bad_patch=bad_patch), self.assertRaises(ProviderSettingsError):
                 store.update(bad_patch)
+
+    def test_json_mode_and_extra_headers_validation_and_forwarding(self):
+        seen_headers: list[tuple[str, str, dict[str, str], dict | None]] = []
+
+        class _HeaderGateway(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                seen_headers.append(("GET", self.path, headers, None))
+                body = json.dumps({"data": [{"id": "local-model"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                seen_headers.append(("POST", self.path, headers, payload))
+                body = json.dumps({
+                    "id": "chatcmpl-hdr",
+                    "model": "local-model",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"ok": true}'},
+                    }],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderGateway)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        store = ProviderSettingsStore(self.workspace, env={})
+        initial = store.public_status()
+        self.assertTrue(initial["generation"]["json_mode"])
+        self.assertEqual(initial["generation"]["extra_headers"], {})
+        self.assertEqual(initial["decision"]["extra_headers"], {})
+
+        status = store.update({
+            "generation": {
+                "enabled": True,
+                "profile": "openai-compatible",
+                "endpoint": f"{base}/v1/chat/completions",
+                "model": "local-model",
+                "json_mode": False,
+                "extra_headers": {"X-Custom-Client": "chatlens-test"},
+            },
+            "decision": {
+                "extra_headers": {"X-Dec-Header": "dec-1"},
+            },
+        })
+        self.assertFalse(status["generation"]["json_mode"])
+        self.assertEqual(status["generation"]["extra_headers"], {"X-Custom-Client": "chatlens-test"})
+        self.assertEqual(status["decision"]["extra_headers"], {"X-Dec-Header": "dec-1"})
+
+        _dec, gen = store.build_providers()
+        self.assertIsNotNone(gen)
+        self.assertFalse(gen._json_mode)
+        self.assertIn(("X-Custom-Client", "chatlens-test"), gen._extra_headers)
+
+        store.fetch_models("generation")
+        self.assertEqual(seen_headers[-1][2].get("x-custom-client"), "chatlens-test")
+        probe = store.test_provider("generation")
+        self.assertTrue(probe["ok"])
+        self.assertEqual(seen_headers[-1][2].get("x-custom-client"), "chatlens-test")
+        self.assertNotIn("response_format", seen_headers[-1][3])
+
+        for bad_headers in (
+            "not-a-mapping",
+            {f"X-H-{i}": "val" for i in range(9)},
+            {"Bad Header!": "val"},
+            {"Authorization": "Bearer override"},
+            {"host": "evil.example"},
+            {"Content-Length": "123"},
+            {"content-type": "text/plain"},
+            {"X-API-Key": "secret"},
+            {"X-OpenCode-Session": "ses_override"},
+            {"X-Dup": "a", "x-dup": "b"},
+            {"X-Ctrl": "bad\nval"},
+            {"X-Empty": "   "},
+            {"X-Long": "a" * 257},
+        ):
+            with self.subTest(bad_headers=bad_headers), self.assertRaises(ProviderSettingsError):
+                store.update({"generation": {"extra_headers": bad_headers}})
+        with self.assertRaises(ProviderSettingsError):
+            store.update({"generation": {"json_mode": "yes"}})
+
+    def test_embedding_section_persistence_presets_probes_and_builder(self):
+        self.assertEqual(
+            _normalize_embedding_endpoint("openai-compatible", "https://api.example.com/v1"),
+            "https://api.example.com/v1/embeddings",
+        )
+        self.assertEqual(
+            _normalize_embedding_endpoint("ollama-local", "http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/v1/embeddings",
+        )
+
+        seen_posts: list[tuple[str, dict[str, str], dict]] = []
+
+        class _EmbGateway(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = json.dumps({
+                        "data": [
+                            {"id": "text-embedding-3-small", "type": "embedding", "api": {"embeddings": {}}},
+                            {"id": "gpt-4o-mini", "type": "chat", "api": {"chat-completions": {}}},
+                        ],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                seen_posts.append((self.path, headers, payload))
+                if self.path == "/v1/embeddings":
+                    body = json.dumps({
+                        "data": [{"index": 0, "embedding": [3.0, 4.0]}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _EmbGateway)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=2), server.server_close()))
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        # Legacy providers.json without embedding loads with disabled defaults.
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        (self.workspace / "providers.json").write_text(
+            json.dumps({"version": 1, "generation": {"enabled": False}, "decision": {"enabled": False}}),
+            encoding="utf-8",
+        )
+        store = ProviderSettingsStore(self.workspace, secret_protector=_fake_protector, env={})
+        initial = store.public_status()
+        self.assertFalse(initial["embedding"]["enabled"])
+        self.assertEqual(initial["embedding"]["profile"], "openai-compatible")
+        self.assertEqual(initial["embedding"]["endpoint"], "https://api.openai.com/v1/embeddings")
+        self.assertEqual(initial["embedding"]["model"], "text-embedding-3-small")
+        self.assertEqual(initial["embedding"]["extra_headers"], {})
+        self.assertIsNone(store.build_embedding_provider())
+        presets = {item["id"]: item for item in initial["presets"]["embedding"]}
+        self.assertTrue(presets["openai-compatible"]["requires_api_key"])
+        self.assertFalse(presets["ollama-local"]["requires_api_key"])
+        self.assertEqual(presets["ollama-local"]["endpoint"], "http://127.0.0.1:11434/v1/embeddings")
+
+        # Switching to ollama-local with local HTTP is ready without API key.
+        updated = store.update({
+            "embedding": {
+                "enabled": True,
+                "profile": "ollama-local",
+                "endpoint": f"{base}/v1",
+                "extra_headers": {"X-Emb": "v1"},
+            },
+        })
+        self.assertTrue(updated["embedding"]["ready"])
+        self.assertFalse(updated["embedding"]["requires_api_key"])
+        self.assertEqual(updated["embedding"]["endpoint"], f"{base}/v1/embeddings")
+        self.assertEqual(updated["embedding"]["model"], "nomic-embed-text")
+        self.assertIn("embedding", updated["available_ai_stages"])
+
+        models_res = store.fetch_models("embedding")
+        self.assertEqual(models_res["models"], ["text-embedding-3-small"])
+        probe = store.test_provider("embedding")
+        self.assertTrue(probe["ok"])
+        self.assertEqual(probe["kind"], "embedding")
+        self.assertEqual(seen_posts[-1][0], "/v1/embeddings")
+        self.assertEqual(seen_posts[-1][1].get("x-emb"), "v1")
+        self.assertEqual(seen_posts[-1][2]["input"], ["ping"])
+
+        # build_providers() stays a 2-tuple; build_embedding_provider() returns the configured provider.
+        pair = store.build_providers()
+        self.assertEqual(len(pair), 2)
+        emb = store.build_embedding_provider()
+        self.assertIsNotNone(emb)
+        self.assertTrue(emb.enabled)
+        self.assertEqual(emb.model_id, "nomic-embed-text")
+
+        # Remote openai-compatible embedding persists encrypted key via DPAPI.
+        secret = "sk-emb-secret-123"
+        remote = store.update({
+            "embedding": {
+                "enabled": True,
+                "profile": "openai-compatible",
+                "endpoint": "https://api.openai.com/v1",
+                "api_key": secret,
+            },
+        })
+        self.assertTrue(remote["embedding"]["ready"])
+        self.assertTrue(remote["embedding"]["has_saved_key"])
+        self.assertNotIn(secret, (self.workspace / "providers.json").read_text(encoding="utf-8"))
+        reopened = ProviderSettingsStore(self.workspace, secret_protector=_fake_protector, env={})
+        self.assertTrue(reopened.public_status()["embedding"]["ready"])
+        reopened_emb = reopened.build_embedding_provider()
+        self.assertIsNotNone(reopened_emb)
+        self.assertEqual(reopened_emb._api_key_value(), secret)
 
 
 if __name__ == "__main__":

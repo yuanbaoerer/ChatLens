@@ -386,6 +386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--include-installer", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args(argv)
     steps = build_steps(
         skip_tests=args.skip_tests,
@@ -453,8 +454,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         setups = list((ROOT / "release").glob("*Setup-x64.exe")) if (ROOT / "release").is_dir() else []
         report.checks["installer_output"] = bool(setups)
     _write_report(Path(args.output), report)
-    print(json.dumps({"ok": report.ok, "complete": report.complete, "report": args.output}, ensure_ascii=False))
-    return 0 if report.ok else 1
+    summary: dict[str, Any] = {
+        "ok": report.ok,
+        "complete": report.complete,
+        "report": args.output,
+    }
+    if args.require_complete:
+        summary["require_complete"] = True
+    print(json.dumps(summary, ensure_ascii=False))
+    passed = report.ok and (report.complete if args.require_complete else True)
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

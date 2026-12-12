@@ -79,6 +79,12 @@ export const aiStageOptions=[
   {id:'jev',label:'Jev 语义判重与事件演进',desc:'识别同义复述、同事件进展与前后矛盾'},
   {id:'objective_roast',label:'LLM 客观总结与多风格打趣',desc:'生成客观概要并解锁 4 种群友打趣风'},
   {id:'topics',label:'LLM 热门话题归纳',desc:'按时段提炼群内主要讨论议题'},
+  {
+    id:'embedding',
+    label:'语义向量检索（Embedding）',
+    desc:'使用已配置的向量模型替代本地哈希召回（发送前脱敏）',
+    hint:'使用已配置的向量模型替代本地哈希召回（发送前脱敏）',
+  },
 ] as const
 
 export const fallbackBanterStyles:ChatlensBanterStyle[]=[

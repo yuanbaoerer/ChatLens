@@ -25,6 +25,7 @@ from analytics.analyzer import (
     AnalysisContext,
     AnalysisResult,
     AnalyzerRegistry,
+    AnalyzerRegistryError,
     ArtifactRef,
 )
 from tests.analytics.analysis_fakes import GROUP, SyntheticAnalyzer, make_message, make_snapshot
@@ -599,6 +600,51 @@ class AnalysisServiceTests(unittest.TestCase):
         self.assertFalse(orphan_dir.exists())
         self.assertTrue(keep_file.is_file())
         self.assertIsNotNone(reopened.get(second_run))
+
+    def test_submit_override_analyzers_replaces_target_and_validates(self):
+        base_calls: list[str] = []
+        override_calls: list[str] = []
+        service = self.service([
+            SyntheticAnalyzer("alpha", calls=base_calls),
+            SyntheticAnalyzer("beta", prerequisites=("alpha",), calls=base_calls),
+            SyntheticAnalyzer("gamma", calls=base_calls),
+        ])
+        replacement = SyntheticAnalyzer(
+            "alpha",
+            version="2",
+            calls=override_calls,
+            runner=lambda _ctx, _snap: AnalysisResult(
+                output={"analyzer": "alpha-override"},
+                evidence_ids=("message-1",),
+            ),
+        )
+        run_id = service.submit(self.snapshot, override_analyzers=(replacement,))
+        record = service.wait(run_id, timeout=5)
+        self.assertEqual(record.status, RunStatus.succeeded)
+        self.assertEqual(override_calls, ["alpha"])
+        self.assertEqual(base_calls, ["beta", "gamma"])
+        by_id = {stage.analyzer_id: stage for stage in record.stages}
+        self.assertEqual(by_id["alpha"].version, "2")
+        self.assertEqual(by_id["alpha"].output["analyzer"], "alpha-override")
+
+        with self.assertRaises(AnalyzerRegistryError):
+            service.submit(self.snapshot, override_analyzers=(SyntheticAnalyzer("unknown"),))
+
+        with self.assertRaises(AnalyzerRegistryError):
+            service.submit(
+                self.snapshot,
+                override_analyzers=(SyntheticAnalyzer("alpha"), SyntheticAnalyzer("alpha")),
+            )
+
+        with self.assertRaises(AnalyzerRegistryError):
+            service.submit(
+                self.snapshot,
+                extra_analyzers=(SyntheticAnalyzer("alpha"),),
+                override_analyzers=(SyntheticAnalyzer("alpha"),),
+            )
+
+        with self.assertRaises(AnalyzerRegistryError):
+            service.submit(self.snapshot, extra_analyzers=(SyntheticAnalyzer("alpha"),))
 
 
 if __name__ == "__main__":

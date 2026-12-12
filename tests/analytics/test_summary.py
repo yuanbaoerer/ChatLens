@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
 
+from analytics.analyzer import AnalysisCancelled, Cancellation, ProgressReporter
 from analytics.models import ForwardChild, LinkMeta, Message, QuoteRef
 from analytics.privacy import redact_text
 from analytics.prompts import (
@@ -16,6 +17,10 @@ from analytics.prompts import (
 )
 from analytics.prompts import summary as prompt_summary
 from analytics.providers.generation import (
+    GenerationBudgetExceeded,
+    GenerationConfigurationError,
+    GenerationError,
+    GenerationNetworkError,
     GenerationProvider,
     GenerationRequest,
     MockGenerationProvider,
@@ -1146,6 +1151,117 @@ class SummaryTests(unittest.TestCase):
             target_sender="u_rank_12_aaa",
         )
         self.assertEqual(entry["target_sender"], "u_rank_12_aaa")
+
+    def test_compose_reports_monotonic_chunk_reduce_and_style_progress(self):
+        self.add_text("First message for chunk one.")
+        self.add_text("Second message for chunk two.")
+        snapshot = self.snapshot()
+        facts = build_facts(snapshot)
+        fact_id = next(fact["id"] for fact in facts if fact["label"] == "total_messages")
+        provider = MockGenerationProvider([
+            {"summary": "First chunk.", "evidence_ids": ["msg-1"]},
+            {"summary": "Second chunk.", "evidence_ids": ["msg-2"]},
+            {
+                "objective": "The group contains 2 messages.",
+                "topics": [{"label": "Two chunks", "evidence_ids": ["msg-1", "msg-2"]}],
+                "claims": [{
+                    "text": "There are 2 messages.",
+                    "evidence_ids": ["msg-2"],
+                    "fact_ids": [fact_id],
+                }],
+            },
+            {"roast": "2 messages across two chunks."},
+        ])
+        events: list[tuple[float, str | None]] = []
+        reporter = ProgressReporter(lambda p, m: events.append((p, m)))
+        SummaryComposer(
+            provider,
+            SummaryConfig(max_chunks=4, max_messages_per_chunk=1, overlap_messages=0),
+        ).compose(snapshot, progress=reporter)
+
+        self.assertEqual([p for p, _ in events], sorted(p for p, _ in events))
+        self.assertIn((0.20 + 0.55 * 0.5, "summarizing chunk 1/2"), events)
+        self.assertIn((0.20 + 0.55 * 1.0, "summarizing chunk 2/2"), events)
+        self.assertIn((0.80, "reducing summary facts"), events)
+        self.assertIn((0.90, "rendering roast style"), events)
+
+    def test_partial_chunk_failure_degrades_honestly_with_surviving_chunks(self):
+        self.add_text("First message fails.")
+        self.add_text("Second message survives.")
+        snapshot = self.snapshot()
+        facts = build_facts(snapshot)
+        fact_id = next(fact["id"] for fact in facts if fact["label"] == "total_messages")
+        calls = [0]
+
+        def responder(request):
+            calls[0] += 1
+            stage = request.metadata.get("stage")
+            if stage == "chunk" and calls[0] == 1:
+                raise GenerationNetworkError("transient timeout")
+            if stage == "chunk":
+                return {"summary": "Surviving chunk.", "evidence_ids": ["msg-2"]}
+            if stage == "facts":
+                return {
+                    "objective": "The group contains 2 messages.",
+                    "topics": [{"label": "Surviving topic", "evidence_ids": ["msg-2"]}],
+                    "claims": [{
+                        "text": "There are 2 messages.",
+                        "evidence_ids": ["msg-2"],
+                        "fact_ids": [fact_id],
+                    }],
+                }
+            return {"roast": "2 messages and the surviving chunk held."}
+
+        provider = MockGenerationProvider(responder=responder)
+        result = SummaryComposer(
+            provider,
+            SummaryConfig(max_chunks=4, max_messages_per_chunk=1, overlap_messages=0),
+        ).compose(snapshot)
+
+        self.assertEqual(result.coverage["chunks_failed"], 1)
+        self.assertEqual(len(result.chunk_summaries), 1)
+        self.assertEqual(result.evidence_ids, ("msg-2",))
+        self.assertIn("chunk_failed:1:GenerationNetworkError", result.diagnostics)
+        self.assertIn("partial_chunk_failures:1/2", result.diagnostics)
+
+    def test_all_chunks_fail_and_non_transient_errors_propagate(self):
+        self.add_text("First message.")
+        self.add_text("Second message.")
+        snapshot = self.snapshot()
+
+        all_fail = MockGenerationProvider(
+            responder=lambda _req: (_ for _ in ()).throw(GenerationNetworkError("down"))
+        )
+        with self.assertRaises(GenerationNetworkError):
+            SummaryComposer(
+                all_fail,
+                SummaryConfig(max_chunks=4, max_messages_per_chunk=1, overlap_messages=0),
+            ).compose(snapshot)
+
+        for err in (
+            GenerationConfigurationError("bad config"),
+            GenerationBudgetExceeded("budget exceeded"),
+        ):
+            with self.subTest(err=type(err).__name__):
+                provider = MockGenerationProvider(
+                    responder=lambda _req, e=err: (_ for _ in ()).throw(e)
+                )
+                with self.assertRaises(type(err)):
+                    SummaryComposer(
+                        provider,
+                        SummaryConfig(max_chunks=4, max_messages_per_chunk=1, overlap_messages=0),
+                    ).compose(snapshot)
+                self.assertEqual(provider.calls, 1)
+
+        cancellation = Cancellation()
+        cancel_provider = MockGenerationProvider(
+            responder=lambda _req: (cancellation.cancel(), {"summary": "x", "evidence_ids": ["msg-1"]})[1]
+        )
+        with self.assertRaises(AnalysisCancelled):
+            SummaryComposer(
+                cancel_provider,
+                SummaryConfig(max_chunks=4, max_messages_per_chunk=1, overlap_messages=0),
+            ).compose(snapshot, cancellation=cancellation)
 
 
 if __name__ == "__main__":

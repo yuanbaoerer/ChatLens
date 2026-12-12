@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-
+from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "windows_acceptance.py"
 SPEC = importlib.util.spec_from_file_location("windows_acceptance_cl15", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
@@ -140,6 +140,93 @@ class WindowsAcceptanceTests(unittest.TestCase):
             code = ACCEPTANCE.main(["--output", "unused.json"])
         self.assertEqual(code, 2)
         self.assertIn("Windows", output.getvalue())
+
+    def test_require_complete_flag_gates_exit_code_and_summary(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fake_repo = root / "repo"
+        dist_dir = fake_repo / "dist" / "Moect"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        for exe in ("Moect.exe", "MoectUpdater.exe", "program-files.json"):
+            (dist_dir / exe).write_text("ok", encoding="utf-8")
+        pkg_step = ACCEPTANCE.Step(name="package-build", command=("echo",), required=True)
+        req_step = ACCEPTANCE.Step(name="req", command=("echo",), required=True)
+        opt_step = ACCEPTANCE.Step(name="opt", command=("echo",), required=False)
+        pkg_pass = ACCEPTANCE.StepResult(
+            name="package-build",
+            status="pass",
+            exit_code=0,
+            duration_seconds=0.1,
+            command="echo",
+            required=True,
+        )
+        skip_result = ACCEPTANCE.StepResult(
+            name="req",
+            status="skip",
+            exit_code=None,
+            duration_seconds=0.0,
+            command="echo",
+            required=True,
+        )
+        pass_result = ACCEPTANCE.StepResult(
+            name="req",
+            status="pass",
+            exit_code=0,
+            duration_seconds=0.1,
+            command="echo",
+            required=True,
+        )
+        opt_pass = ACCEPTANCE.StepResult(
+            name="opt",
+            status="pass",
+            exit_code=0,
+            duration_seconds=0.1,
+            command="echo",
+            required=False,
+        )
+        with (
+            mock.patch.object(ACCEPTANCE, "ROOT", fake_repo),
+            mock.patch.object(ACCEPTANCE, "os", SimpleNamespace(name="nt", environ=os.environ)),
+            mock.patch.object(ACCEPTANCE, "build_steps", return_value=(pkg_step, req_step, opt_step)),
+            mock.patch.object(ACCEPTANCE, "required_license_files", return_value={"license": True}),
+            mock.patch.object(ACCEPTANCE, "release_identity", return_value={"fork_app_id": True}),
+            mock.patch.object(ACCEPTANCE, "_installer_available", return_value=False),
+        ):
+            report_default = root / "default.json"
+            with mock.patch.object(ACCEPTANCE, "run_step", side_effect=[pkg_pass, skip_result, opt_pass]):
+                out_default = io.StringIO()
+                with contextlib.redirect_stdout(out_default):
+                    code_default = ACCEPTANCE.main(["--output", str(report_default)])
+            self.assertEqual(code_default, 0)
+            summary_default = json.loads(out_default.getvalue())
+            self.assertTrue(summary_default["ok"])
+            self.assertFalse(summary_default["complete"])
+            self.assertNotIn("require_complete", summary_default)
+
+            report_strict_fail = root / "strict-fail.json"
+            with mock.patch.object(ACCEPTANCE, "run_step", side_effect=[pkg_pass, skip_result, opt_pass]):
+                out_strict_fail = io.StringIO()
+                with contextlib.redirect_stdout(out_strict_fail):
+                    code_strict_fail = ACCEPTANCE.main(["--require-complete", "--output", str(report_strict_fail)])
+            self.assertEqual(code_strict_fail, 1)
+            summary_strict_fail = json.loads(out_strict_fail.getvalue())
+            self.assertTrue(summary_strict_fail["ok"])
+            self.assertFalse(summary_strict_fail["complete"])
+            self.assertTrue(summary_strict_fail["require_complete"])
+
+            report_strict_pass = root / "strict-pass.json"
+            with mock.patch.object(ACCEPTANCE, "run_step", side_effect=[pkg_pass, pass_result, opt_pass]):
+                out_strict_pass = io.StringIO()
+                with contextlib.redirect_stdout(out_strict_pass):
+                    code_strict_pass = ACCEPTANCE.main(["--require-complete", "--output", str(report_strict_pass)])
+            self.assertEqual(code_strict_pass, 0)
+            summary_strict_pass = json.loads(out_strict_pass.getvalue())
+            self.assertTrue(summary_strict_pass["ok"])
+            self.assertTrue(summary_strict_pass["complete"])
+            self.assertTrue(summary_strict_pass["require_complete"])
+
+    def test_workflow_passes_require_complete_flag(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "windows-acceptance.yml").read_text(encoding="utf-8")
+        self.assertIn("python scripts/windows_acceptance.py --require-complete --output windows-acceptance.json", workflow)
 
 
 if __name__ == "__main__":

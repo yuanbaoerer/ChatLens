@@ -1,12 +1,18 @@
 """Typed local/remote provider contracts for ChatLens analytics."""
 from analytics.providers.embedding import (
+    EMBEDDING_PROVIDER_PROFILES,
     EmbeddingBatch,
     EmbeddingConfigurationError,
     EmbeddingError,
+    EmbeddingHTTPError,
     EmbeddingInputError,
+    EmbeddingNetworkError,
     EmbeddingProvider,
+    EmbeddingResponseError,
     HashingEmbeddingProvider,
+    OpenAICompatibleEmbeddingProvider,
     cosine_similarity,
+    create_embedding_provider,
 )
 from analytics.providers.generation import (
     GENERATION_PROVIDER_PROFILES,
@@ -69,8 +75,8 @@ from analytics.providers.decision import (
 from analytics.providers.schema import SchemaValidationError, validate_json_schema
 
 __all__ = [
+    "EMBEDDING_PROVIDER_PROFILES",
     "GENERATION_PROVIDER_PROFILES",
-    "JEV_PROVIDER_PROFILES",
     "OPENCODE_API_KEY_ENV",
     "OPENCODE_DEFAULT_JEV_MODEL",
     "OPENCODE_GO_GENERATION_ENDPOINT",
@@ -102,9 +108,11 @@ __all__ = [
     "EmbeddingBatch",
     "EmbeddingConfigurationError",
     "EmbeddingError",
+    "EmbeddingHTTPError",
     "EmbeddingInputError",
+    "EmbeddingNetworkError",
     "EmbeddingProvider",
-    "GenerationBudget",
+    "EmbeddingResponseError",
     "GenerationBudgetExceeded",
     "GenerationConfigurationError",
     "GenerationError",
@@ -121,14 +129,15 @@ __all__ = [
     "HashingEmbeddingProvider",
     "MockDecisionProvider",
     "MockGenerationProvider",
+    "OpenAICompatibleEmbeddingProvider",
     "OpenAICompatibleGenerationProvider",
     "ProviderDisabled",
     "SchemaValidationError",
     "TokenUsage",
     "TypeSafeJevProvider",
     "cosine_similarity",
+    "create_embedding_provider",
     "create_generation_provider",
-    "create_jev_provider",
     "estimate_tokens",
     "evaluate_decision",
     "validate_json_schema",

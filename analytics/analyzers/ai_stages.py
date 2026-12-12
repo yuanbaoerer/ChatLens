@@ -130,12 +130,13 @@ class SummaryAnalyzer(Analyzer):
             if terms:
                 effective_config = replace(effective_config, redact_terms=terms)
         composer = SummaryComposer(self.provider, config=effective_config)
-        progress(0.3, "composing objective and roast summary")
+        progress(0.20, "composing objective and roast summary")
         result = composer.compose(
             snapshot,
             analyzer_outputs=context.stage_outputs,
             include_style=self.include_style,
             cancellation=cancellation,
+            progress=progress,
         )
         progress(0.95, "finalizing summary")
         return AnalysisResult(
@@ -180,11 +181,12 @@ class TopicAnalyzer(Analyzer):
             if terms:
                 effective_config = replace(effective_config, redact_terms=terms)
         composer = TopicComposer(self.provider, config=effective_config)
-        progress(0.3, "labeling conversation topics")
+        progress(0.20, "labeling conversation topics")
         result = composer.compose(
             snapshot,
             analyzer_outputs=context.stage_outputs,
             cancellation=cancellation,
+            progress=progress,
         )
         progress(0.95, "finalizing topics")
         return AnalysisResult(

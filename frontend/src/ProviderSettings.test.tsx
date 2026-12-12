@@ -205,4 +205,203 @@ describe('ProviderSettings',()=>{
       expect(enableSwitch.disabled).toBe(false)
     })
   })
+
+  it('toggles json_mode, edits budget fields and extra_headers, rejects forbidden headers, and submits exact payload', async ()=>{
+    const initial=makeStatus({
+      generation:{
+        ...makeStatus().generation,
+        json_mode:true,
+        max_calls:40,
+        max_input_tokens:240000,
+        max_output_tokens:24000,
+        extra_headers:{'X-Initial':'one'},
+      },
+      decision:{
+        ...makeStatus().decision,
+        max_calls:200,
+        extra_headers:{},
+      },
+    })
+    mockCall.mockImplementation(async (action:string)=>{
+      if(action==='chatlens_providers_status')return initial
+      if(action==='chatlens_providers_set')return initial
+      return {}
+    })
+
+    render(<ProviderSettings/>)
+    const genCard=(await screen.findByText('LLM 总结与多风格打趣')).closest('div.rounded-2xl') as HTMLElement
+    const decCard=screen.getByText('Jev 语义判重引擎').closest('div.rounded-2xl') as HTMLElement
+
+    // Toggle json_mode off
+    const jsonModeSwitch=within(genCard).getByRole('switch',{name:'启用 JSON Mode'})
+    expect(jsonModeSwitch.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(jsonModeSwitch)
+    expect(jsonModeSwitch.getAttribute('aria-checked')).toBe('false')
+
+    // Expand generation advanced settings
+    fireEvent.click(within(genCard).getByRole('button',{name:/高级设置（预算与自定义请求头）/}))
+    fireEvent.change(within(genCard).getByLabelText(/单次最大调用数/),{target:{value:'25'}})
+    fireEvent.change(within(genCard).getByLabelText(/单次最大输入 Token/),{target:{value:'120000'}})
+    fireEvent.change(within(genCard).getByLabelText(/单次最大输出 Token/),{target:{value:'8192'}})
+
+    // Add forbidden header Authorization -> client warning & blocks save
+    fireEvent.click(within(genCard).getByRole('button',{name:'添加请求头'}))
+    fireEvent.change(within(genCard).getByLabelText('请求头名称 2'),{target:{value:'Authorization'}})
+    fireEvent.change(within(genCard).getByLabelText('请求头值 2'),{target:{value:'Bearer secret'}})
+    expect(within(genCard).getByRole('alert').textContent).toContain('禁止覆盖受保护请求头')
+
+    fireEvent.click(screen.getByRole('button',{name:'保存模型配置'}))
+    expect(mockCall).not.toHaveBeenCalledWith('chatlens_providers_set',expect.anything())
+
+    // Replace forbidden header with valid one, add an empty row that gets stripped, delete initial row
+    fireEvent.change(within(genCard).getByLabelText('请求头名称 2'),{target:{value:'X-Tenant-Id'}})
+    fireEvent.change(within(genCard).getByLabelText('请求头值 2'),{target:{value:'team-a'}})
+    fireEvent.click(within(genCard).getByRole('button',{name:'添加请求头'}))
+    fireEvent.click(within(genCard).getByRole('button',{name:'删除请求头 1'}))
+
+    // Expand decision advanced settings and update max_calls
+    fireEvent.click(within(decCard).getByRole('button',{name:/高级设置（预算与自定义请求头）/}))
+    fireEvent.change(within(decCard).getByLabelText(/单次最大调用数/),{target:{value:'350'}})
+
+    fireEvent.click(screen.getByRole('button',{name:'保存模型配置'}))
+
+    await waitFor(()=>{
+      expect(mockCall).toHaveBeenCalledWith('chatlens_providers_set',{
+        generation:expect.objectContaining({
+          json_mode:false,
+          max_calls:25,
+          max_input_tokens:120000,
+          max_output_tokens:8192,
+          extra_headers:{'X-Tenant-Id':'team-a'},
+        }),
+        decision:expect.objectContaining({
+          max_calls:350,
+          extra_headers:{},
+        }),
+      })
+    })
+  })
+
+  it('validates generation budget bounds client-side before saving', async ()=>{
+    mockCall.mockResolvedValueOnce(makeStatus())
+    render(<ProviderSettings/>)
+    const genCard=(await screen.findByText('LLM 总结与多风格打趣')).closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(genCard).getByRole('button',{name:/高级设置（预算与自定义请求头）/}))
+    fireEvent.change(within(genCard).getByLabelText(/单次最大调用数/),{target:{value:'501'}})
+
+    fireEvent.click(screen.getByRole('button',{name:'保存模型配置'}))
+    expect(mockCall).not.toHaveBeenCalledWith('chatlens_providers_set',expect.anything())
+    const alerts=screen.getAllByRole('alert')
+    expect(alerts.some(el=>el.textContent?.includes('1 到 500'))).toBe(true)
+  })
+
+  it('renders and configures optional embedding card, supports ollama-local preset, probe, and save', async ()=>{
+    const statusWithEmbedding=makeStatus({
+      available_ai_stages:['objective_roast','topics','embedding'],
+      embedding:{
+        enabled:false,
+        profile:'openai-compatible',
+        endpoint:'https://api.openai.com/v1/embeddings',
+        endpoint_host:'api.openai.com',
+        model:'text-embedding-3-small',
+        api_key_env:'OPENAI_API_KEY',
+        timeout_seconds:30,
+        has_saved_key:false,
+        has_session_key:false,
+        has_env_key:false,
+        key_source:'none',
+        ready:false,
+        requires_api_key:true,
+        error:null,
+        extra_headers:{},
+      },
+      presets:{
+        ...makeStatus().presets,
+        embedding:[
+          {
+            id:'openai-compatible',
+            label:'OpenAI 兼容向量接口',
+            endpoint:'https://api.openai.com/v1/embeddings',
+            default_model:'text-embedding-3-small',
+            suggested_models:['text-embedding-3-small'],
+            api_key_env:'OPENAI_API_KEY',
+            requires_endpoint:true,
+            requires_api_key:true,
+          },
+          {
+            id:'ollama-local',
+            label:'Ollama 本地向量',
+            endpoint:'http://127.0.0.1:11434/v1/embeddings',
+            default_model:'nomic-embed-text',
+            suggested_models:['nomic-embed-text'],
+            api_key_env:'OLLAMA_API_KEY',
+            requires_endpoint:true,
+            requires_api_key:false,
+          },
+        ],
+      },
+    })
+
+    mockCall.mockImplementation(async (action:string)=>{
+      if(action==='chatlens_providers_status')return statusWithEmbedding
+      if(action==='chatlens_providers_test'){
+        return {
+          ok:true,
+          kind:'embedding',
+          endpoint_host:'127.0.0.1',
+          model_id:'nomic-embed-text',
+          latency_ms:18,
+          used_session_header:false,
+        }
+      }
+      if(action==='chatlens_providers_set')return statusWithEmbedding
+      return {}
+    })
+
+    render(<ProviderSettings/>)
+    const embHeading=await screen.findByText('语义检索向量（Embedding，可选）')
+    const embCard=embHeading.closest('div.rounded-2xl') as HTMLElement
+
+    // Switch preset to ollama-local
+    const presetBtn=within(embCard).getByRole('button',{name:/语义检索向量（Embedding，可选）预设/})
+    fireEvent.keyDown(presetBtn,{key:'ArrowDown'})
+    const ollamaOption=await screen.findByRole('menuitem',{name:'Ollama 本地向量'})
+    fireEvent.click(ollamaOption)
+
+    expect((within(embCard).getByLabelText('模型名称') as HTMLInputElement).value).toBe('nomic-embed-text')
+    expect((within(embCard).getByLabelText(/Endpoint 地址/) as HTMLInputElement).value).toBe('http://127.0.0.1:11434/v1/embeddings')
+    expect((within(embCard).getByLabelText('环境变量名') as HTMLInputElement).value).toBe('OLLAMA_API_KEY')
+
+    // Enable embedding switch
+    fireEvent.click(within(embCard).getByRole('switch',{name:'启用语义检索向量（Embedding，可选）'}))
+
+    // Test connection with kind: 'embedding'
+    fireEvent.click(within(embCard).getByRole('button',{name:'测试连接'}))
+    await waitFor(()=>{
+      expect(mockCall).toHaveBeenCalledWith('chatlens_providers_test',{
+        kind:'embedding',
+        config:expect.objectContaining({
+          enabled:true,
+          profile:'ollama-local',
+          endpoint:'http://127.0.0.1:11434/v1/embeddings',
+          model:'nomic-embed-text',
+          api_key_env:'OLLAMA_API_KEY',
+        }),
+      })
+    })
+    expect(await within(embCard).findByRole('status')).toBeTruthy()
+
+    // Save configuration including embedding patch
+    fireEvent.click(screen.getByRole('button',{name:'保存模型配置'}))
+    await waitFor(()=>{
+      expect(mockCall).toHaveBeenCalledWith('chatlens_providers_set',expect.objectContaining({
+        embedding:expect.objectContaining({
+          enabled:true,
+          profile:'ollama-local',
+          endpoint:'http://127.0.0.1:11434/v1/embeddings',
+          model:'nomic-embed-text',
+        }),
+      }))
+    })
+  })
 })
