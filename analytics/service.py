@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import math
+import io
 import json
+import math
 import os
 import threading
 import uuid
@@ -24,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from analytics.adapters.base import ChatSourceAdapter
 from analytics.analysis_service import AnalysisService
@@ -34,7 +36,12 @@ from analytics.analyzers.ai_stages import (
     SummaryAnalyzer,
     TopicAnalyzer,
 )
-from analytics.models import GroupInfo, Snapshot, TimeRange
+from analytics.media_limits import (
+    MAX_IMAGE_TOTAL_PIXELS,
+    MAX_MEDIA_FILE_BYTES,
+    SUPPORTED_IMAGE_FORMATS,
+)
+from analytics.models import GroupInfo, MediaRef, MediaRole, MediaStatus, Snapshot, TimeRange
 from analytics.periods import (
     PeriodError,
     PeriodKind,
@@ -42,7 +49,12 @@ from analytics.periods import (
     list_periods,
     period_for,
 )
-from analytics.privacy import ensure_private_directory, ensure_private_file, redact_text
+from analytics.privacy import (
+    ensure_private_directory,
+    ensure_private_file,
+    redact_text,
+    resolve_safe_path,
+)
 from analytics.prompts import BANTER_STYLES, banter_prompt_hash
 from analytics.providers.decision import DecisionPolicy, DecisionProvider
 from analytics.providers.generation import GenerationError, GenerationProvider
@@ -60,6 +72,7 @@ from analytics.reporting.report import (
     AnalysisReport,
     EvidenceRecord,
     ReportComposer,
+    _plain_json,
     lookup_evidence,
 )
 from analytics.reporting.quotes import SourceQuote, select_source_quotes
@@ -86,6 +99,8 @@ _MAX_FOCUS_SENDERS = 50
 _DEFAULT_MEMBER_CACHE_TTL_SECONDS = 15.0
 _DEFAULT_MAX_MEMBER_CACHE_ENTRIES = 32
 _MAX_REPORT_CACHE = 4
+_MAX_PNG_PREVIEW_CACHE = 4
+_MEDIA_PREVIEW_IMAGE_KINDS = frozenset({"image", "emoji", "sticker"})
 
 
 class WorkflowError(RuntimeError):
@@ -716,7 +731,9 @@ class WorkflowService:
             tuple[str, str | None, str | None],
             tuple[datetime, tuple[dict[str, Any], ...]],
         ] = {}
+        self._group_names: dict[str, str] = {}
         self._report_cache: dict[tuple[Any, ...], AnalysisReport] = {}
+        self._png_preview_cache: dict[tuple[Any, ...], RedactionPreview] = {}
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -740,7 +757,7 @@ class WorkflowService:
                 message_count_hint=group.message_count_hint,
                 last_active_at=group.last_active_at,
             ))
-        return tuple(
+        result = tuple(
             sorted(
                 groups,
                 key=lambda item: (
@@ -751,6 +768,9 @@ class WorkflowService:
                 ),
             )
         )
+        with self._lock:
+            self._group_names = {item.group_id: item.display_name for item in result}
+        return result
 
     def _available_ai_stages(self) -> tuple[str, ...]:
         available: list[str] = []
@@ -1272,6 +1292,7 @@ class WorkflowService:
                 "selected quotes must be unique, non-placeholder text evidence"
             )
         self._write_quote_selection(run_id, quotes)
+        self._invalidate_png_preview(run_id)
         return quotes
 
     def list_group_members(
@@ -1403,6 +1424,7 @@ class WorkflowService:
             if snapshot is None:
                 raise WorkflowError("snapshot no longer matches the recorded run")
         self._write_focus_senders(run_id, cleaned)
+        self._invalidate_png_preview(run_id)
         report_dict = self.report(run_id).to_dict()
         return {
             "run_id": run_id,
@@ -1427,13 +1449,6 @@ class WorkflowService:
                     snapshot = None
                 if snapshot is None:
                     extra_limitations.append("member_focus_unavailable:snapshot_unavailable")
-        group_name: str | None = None
-        try:
-            group = next((item for item in self.list_groups() if item.group_id == record.group_id), None)
-            if group is not None:
-                group_name = group.display_name
-        except WorkflowError:
-            group_name = None
         cache_key = (
             run_id,
             record.snapshot_id,
@@ -1447,6 +1462,19 @@ class WorkflowService:
         )
         with self._lock:
             cached_report = self._report_cache.get(cache_key)
+            has_group_name = record.group_id in self._group_names
+            cached_group_name = self._group_names.get(record.group_id)
+        if cached_report is not None and has_group_name:
+            if cached_group_name != cached_report.group_name:
+                cached_report = replace(cached_report, group_name=cached_group_name)
+            return cached_report
+        group_name: str | None = None
+        try:
+            group = next((item for item in self.list_groups() if item.group_id == record.group_id), None)
+            if group is not None:
+                group_name = group.display_name
+        except WorkflowError:
+            group_name = cached_group_name if has_group_name else None
         if cached_report is not None:
             if cached_report.group_name != group_name:
                 cached_report = replace(cached_report, group_name=group_name)
@@ -1543,6 +1571,7 @@ class WorkflowService:
                 if cache.get("active_key") != entry_key:
                     cache["active_key"] = entry_key
                     self._write_banter_cache(run_id, cache)
+                    self._invalidate_png_preview(run_id)
                 return {
                     "run_id": run_id,
                     "cached": True,
@@ -1554,6 +1583,7 @@ class WorkflowService:
                 cache["entries"][entry_key] = dict(seeded)
                 cache["active_key"] = entry_key
                 self._write_banter_cache(run_id, cache)
+                self._invalidate_png_preview(run_id)
                 return {
                     "run_id": run_id,
                     "cached": True,
@@ -1653,6 +1683,7 @@ class WorkflowService:
         cache["entries"][entry_key] = entry
         cache["active_key"] = entry_key
         self._write_banter_cache(run_id, cache)
+        self._invalidate_png_preview(run_id)
         return {
             "run_id": run_id,
             "cached": False,
@@ -1683,6 +1714,171 @@ class WorkflowService:
             max_items=max_items,
         )
 
+    @staticmethod
+    def _first_readable_image_ref(
+        media_refs: Sequence[MediaRef],
+        *,
+        owner_kind: str,
+    ) -> MediaRef | None:
+        for ref in media_refs:
+            if ref.role is MediaRole.thumbnail:
+                continue
+            if ref.status is not MediaStatus.readable or not ref.relative_path:
+                continue
+            if ref.kind in _MEDIA_PREVIEW_IMAGE_KINDS or (
+                owner_kind in _MEDIA_PREVIEW_IMAGE_KINDS
+                and ref.role is MediaRole.main
+                and (ref.mime or "").lower().startswith("image/")
+            ):
+                return ref
+        return None
+
+    @classmethod
+    def _find_evidence_media_ref(
+        cls,
+        snapshot: Snapshot,
+        evidence_id: str,
+    ) -> MediaRef | None:
+        for message in snapshot.messages:
+            if message.message_id == evidence_id:
+                return cls._first_readable_image_ref(
+                    message.media_refs,
+                    owner_kind=message.kind,
+                )
+            stack = list(message.forward_children)
+            while stack:
+                child = stack.pop()
+                if child.child_id == evidence_id:
+                    return cls._first_readable_image_ref(
+                        child.media_refs,
+                        owner_kind=child.kind,
+                    )
+                if child.forward_children:
+                    stack.extend(child.forward_children)
+        return None
+
+    def _resolved_media_root(self) -> Path | None:
+        if self._media_root is not None:
+            return self._media_root
+        approved = getattr(self.source, "approved_root", None)
+        if isinstance(approved, Path) and approved.is_absolute():
+            return approved.resolve()
+        return None
+
+    def media_preview(
+        self,
+        run_id: str,
+        evidence_id: str,
+        *,
+        max_dim: int = 256,
+    ) -> dict[str, Any]:
+        if not isinstance(run_id, str) or not run_id:
+            raise WorkflowError("run_id must be a non-empty string")
+        if not isinstance(evidence_id, str) or not evidence_id:
+            raise WorkflowError("evidence_id must be a non-empty string")
+        max_dim = _bounded_int("max_dim", max_dim, 32, 1024)
+        record = self.analysis_service.get(run_id)
+        if record is None:
+            raise WorkflowRunNotFound("unknown analysis run")
+
+        def _unavailable(reason: str) -> dict[str, Any]:
+            return {
+                "run_id": run_id,
+                "evidence_id": evidence_id,
+                "available": False,
+                "data_url": None,
+                "mime": None,
+                "width": None,
+                "height": None,
+                "reason": reason,
+            }
+
+        media_root = self._resolved_media_root()
+        if media_root is None:
+            return _unavailable("media_root_unavailable")
+
+        snapshot = self._resolve_snapshot(record, rebuild=False)
+        if snapshot is None:
+            try:
+                snapshot = self._resolve_snapshot(record, rebuild=True)
+            except (WorkflowError, KeyError):
+                snapshot = None
+        if snapshot is None:
+            return _unavailable("media_unavailable")
+
+        ref = self._find_evidence_media_ref(snapshot, evidence_id)
+        if ref is None or not ref.relative_path:
+            return _unavailable("media_unavailable")
+
+        target = resolve_safe_path(media_root, ref.relative_path)
+        if target is None:
+            return _unavailable("media_unavailable")
+        try:
+            if not target.is_file() or target.stat().st_size > MAX_MEDIA_FILE_BYTES:
+                return _unavailable("media_unavailable")
+        except OSError:
+            return _unavailable("media_unavailable")
+
+        try:
+            with Image.open(target, formats=tuple(sorted(SUPPORTED_IMAGE_FORMATS))) as opened:
+                if (opened.format or "").upper() not in SUPPORTED_IMAGE_FORMATS:
+                    return _unavailable("media_unavailable")
+                width, height = opened.size
+                if width <= 0 or height <= 0 or width * height > MAX_IMAGE_TOTAL_PIXELS:
+                    return _unavailable("media_unavailable")
+                n_frames = int(getattr(opened, "n_frames", 1))
+                if n_frames > 1:
+                    opened.seek(0)
+                    opened.load()
+                    frame = opened.copy()
+                else:
+                    frame = ImageOps.exif_transpose(opened)
+                    if frame is None:
+                        frame = opened.copy()
+                target_mode = (
+                    "RGBA"
+                    if frame.mode in ("RGBA", "LA")
+                    or (frame.mode == "P" and "transparency" in frame.info)
+                    else "RGB"
+                )
+                converted = frame if frame.mode == target_mode else frame.convert(target_mode)
+                if frame is not opened and converted is not frame:
+                    frame.close()
+                if converted is opened:
+                    converted = opened.copy()
+                try:
+                    converted.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                    out_w, out_h = converted.size
+                    buf = io.BytesIO()
+                    converted.save(buf, format="PNG", optimize=True)
+                finally:
+                    if converted is not opened:
+                        converted.close()
+        except (
+            UnidentifiedImageError,
+            Image.DecompressionBombError,
+            OSError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            SyntaxError,
+            EOFError,
+            MemoryError,
+        ):
+            return _unavailable("media_unavailable")
+
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        return {
+            "run_id": run_id,
+            "evidence_id": evidence_id,
+            "available": True,
+            "data_url": f"data:image/png;base64,{encoded}",
+            "mime": "image/png",
+            "width": out_w,
+            "height": out_h,
+            "reason": None,
+        }
+
     def _effective_export_options(self, options: ExportOptions | None) -> ExportOptions:
         selected = options or ExportOptions()
         if not isinstance(selected, ExportOptions):
@@ -1691,17 +1887,86 @@ class WorkflowService:
             return replace(selected, redact_terms=self._redact_terms)
         return selected
 
+    def _invalidate_png_preview(self, run_id: str) -> None:
+        with self._lock:
+            stale = [key for key in self._png_preview_cache if key[0] == run_id]
+            for key in stale:
+                self._png_preview_cache.pop(key, None)
+
+    def _png_preview_cache_key(
+        self,
+        run_id: str,
+        report: AnalysisReport,
+        options: ExportOptions,
+    ) -> tuple[Any, ...]:
+        sections_sig = tuple(
+            (name, sec.status, sec.reason, sec.diagnostics)
+            for name, sec in sorted(report.sections.items())
+        )
+        dynamic_digest = hashlib.sha256(
+            json.dumps(
+                _plain_json({
+                    "selected_quotes": report.selected_quotes,
+                    "banter": report.banter,
+                    "member_focus": report.member_focus,
+                }),
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        report_signature = (
+            report.report_version,
+            report.snapshot_id,
+            report.run_status,
+            report.group_name,
+            sections_sig,
+            self._file_signature(self._quote_selection_path(run_id)),
+            self._file_signature(self._banter_cache_path(run_id)),
+            dynamic_digest,
+        )
+        return (run_id, report_signature, options)
+
     def preview_export(
         self,
         run_id: str,
         *,
         format: str = "html",
         options: ExportOptions | None = None,
+        render_preview: bool = False,
     ) -> RedactionPreview:
+        if not isinstance(render_preview, bool):
+            raise ValueError("render_preview must be a boolean")
         report = self.report(run_id)
         selected = self._effective_export_options(options)
-        return build_export_preview(report, format=format, options=selected, destination="local_file")
-
+        if format == "png" and render_preview:
+            cache_key = self._png_preview_cache_key(run_id, report, selected)
+            with self._lock:
+                cached = self._png_preview_cache.pop(cache_key, None)
+                if cached is not None:
+                    self._png_preview_cache[cache_key] = cached
+                    return cached
+            rendered = build_export_preview(
+                report,
+                format=format,
+                options=selected,
+                destination="local_file",
+                include_png_preview=True,
+            )
+            if report.run_status in ("succeeded", "partial", "failed", "cancelled", "interrupted"):
+                with self._lock:
+                    self._png_preview_cache.pop(cache_key, None)
+                    self._png_preview_cache[cache_key] = rendered
+                    while len(self._png_preview_cache) > _MAX_PNG_PREVIEW_CACHE:
+                        self._png_preview_cache.pop(next(iter(self._png_preview_cache)))
+            return rendered
+        return build_export_preview(
+            report,
+            format=format,
+            options=selected,
+            destination="local_file",
+            include_png_preview=render_preview,
+        )
     def export_report(
         self,
         run_id: str,
@@ -1816,6 +2081,9 @@ class WorkflowService:
             self._run_snapshots.pop(run_id, None)
             self._run_ai_requests.pop(run_id, None)
             self._report_cache.clear()
+            stale_png = [key for key in self._png_preview_cache if key[0] == run_id]
+            for key in stale_png:
+                self._png_preview_cache.pop(key, None)
         return deleted
 
     def status(self, run_id: str) -> RunView:
@@ -1840,6 +2108,8 @@ class WorkflowService:
             self._run_ai_requests.clear()
             self._member_cache.clear()
             self._report_cache.clear()
+            self._png_preview_cache.clear()
+            self._group_names.clear()
 
 
 class WorkflowActions:
@@ -1973,12 +2243,15 @@ class WorkflowActions:
         if action == "chatlens_export_preview":
             run_id = _run_id(payload)
             fmt = payload.get("format", "html")
-            export_options = _parse_export_options(payload.get("options"))
+            export_options = _extract_export_options(payload)
+            raw_render_preview = payload.get("render_preview", False)
+            render_preview = False if raw_render_preview is None else raw_render_preview
             try:
                 return self.workflow.preview_export(
                     run_id,
                     format=fmt,
                     options=export_options,
+                    render_preview=render_preview,
                 ).to_dict()
             except (TypeError, ValueError) as error:
                 raise WorkflowError(str(error)) from error
@@ -1986,13 +2259,27 @@ class WorkflowActions:
             run_id = _run_id(payload)
             fmt = payload.get("format", "html")
             save = payload.get("save", False)
-            export_options = _parse_export_options(payload.get("options"))
+            export_options = _extract_export_options(payload)
             try:
                 return self.workflow.export_report(
                     run_id,
                     format=fmt,
                     options=export_options,
                     save=save,
+                )
+            except (TypeError, ValueError) as error:
+                raise WorkflowError(str(error)) from error
+        if action == "chatlens_media_preview":
+            run_id = _run_id(payload)
+            evidence_id = payload.get("evidence_id")
+            if not isinstance(evidence_id, str) or not evidence_id:
+                raise WorkflowError("evidence_id must be a non-empty string")
+            max_dim = payload.get("max_dim", 256)
+            try:
+                return self.workflow.media_preview(
+                    run_id,
+                    evidence_id,
+                    max_dim=max_dim,
                 )
             except (TypeError, ValueError) as error:
                 raise WorkflowError(str(error)) from error
@@ -2018,7 +2305,7 @@ class WorkflowActions:
     ) -> dict[str, Any]:
         run_id = _run_id(payload)
         fmt = payload.get("format", "html")
-        export_options = _parse_export_options(payload.get("options"))
+        export_options = _extract_export_options(payload)
         try:
             return self.workflow.export_report_to(
                 run_id,
@@ -2028,6 +2315,20 @@ class WorkflowActions:
             )
         except (TypeError, ValueError) as error:
             raise WorkflowError(str(error)) from error
+
+
+def _extract_export_options(payload: Mapping[str, Any]) -> ExportOptions:
+    raw = payload.get("options")
+    if raw is None:
+        merged: dict[str, Any] = {}
+    elif isinstance(raw, Mapping):
+        merged = dict(raw)
+    else:
+        raise WorkflowError("export options must be a mapping")
+    for key in ("include_canonical_urls", "title", "redact_terms"):
+        if key not in merged and key in payload:
+            merged[key] = payload[key]
+    return _parse_export_options(merged if merged else None)
 
 
 def _parse_export_options(value: Any) -> ExportOptions:
@@ -2049,6 +2350,12 @@ def _parse_export_options(value: Any) -> ExportOptions:
     }
     if set(value) - allowed:
         raise WorkflowError("export options contain unknown keys")
+    raw_title = value.get("title")
+    if isinstance(raw_title, str) and not raw_title.strip():
+        raw_title = None
+    raw_terms = value.get("redact_terms", ())
+    if raw_terms is None:
+        raw_terms = ()
     try:
         return ExportOptions(
             redact=value.get("redact", True),
@@ -2056,15 +2363,14 @@ def _parse_export_options(value: Any) -> ExportOptions:
             include_raw_images=value.get("include_raw_images", False),
             include_canonical_urls=value.get("include_canonical_urls", False),
             include_group_identity=value.get("include_group_identity", False),
-            redact_terms=value.get("redact_terms", ()),
-            title=value.get("title"),
+            redact_terms=raw_terms,
+            title=raw_title,
             theme_mode=value.get("theme_mode", "light"),
             accent=value.get("accent", "violet"),
             banter_key=value.get("banter_key"),
         )
     except (TypeError, ValueError) as error:
         raise WorkflowError(str(error)) from error
-
 
 def _run_id(payload: Mapping[str, Any]) -> str:
     run_id = payload.get("run_id")

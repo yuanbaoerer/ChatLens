@@ -653,3 +653,158 @@ class AnalyticsBridgeTests(unittest.TestCase):
             roast_report["sections"]["objective_roast"]["error_type"],
             "GenerationBudgetExceeded",
         )
+
+    def test_stage_cache_actions_and_demo_fail_closed(self):
+        empty = self.bridge.dispatch("chatlens_cache_stats")
+        self.assertEqual(empty, {"entries": 0, "hits": 0, "total_bytes": 0})
+
+        _, first_run = self.start_run()
+        self.assertEqual(self.wait_for_run(first_run)["status"], "succeeded")
+        _, second_run = self.start_run()
+        self.assertEqual(self.wait_for_run(second_run)["status"], "succeeded")
+
+        populated = self.bridge.dispatch("chatlens_cache_stats")
+        self.assertGreaterEqual(populated["entries"], 1)
+        self.assertGreaterEqual(populated["hits"], 1)
+        self.assertGreater(populated["total_bytes"], 0)
+
+        cleared = self.bridge.dispatch("chatlens_cache_clear")
+        self.assertEqual(cleared["cleared_entries"], populated["entries"])
+        self.assertEqual(cleared["entries"], 0)
+        self.assertEqual(cleared["hits"], 0)
+        self.assertEqual(cleared["total_bytes"], 0)
+
+        demo_ws = self.root / "demo-cache-workspace"
+        demo_bridge = AnalyticsBridge(lambda: {"demo": True}, demo_ws)
+        self.addCleanup(demo_bridge.close)
+        with self.assertRaisesRegex(WorkflowError, "演示归档"):
+            demo_bridge.dispatch("chatlens_cache_stats")
+        with self.assertRaisesRegex(WorkflowError, "演示归档"):
+            demo_bridge.dispatch("chatlens_cache_clear")
+        self.assertFalse(demo_ws.exists())
+
+    def test_export_preview_and_media_preview_through_bridge(self):
+        _, run_id = self.start_run()
+        self.assertEqual(self.wait_for_run(run_id)["status"], "succeeded")
+
+        fast_png = self.bridge.dispatch(
+            "chatlens_export_preview",
+            {
+                "run_id": run_id,
+                "format": "png",
+                "options": {
+                    "include_canonical_urls": True,
+                    "title": "Bridge Title",
+                    "redact_terms": ["Example"],
+                },
+            },
+        )
+        self.assertIsNone(fast_png["preview_data_url"])
+        self.assertGreaterEqual(fast_png["estimated_bytes"], 32_000)
+        self.assertIn("canonical_urls_included", fast_png["warnings"])
+
+        full_png = self.bridge.dispatch(
+            "chatlens_export_preview",
+            {
+                "run_id": run_id,
+                "format": "png",
+                "render_preview": True,
+                "options": {"title": "Bridge Title"},
+            },
+        )
+        self.assertIsNotNone(full_png["preview_data_url"])
+        self.assertTrue(full_png["preview_data_url"].startswith("data:image/png;base64,"))
+
+        report = self.bridge.dispatch("chatlens_report", {"run_id": run_id})
+        evidence_id = report["repeaters"][0]["sample_evidence_ids"][0] if report["repeaters"] else "nonexistent"
+        media_res = self.bridge.dispatch(
+            "chatlens_media_preview",
+            {"run_id": run_id, "evidence_id": evidence_id},
+        )
+        self.assertFalse(media_res["available"])
+        self.assertIn(media_res["reason"], ("media_root_unavailable", "media_unavailable"))
+        self.assertNotIn(str(self.library["root"]), json.dumps(media_res))
+
+    def test_bridge_does_not_block_status_during_slow_preview(self):
+        started = threading.Event()
+        release = threading.Event()
+        gate_preview = False
+
+        class _BlockingSource:
+            def __init__(self, library):
+                self._lib = dict(library)
+
+            def list_groups(self):
+                with SqliteArchiveAdapter(self._lib) as adapter:
+                    return adapter.list_groups()
+
+            def build_snapshot(self, group_id, time_range=None):
+                if gate_preview:
+                    started.set()
+                    release.wait(timeout=5)
+                with SqliteArchiveAdapter(self._lib) as adapter:
+                    return adapter.build_snapshot(group_id, time_range)
+
+            def close(self):
+                pass
+
+        bridge = AnalyticsBridge(
+            lambda: self.library,
+            self.root / "workspace-nonblocking",
+            source_factory=lambda lib: _BlockingSource(lib),
+        )
+        self.addCleanup(bridge.close)
+
+        preview = bridge.dispatch("chatlens_preview", {"group_id": GROUP})
+        run_id = bridge.dispatch(
+            "chatlens_start",
+            {"preview_id": preview["preview_id"], "options": {"consent": True}},
+        )["run_id"]
+        self.assertEqual(self.wait_for_run(run_id, bridge=bridge)["status"], "succeeded")
+
+        gate_preview = True
+        preview_result: dict[str, object] = {}
+        preview_error: list[BaseException] = []
+
+        def _slow_preview() -> None:
+            try:
+                preview_result["value"] = bridge.dispatch("chatlens_preview", {"group_id": GROUP})
+            except BaseException as exc:
+                preview_error.append(exc)
+
+        worker = threading.Thread(target=_slow_preview, daemon=True)
+        worker.start()
+        self.assertTrue(started.wait(timeout=2))
+        try:
+            t_start = time.monotonic()
+            status = bridge.dispatch("chatlens_status", {"run_id": run_id})
+            elapsed = time.monotonic() - t_start
+            self.assertEqual(status["status"], "succeeded")
+            self.assertLess(elapsed, 0.5)
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        self.assertEqual(preview_error, [])
+
+        # Calling close() while a preview is in flight must not deadlock.
+        started.clear()
+        release.clear()
+        close_errors: list[BaseException] = []
+
+        def _slow_until_close() -> None:
+            try:
+                bridge.dispatch("chatlens_preview", {"group_id": GROUP})
+            except BaseException as exc:
+                close_errors.append(exc)
+
+        in_flight = threading.Thread(target=_slow_until_close, daemon=True)
+        in_flight.start()
+        self.assertTrue(started.wait(timeout=2))
+        try:
+            t_close = time.monotonic()
+            bridge.close()
+            self.assertLess(time.monotonic() - t_close, 0.5)
+        finally:
+            release.set()
+            in_flight.join(timeout=5)
+        self.assertIn("value", preview_result)

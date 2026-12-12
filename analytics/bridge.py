@@ -20,7 +20,7 @@ from typing import Any
 
 from analytics.adapters.base import ChatSourceAdapter
 from analytics.adapters.sqlite_adapter import SqliteArchiveAdapter
-from analytics.analysis_service import AnalysisService
+from analytics.analysis_service import AnalysisService, AnalysisServiceClosed
 from analytics.analyzer import AnalyzerRegistry, default_registry
 from analytics.privacy import ensure_private_file
 from analytics.provider_config import ProviderSettingsError, ProviderSettingsStore
@@ -44,6 +44,30 @@ _DEMO_UNAVAILABLE = "演示归档暂不支持群聊分析，请连接微信或�
 
 def _default_source(library: Mapping[str, Any]) -> ChatSourceAdapter:
     return SqliteArchiveAdapter(library)
+
+
+class _WorkflowSession:
+    """In-flight reference lease for a live workflow/source pair."""
+
+    def __init__(
+        self,
+        workflow: WorkflowService,
+        actions: WorkflowActions,
+        source: ChatSourceAdapter,
+    ) -> None:
+        self.workflow = workflow
+        self.actions = actions
+        self.source = source
+        self.active = 0
+        self.retired = False
+
+    def close_resources(self) -> None:
+        try:
+            self.workflow.close()
+        finally:
+            close = getattr(self.source, "close", None)
+            if callable(close):
+                close()
 
 
 class AnalyticsBridge:
@@ -95,6 +119,7 @@ class AnalyticsBridge:
         self._source: ChatSourceAdapter | None = None
         self._workflow: WorkflowService | None = None
         self._actions: WorkflowActions | None = None
+        self._session: _WorkflowSession | None = None
         self._library_key: tuple[str, str, str] | None = None
         self._closed = False
 
@@ -114,6 +139,8 @@ class AnalyticsBridge:
     ) -> dict[str, Any]:
         if not isinstance(action, str) or not action.startswith(_ACTION_PREFIX):
             raise WorkflowError("unsupported action")
+        export_dir: Path | None = None
+        export_payload: Mapping[str, Any] | None = None
         with self._lock:
             if self._closed:
                 raise WorkflowError("群聊分析已关闭")
@@ -121,17 +148,37 @@ class AnalyticsBridge:
                 return self._dispatch_retention(action, payload)
             if action.startswith("chatlens_providers_"):
                 return self._dispatch_providers(action, payload)
+            if action in ("chatlens_cache_stats", "chatlens_cache_clear"):
+                return self._dispatch_cache(action, payload)
             self._ensure_workflow()
-            actions = self._actions
-            if actions is None:
+            session = self._session
+            if session is None:
                 raise WorkflowError("群聊分析暂不可用")
             if action == "chatlens_export_save":
-                return actions.export_report_to(
-                    self._export_directory(),
-                    self._payload(payload),
-                )
-            return actions.dispatch(action, payload)
-
+                export_dir = self._export_directory()
+                export_payload = self._payload(payload)
+            session.active += 1
+        try:
+            if action == "chatlens_export_save":
+                assert export_dir is not None and export_payload is not None
+                return session.actions.export_report_to(export_dir, export_payload)
+            return session.actions.dispatch(action, payload)
+        except AnalysisServiceClosed as error:
+            raise WorkflowError("群聊分析已关闭") from error
+        finally:
+            should_close = False
+            with self._lock:
+                session.active -= 1
+                if session.retired and session.active == 0:
+                    should_close = True
+            if should_close:
+                try:
+                    session.close_resources()
+                except Exception as error:
+                    LOG.warning(
+                        "chatlens retired workflow close failed error=%s",
+                        type(error).__name__,
+                    )
     def close(self) -> None:
         """Stop accepting actions and release the analysis workspace lock."""
         with self._lock:
@@ -411,6 +458,24 @@ class AnalyticsBridge:
             return {"result": result.to_dict(), "status": self._retention_status(analysis)}
         raise WorkflowError("unsupported action")
 
+
+    def _dispatch_cache(
+        self,
+        action: str,
+        payload: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        # Demo browsing must not create or inspect the analysis workspace.
+        library = self._library_provider()
+        if isinstance(library, Mapping) and library.get("demo"):
+            raise WorkflowError(_DEMO_UNAVAILABLE)
+        if payload is not None:
+            self._payload(payload)
+        analysis = self._ensure_analysis()
+        if action == "chatlens_cache_stats":
+            return analysis.cache_stats()
+        if action == "chatlens_cache_clear":
+            return analysis.clear_cache()
+        raise WorkflowError("unsupported action")
     def _ensure_provider_store(self) -> ProviderSettingsStore:
         if self._provider_store is None:
             self._provider_store = ProviderSettingsStore(self._workspace)
@@ -488,16 +553,16 @@ class AnalyticsBridge:
         self._source = source
         self._workflow = workflow
         self._actions = WorkflowActions(workflow)
+        self._session = _WorkflowSession(workflow, self._actions, source)
         self._library_key = key
 
     def _close_workflow(self) -> None:
-        workflow, self._workflow = self._workflow, None
+        session, self._session = self._session, None
+        self._workflow = None
         self._actions = None
-        source, self._source = self._source, None
+        self._source = None
         self._library_key = None
-        if workflow is not None:
-            workflow.close()
-        if source is not None:
-            close = getattr(source, "close", None)
-            if callable(close):
-                close()
+        if session is not None:
+            session.retired = True
+            if session.active == 0:
+                session.close_resources()

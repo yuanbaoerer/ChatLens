@@ -1,6 +1,7 @@
 """Synthetic tests for CL-12 redacted HTML/JSON report export and XSS safety."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
+from unittest import mock
 
 from analytics.analysis_service import AnalysisService
 from analytics.analyzer import default_registry
@@ -522,6 +524,36 @@ class ReportExportTests(unittest.TestCase):
             out_path, _preview = write_report_export(report, Path(tmp), "report.json", format="json")
             mode = stat.S_IMODE(out_path.stat().st_mode)
             self.assertEqual(mode, 0o600)
+
+    def test_png_preview_skips_rendering_by_default_and_renders_bounded_data_url_on_demand(self):
+        report = self._compose_report()
+        opts = ExportOptions(redact=True, theme_mode="dark", accent="cyan", title="Synthetic Poster")
+
+        with mock.patch(
+            "analytics.reporting.export.export_report_png",
+            side_effect=AssertionError("preview_export must not render full PNG by default"),
+        ):
+            fast_preview = preview_export(report, format="png", options=opts)
+        self.assertEqual(fast_preview.format, "png")
+        self.assertIsNone(fast_preview.preview_data_url)
+        self.assertGreaterEqual(fast_preview.estimated_bytes, 32_000)
+        self.assertIsNone(fast_preview.to_dict()["preview_data_url"])
+
+        rich_preview = preview_export(report, format="png", options=opts, include_png_preview=True)
+        self.assertIsNotNone(rich_preview.preview_data_url)
+        assert rich_preview.preview_data_url is not None
+        self.assertTrue(rich_preview.preview_data_url.startswith("data:image/png;base64,"))
+        raw_thumb = base64.b64decode(rich_preview.preview_data_url.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw_thumb)) as thumb_img:
+            self.assertEqual(thumb_img.format, "PNG")
+            self.assertLessEqual(thumb_img.width, 540)
+            self.assertGreater(thumb_img.height, 0)
+        full_png = export_report_png(report, opts)
+        self.assertEqual(rich_preview.estimated_bytes, len(full_png))
+        self.assertEqual(rich_preview.to_dict()["preview_data_url"], rich_preview.preview_data_url)
+
+        html_preview = preview_export(report, format="html", options=opts, include_png_preview=True)
+        self.assertIsNone(html_preview.preview_data_url)
 
 if __name__ == "__main__":
     unittest.main()

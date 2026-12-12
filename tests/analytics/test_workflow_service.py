@@ -1,6 +1,8 @@
 """Synthetic tests for the GUI workflow facade."""
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import stat
@@ -10,6 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -1083,6 +1086,282 @@ class WorkflowServiceTests(unittest.TestCase):
         res = self.workflow.export_report_to(run_id, export_dir, format="json")
         mode = stat.S_IMODE(Path(res["path"]).stat().st_mode)
         self.assertEqual(mode, 0o600)
+
+    def test_report_cache_hit_skips_list_groups(self):
+        class _CountingAdapter(_FakeAdapter):
+            def __init__(self, groups, snapshots):
+                super().__init__(groups, snapshots)
+                self.list_groups_calls = 0
+
+            def list_groups(self):
+                self.list_groups_calls += 1
+                return super().list_groups()
+
+        snap = make_snapshot("g1", missing=False)
+        adapter = _CountingAdapter(
+            [GroupInfo("synthetic-source", "synthetic-account", "g1", "Cached Group Name", 2)],
+            {"g1": snap},
+        )
+        workflow = WorkflowService(adapter, self.analysis)
+        preview = workflow.preview("g1")
+        run_id = workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        self.analysis.wait(run_id, timeout=10)
+        calls_before_report = adapter.list_groups_calls
+
+        first = workflow.report(run_id)
+        self.assertEqual(first.group_name, "Cached Group Name")
+        self.assertEqual(adapter.list_groups_calls, calls_before_report + 1)
+
+        second = workflow.report(run_id)
+        third = workflow.report(run_id)
+        self.assertIs(second, first)
+        self.assertIs(third, first)
+        self.assertEqual(adapter.list_groups_calls, calls_before_report + 1)
+
+    def test_export_preview_caches_png_preview_and_honors_options(self):
+        preview = self.workflow.preview("g1")
+        run_id = self.workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        self.analysis.wait(run_id, timeout=10)
+        actions = WorkflowActions(self.workflow)
+
+        with mock.patch(
+            "analytics.reporting.export.export_report_png",
+            side_effect=AssertionError("PNG should not render when render_preview is False"),
+        ):
+            fast = actions.dispatch(
+                "chatlens_export_preview",
+                {
+                    "run_id": run_id,
+                    "format": "png",
+                    "options": {
+                        "include_canonical_urls": True,
+                        "title": "Synthetic Title",
+                        "redact_terms": ["alpha"],
+                    },
+                },
+            )
+        self.assertIsNone(fast["preview_data_url"])
+        self.assertIn("canonical_urls_included", fast["warnings"])
+
+        with mock.patch(
+            "analytics.reporting.export.export_report_png",
+            wraps=__import__("analytics.reporting.export", fromlist=["export_report_png"]).export_report_png,
+        ) as spy_render:
+            first = actions.dispatch(
+                "chatlens_export_preview",
+                {
+                    "run_id": run_id,
+                    "format": "png",
+                    "render_preview": True,
+                    "options": {"title": "Synthetic Title"},
+                },
+            )
+            second = actions.dispatch(
+                "chatlens_export_preview",
+                {
+                    "run_id": run_id,
+                    "format": "png",
+                    "render_preview": True,
+                    "options": {"title": "Synthetic Title"},
+                },
+            )
+            self.assertEqual(spy_render.call_count, 1)
+            self.assertEqual(first["preview_data_url"], second["preview_data_url"])
+            self.assertTrue(first["preview_data_url"].startswith("data:image/png;base64,"))
+
+            # Mutating quotes invalidates the PNG preview cache.
+            self.workflow.save_quotes(run_id, ["m-1"])
+            third = actions.dispatch(
+                "chatlens_export_preview",
+                {
+                    "run_id": run_id,
+                    "format": "png",
+                    "render_preview": True,
+                    "options": {"title": "Synthetic Title"},
+                },
+            )
+            self.assertEqual(spy_render.call_count, 2)
+            self.assertTrue(third["preview_data_url"].startswith("data:image/png;base64,"))
+
+    def test_media_preview_returns_thumbnail_and_fails_closed_without_leaking_paths(self):
+        media_root = self.root / "approved-media"
+        (media_root / "images").mkdir(parents=True)
+        ok_path = media_root / "images" / "ok.png"
+        Image.new("RGBA", (400, 200), color=(20, 120, 220, 180)).save(ok_path, format="PNG")
+        corrupt_path = media_root / "images" / "corrupt.png"
+        corrupt_path.write_bytes(b"not-a-valid-png")
+        outside_path = self.root / "outside.png"
+        Image.new("RGB", (64, 64), color=(255, 0, 0)).save(outside_path, format="PNG")
+
+        builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media",
+            timezone_name="Asia/Shanghai",
+        )
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media",
+            message_id="m-ok",
+            sender_pseudonym="u_a",
+            sent_at=STAMP,
+            kind="image",
+            text="",
+            media_refs=(
+                MediaRef(
+                    media_id="thumb-skip",
+                    kind="image",
+                    relative_path="images/missing-thumb.png",
+                    role=MediaRole.thumbnail,
+                    status=MediaStatus.readable,
+                ),
+                MediaRef(
+                    media_id="main-ok",
+                    kind="image",
+                    relative_path="images/ok.png",
+                    role=MediaRole.main,
+                    status=MediaStatus.readable,
+                ),
+            ),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media",
+            message_id="m-fwd",
+            sender_pseudonym="u_b",
+            sent_at=STAMP + timedelta(seconds=5),
+            kind="chatrecord",
+            text="",
+            forward_children=(
+                ForwardChild(
+                    child_id="m-fwd/f0",
+                    sender_pseudonym="u_c",
+                    sent_at=STAMP + timedelta(seconds=5),
+                    kind="emoji",
+                    text="",
+                    media_refs=(
+                        MediaRef(
+                            media_id="fwd-ok",
+                            kind="emoji",
+                            relative_path="images/ok.png",
+                            role=MediaRole.main,
+                            status=MediaStatus.readable,
+                        ),
+                    ),
+                ),
+            ),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media",
+            message_id="m-outside",
+            sender_pseudonym="u_a",
+            sent_at=STAMP + timedelta(seconds=10),
+            kind="image",
+            text="",
+            media_refs=(
+                MediaRef(
+                    media_id="outside",
+                    kind="image",
+                    relative_path="../outside.png",
+                    role=MediaRole.main,
+                    status=MediaStatus.readable,
+                ),
+            ),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media",
+            message_id="m-missing",
+            sender_pseudonym="u_a",
+            sent_at=STAMP + timedelta(seconds=15),
+            kind="image",
+            text="",
+            media_refs=(
+                MediaRef(
+                    media_id="missing",
+                    kind="image",
+                    relative_path="images/absent.png",
+                    role=MediaRole.main,
+                    status=MediaStatus.readable,
+                ),
+            ),
+        ))
+        builder.add_message(Message(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="g-media",
+            message_id="m-corrupt",
+            sender_pseudonym="u_a",
+            sent_at=STAMP + timedelta(seconds=20),
+            kind="image",
+            text="",
+            media_refs=(
+                MediaRef(
+                    media_id="corrupt",
+                    kind="image",
+                    relative_path="images/corrupt.png",
+                    role=MediaRole.main,
+                    status=MediaStatus.readable,
+                ),
+            ),
+        ))
+        snap = builder.build()
+
+        class _MediaAdapter(_FakeAdapter):
+            def __init__(self, groups, snapshots, root_path):
+                super().__init__(groups, snapshots)
+                self.approved_root = root_path
+
+        media_adapter = _MediaAdapter(
+            [GroupInfo("synthetic-source", "synthetic-account", "g-media", "Media", 5)],
+            {"g-media": snap},
+            media_root,
+        )
+        workflow = WorkflowService(media_adapter, self.analysis)
+        actions = WorkflowActions(workflow)
+        preview = workflow.preview("g-media")
+        run_id = workflow.start(preview.preview_id, options=WorkflowOptions(consent=True))
+        self.analysis.wait(run_id, timeout=10)
+
+        res_ok = actions.dispatch("chatlens_media_preview", {"run_id": run_id, "evidence_id": "m-ok"})
+        self.assertTrue(res_ok["available"])
+        self.assertEqual(res_ok["mime"], "image/png")
+        self.assertEqual(res_ok["width"], 256)
+        self.assertEqual(res_ok["height"], 128)
+        self.assertIsNone(res_ok["reason"])
+        self.assertTrue(res_ok["data_url"].startswith("data:image/png;base64,"))
+        self.assertNotIn(str(media_root), json.dumps(res_ok))
+        raw_png = base64.b64decode(res_ok["data_url"].split(",", 1)[1])
+        with Image.open(io.BytesIO(raw_png)) as thumb:
+            self.assertEqual(thumb.size, (256, 128))
+
+        res_fwd = actions.dispatch("chatlens_media_preview", {"run_id": run_id, "evidence_id": "m-fwd/f0"})
+        self.assertTrue(res_fwd["available"])
+
+        for bad_id in ("m-outside", "m-missing", "m-corrupt", "unknown-eid"):
+            res_bad = actions.dispatch("chatlens_media_preview", {"run_id": run_id, "evidence_id": bad_id})
+            self.assertFalse(res_bad["available"])
+            self.assertIsNone(res_bad["data_url"])
+            self.assertEqual(res_bad["reason"], "media_unavailable")
+            serialized = json.dumps(res_bad)
+            self.assertNotIn(str(media_root), serialized)
+            self.assertNotIn(str(outside_path), serialized)
+
+        no_root_workflow = WorkflowService(
+            _FakeAdapter(
+                [GroupInfo("synthetic-source", "synthetic-account", "g-media", "Media", 5)],
+                {"g-media": snap},
+            ),
+            self.analysis,
+        )
+        no_root_res = no_root_workflow.media_preview(run_id, "m-ok")
+        self.assertFalse(no_root_res["available"])
+        self.assertEqual(no_root_res["reason"], "media_root_unavailable")
 
 
 if __name__ == "__main__":

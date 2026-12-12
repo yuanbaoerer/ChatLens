@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from analytics.analysis_service import AnalysisService
@@ -21,6 +21,12 @@ from analytics.analyzer import (
 from analytics.cache import analyzer_cache_key, snapshot_fingerprint
 from analytics.models import Message, Snapshot
 from analytics.snapshot import SnapshotBuilder
+
+def json_bytes_for(result: AnalysisResult) -> bytes:
+    import json
+
+    return json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
 
 STAMP = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 GROUP = "synthetic@chatroom"
@@ -265,6 +271,36 @@ class AnalysisCacheTests(unittest.TestCase):
         self.assertEqual(upstream.calls, 2)
         self.assertEqual(downstream.calls, 2)
 
+    def test_analysis_service_enforces_max_cache_bytes_and_clear_cache(self):
+        analyzer = CountingAnalyzer(analyzer_id="synthetic.sized")
+        probe = AnalysisResult(output={"value": "alpha"}, evidence_ids=("m1",))
+        one_entry_bytes = len(json_bytes_for(probe))
+        service = AnalysisService(
+            AnalyzerRegistry((analyzer,)),
+            self.root / "byte-bound",
+            max_cache_bytes=one_entry_bytes + 64,
+        )
+        self.addCleanup(service.close)
+
+        service.wait(service.submit(build_snapshot("alpha")), timeout=10)
+        service.wait(service.submit(build_snapshot("beta")), timeout=10)
+        stats = service.cache_stats()
+        self.assertEqual(stats["entries"], 1)
+        self.assertLessEqual(stats["total_bytes"], one_entry_bytes + 64)
+
+        cleared = service.clear_cache()
+        self.assertEqual(cleared["cleared_entries"], 1)
+        self.assertEqual(cleared["entries"], 0)
+        self.assertEqual(cleared["hits"], 0)
+        self.assertEqual(cleared["total_bytes"], 0)
+
+        with self.assertRaises(ValueError):
+            AnalysisService(
+                AnalyzerRegistry((analyzer,)),
+                self.root / "bad-bytes",
+                max_cache_bytes=0,
+            )
+
 
 class CacheStoreTests(unittest.TestCase):
     def setUp(self):
@@ -283,7 +319,10 @@ class CacheStoreTests(unittest.TestCase):
                 prerequisite_digest="pre",
                 result=result,
             )
-        self.assertEqual(self.store.cache_stats(), {"entries": 1, "hits": 0})
+        stats = self.store.cache_stats()
+        self.assertEqual(stats["entries"], 1)
+        self.assertEqual(stats["hits"], 0)
+        self.assertGreater(stats["total_bytes"], 0)
         self.store.put_stage_cache(
             "key-2",
             analyzer_id="a",
@@ -319,6 +358,63 @@ class CacheStoreTests(unittest.TestCase):
             connection.execute("UPDATE stage_cache SET result_json = '{' WHERE cache_key = 'key-1'")
         self.assertIsNone(self.store.get_stage_cache("key-1"))
         self.assertEqual(self.store.cache_stats()["entries"], 0)
+
+    def test_prune_stage_cache_enforces_max_bytes_lru_and_clear_stage_cache(self):
+        r1 = AnalysisResult(output={"payload": "a" * 60}, evidence_ids=("m1",))
+        r2 = AnalysisResult(output={"payload": "b" * 60}, evidence_ids=("m1",))
+        r3 = AnalysisResult(output={"payload": "c" * 60}, evidence_ids=("m1",))
+        t0 = datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+        self.store.put_stage_cache(
+            "key-1",
+            analyzer_id="a",
+            analyzer_version="1",
+            config_version="v1",
+            snapshot_fingerprint="s1",
+            prerequisite_digest="p1",
+            result=r1,
+            now=t0,
+        )
+        self.store.put_stage_cache(
+            "key-2",
+            analyzer_id="a",
+            analyzer_version="1",
+            config_version="v1",
+            snapshot_fingerprint="s2",
+            prerequisite_digest="p2",
+            result=r2,
+            now=t0 + timedelta(seconds=1),
+        )
+        self.store.put_stage_cache(
+            "key-3",
+            analyzer_id="a",
+            analyzer_version="1",
+            config_version="v1",
+            snapshot_fingerprint="s3",
+            prerequisite_digest="p3",
+            result=r3,
+            now=t0 + timedelta(seconds=2),
+        )
+        # Touch key-1 so key-2 becomes the least-recently-used entry.
+        self.assertIsNotNone(self.store.get_stage_cache("key-1", now=t0 + timedelta(seconds=3)))
+        before = self.store.cache_stats()
+        self.assertEqual(before["entries"], 3)
+        self.assertEqual(before["hits"], 1)
+        expected_bytes = sum(len(json_bytes_for(item)) for item in (r1, r2, r3))
+        self.assertEqual(before["total_bytes"], expected_bytes)
+
+        two_bytes = len(json_bytes_for(r1)) + len(json_bytes_for(r3))
+        evicted = self.store.prune_stage_cache(max_entries=100, max_bytes=two_bytes)
+        self.assertEqual(evicted, 1)
+        self.assertIsNone(self.store.get_stage_cache("key-2"))
+        self.assertIsNotNone(self.store.get_stage_cache("key-1"))
+        self.assertIsNotNone(self.store.get_stage_cache("key-3"))
+        after = self.store.cache_stats()
+        self.assertEqual(after["entries"], 2)
+        self.assertLessEqual(after["total_bytes"], two_bytes)
+
+        cleared = self.store.clear_stage_cache()
+        self.assertEqual(cleared, 2)
+        self.assertEqual(self.store.cache_stats(), {"entries": 0, "hits": 0, "total_bytes": 0})
 
 
 if __name__ == "__main__":

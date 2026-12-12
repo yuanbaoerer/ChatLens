@@ -1,17 +1,20 @@
 """Redacted, self-contained HTML and JSON report export for ChatLens."""
 from __future__ import annotations
 
+import base64
 import copy
 import html
+import io
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from PIL import Image
 from core.themes import ACCENT_IDS
 from analytics.privacy import REDACTION_VERSION, ensure_private_file, redact_text, resolve_safe_path
 from analytics.reporting.poster import render_report_poster_png
@@ -135,6 +138,7 @@ class RedactionPreview:
     excluded_data: tuple[str, ...]
     warnings: tuple[str, ...]
     estimated_bytes: int
+    preview_data_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,6 +149,7 @@ class RedactionPreview:
             "excluded_data": list(self.excluded_data),
             "warnings": list(self.warnings),
             "estimated_bytes": self.estimated_bytes,
+            "preview_data_url": self.preview_data_url,
         }
 
 
@@ -846,6 +851,63 @@ def export_report_html(
     ])
 
 
+def _estimate_png_bytes(payload: Mapping[str, Any]) -> int:
+    repeaters = payload.get("repeaters")
+    repeater_count = len(repeaters) if isinstance(repeaters, Sequence) else 0
+    memes = payload.get("memes")
+    meme_count = len(memes) if isinstance(memes, Sequence) else 0
+
+    narrative = payload.get("narrative")
+    summary_chars = 0
+    quote_count = 0
+    if isinstance(narrative, Mapping):
+        for key in ("objective", "roast"):
+            val = narrative.get(key)
+            if isinstance(val, str):
+                summary_chars += len(val)
+        quotes = narrative.get("quotes")
+        if isinstance(quotes, Sequence):
+            quote_count += len(quotes)
+
+    selected_quotes = payload.get("selected_quotes")
+    if isinstance(selected_quotes, Sequence) and selected_quotes:
+        quote_count = len(selected_quotes)
+
+    banter = payload.get("banter")
+    banter_chars = 0
+    if isinstance(banter, Mapping):
+        entries = banter.get("entries")
+        active_key = banter.get("active_key")
+        if isinstance(entries, Mapping) and isinstance(active_key, str):
+            entry = entries.get(active_key)
+            if isinstance(entry, Mapping) and isinstance(entry.get("text"), str):
+                banter_chars = len(entry["text"])
+
+    estimated = (
+        120_000
+        + min(repeater_count, 20) * 6_500
+        + min(meme_count, 20) * 4_500
+        + min(quote_count, 12) * 5_500
+        + min(banter_chars, 2_000) * 35
+        + min(summary_chars, 4_000) * 25
+    )
+    return max(32_000, estimated)
+
+
+def _encode_png_preview_data_url(png_bytes: bytes, *, max_width: int = 540) -> str:
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        width, height = img.size
+        if width > max_width and width > 0 and height > 0:
+            scaled_height = max(1, round(height * (max_width / width)))
+            with img.resize((max_width, scaled_height), Image.Resampling.LANCZOS) as resized:
+                buf = io.BytesIO()
+                resized.save(buf, format="PNG", optimize=True)
+                encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        else:
+            encoded = base64.b64encode(png_bytes).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
 def preview_export(
     report: AnalysisReport,
     *,
@@ -853,6 +915,7 @@ def preview_export(
     options: ExportOptions | None = None,
     destination: str = "local_file",
     precomputed_bytes: int | None = None,
+    include_png_preview: bool = False,
 ) -> RedactionPreview:
     """Build a redaction preview and byte-size estimate prior to saving/sharing."""
     if format not in ("html", "json", "png"):
@@ -865,11 +928,20 @@ def preview_export(
         or precomputed_bytes < 0
     ):
         raise ValueError("precomputed_bytes must be a non-negative integer or None")
+    if not isinstance(include_png_preview, bool):
+        raise ValueError("include_png_preview must be a boolean")
     selected = options or ExportOptions()
+    preview_data_url: str | None = None
     if precomputed_bytes is not None:
         estimated_bytes = precomputed_bytes
     elif format == "png":
-        estimated_bytes = len(export_report_png(report, selected))
+        if include_png_preview:
+            png_bytes = export_report_png(report, selected)
+            estimated_bytes = len(png_bytes)
+            preview_data_url = _encode_png_preview_data_url(png_bytes)
+        else:
+            sanitized = sanitize_report_for_export(report, selected)
+            estimated_bytes = _estimate_png_bytes(sanitized)
     elif format == "html":
         estimated_bytes = len(export_report_html(report, selected).encode("utf-8"))
     else:
@@ -888,6 +960,7 @@ def preview_export(
         excluded_data=excluded,
         warnings=warnings,
         estimated_bytes=estimated_bytes,
+        preview_data_url=preview_data_url,
     )
 
 
