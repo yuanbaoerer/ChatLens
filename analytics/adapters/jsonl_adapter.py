@@ -53,27 +53,44 @@ _REPORT_REASONS = frozenset({
 })
 
 
-def _resolve_timezone(tz_name: str | None) -> tuple[tzinfo, str]:
-    name = str(tz_name or "").strip() or DEFAULT_TIMEZONE_NAME
+def _sanitize_tz_label(raw: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "/_+-:" else "_" for ch in raw).strip("_")
+    return cleaned[:64]
+
+
+def _resolve_timezone_with_status(tz_name: str | None) -> tuple[tzinfo, str, bool]:
+    name = str(tz_name or "").strip()
+    if not name:
+        return DEFAULT_WECHAT_TZ, DEFAULT_TIMEZONE_NAME, False
     if name in ("Asia/Shanghai", "UTC+8", "UTC+08:00", "+08:00", "CST"):
-        return DEFAULT_WECHAT_TZ, DEFAULT_TIMEZONE_NAME
+        return DEFAULT_WECHAT_TZ, DEFAULT_TIMEZONE_NAME, False
     if name in ("UTC", "Z", "+00:00"):
-        return timezone.utc, "UTC"
+        return timezone.utc, "UTC", False
     try:
-        return ZoneInfo(name), name
+        return ZoneInfo(name), name, False
     except (ZoneInfoNotFoundError, ValueError):
-        return DEFAULT_WECHAT_TZ, DEFAULT_TIMEZONE_NAME
+        return DEFAULT_WECHAT_TZ, DEFAULT_TIMEZONE_NAME, True
 
 
-def _parse_timestamp(raw: dict[str, Any], tz: tzinfo, fallback: datetime | None = None) -> datetime:
+def _resolve_timezone(tz_name: str | None) -> tuple[tzinfo, str]:
+    tz, name, _unknown = _resolve_timezone_with_status(tz_name)
+    return tz, name
+
+
+def _parse_timestamp_with_status(
+    raw: dict[str, Any],
+    tz: tzinfo,
+    fallback: datetime | None = None,
+) -> tuple[datetime, bool]:
     create_time = raw.get("create_time")
-    if create_time is not None and create_time != "":
+    has_create_time = create_time is not None and create_time != ""
+    if has_create_time and not isinstance(create_time, bool):
         try:
             ts = int(create_time)
             if ts > 10**12:
                 ts //= 1000
             if 0 < ts < 253402300800:
-                return datetime.fromtimestamp(ts, tz)
+                return datetime.fromtimestamp(ts, tz), False
         except (TypeError, ValueError, OSError, OverflowError):
             pass
 
@@ -81,14 +98,18 @@ def _parse_timestamp(raw: dict[str, Any], tz: tzinfo, fallback: datetime | None 
     if time_str:
         try:
             parsed = datetime.fromisoformat(time_str)
-            return parsed.replace(tzinfo=tz) if parsed.tzinfo is None else parsed.astimezone(tz)
+            return (parsed.replace(tzinfo=tz) if parsed.tzinfo is None else parsed.astimezone(tz)), False
         except (ValueError, OverflowError):
             pass
 
     if fallback is not None:
-        return fallback
-    return datetime.fromtimestamp(0, tz)
+        return fallback, (has_create_time or bool(time_str))
+    return datetime.fromtimestamp(0, tz), True
 
+
+def _parse_timestamp(raw: dict[str, Any], tz: tzinfo, fallback: datetime | None = None) -> datetime:
+    parsed, _fallback_used = _parse_timestamp_with_status(raw, tz, fallback=fallback)
+    return parsed
 
 def _sha256_file(path: Path) -> str:
     with path.open("rb") as handle:
@@ -596,6 +617,7 @@ class JsonlExportAdapter:
         scope: tuple[str, str, str],
         depth: int,
         budget: list[int],
+        ts_stats: dict[str, int] | None = None,
     ) -> tuple[tuple[ForwardChild, ...], bool]:
         if not isinstance(forward_obj, dict):
             return (), False
@@ -619,7 +641,13 @@ class JsonlExportAdapter:
             child_svrid = str(item.get("server_id") or "").strip()
             child_id = f"{parent_id}/f{idx}"
             child_kind = str(item.get("kind") or "other").strip() or "other"
-            child_sent_at = _parse_timestamp(item, tz, fallback=parent_sent_at)
+            child_sent_at, child_ts_fallback = _parse_timestamp_with_status(
+                item,
+                tz,
+                fallback=parent_sent_at,
+            )
+            if child_ts_fallback and ts_stats is not None:
+                ts_stats["invalid_count"] = ts_stats.get("invalid_count", 0) + 1
             child_sender = pseudonymizer.pseudonymize(
                 item.get("sender_wxid"),
                 display_name=item.get("sender"),
@@ -644,6 +672,7 @@ class JsonlExportAdapter:
                 scope=scope,
                 depth=depth + 1,
                 budget=budget,
+                ts_stats=ts_stats,
             )
             children.append(
                 ForwardChild(
@@ -671,6 +700,7 @@ class JsonlExportAdapter:
         sent_at: datetime,
         pseudonymizer: Pseudonymizer,
         report_by_id: dict[str, dict[str, Any]],
+        ts_stats: dict[str, int] | None = None,
     ) -> Message:
         kind = str(raw.get("kind") or "other").strip() or "other"
         sender_pseudonym = pseudonymizer.pseudonymize(
@@ -724,6 +754,7 @@ class JsonlExportAdapter:
             scope=scope,
             depth=0,
             budget=[self.max_forward_children],
+            ts_stats=ts_stats,
         )
         locator = LocalEvidenceLocator(
             source_type=self._source_type(),
@@ -765,11 +796,23 @@ class JsonlExportAdapter:
 
         yield from self._iter_records(records, group_id, time_range, tz, pseudonymizer, report_by_id)
 
-    def _iter_records(self, records, group_id, time_range, tz, pseudonymizer, report_by_id):
+    def _iter_records(
+        self,
+        records,
+        group_id,
+        time_range,
+        tz,
+        pseudonymizer,
+        report_by_id,
+        *,
+        ts_stats: dict[str, int] | None = None,
+    ):
         for raw in records:
             if raw.get("session") and raw["session"] != group_id:
                 continue
-            sent_at = _parse_timestamp(raw, tz)
+            sent_at, ts_fallback = _parse_timestamp_with_status(raw, tz)
+            if ts_fallback and ts_stats is not None:
+                ts_stats["invalid_count"] = ts_stats.get("invalid_count", 0) + 1
             if time_range is not None and not time_range.contains(sent_at):
                 continue
             yield self._normalize_record(
@@ -779,6 +822,7 @@ class JsonlExportAdapter:
                 sent_at=sent_at,
                 pseudonymizer=pseudonymizer,
                 report_by_id=report_by_id,
+                ts_stats=ts_stats,
             )
 
     def build_snapshot(
@@ -791,7 +835,8 @@ class JsonlExportAdapter:
         if group_id != export_group_id:
             raise KeyError(f"Group {group_id!r} not found in export (available: {export_group_id!r})")
 
-        tz, tz_name = _resolve_timezone(metadata.get("time_zone"))
+        raw_tz_name = metadata.get("time_zone")
+        tz, tz_name, unknown_tz = _resolve_timezone_with_status(raw_tz_name)
         pseudonymizer = self._pseudonymizer_for(export_group_id)
         report_by_id, report_diagnostics = self._load_resource_report()
 
@@ -804,8 +849,26 @@ class JsonlExportAdapter:
         )
         for diag in (*parse_diagnostics, *report_diagnostics):
             builder.add_diagnostic(diag)
+        if unknown_tz:
+            safe_tz = _sanitize_tz_label(str(raw_tz_name or ""))
+            builder.add_diagnostic(
+                f"unknown_timezone_fallback:{safe_tz}" if safe_tz else "unknown_timezone_fallback"
+            )
 
-        builder.add_messages(self._iter_records(records, group_id, time_range, tz, pseudonymizer, report_by_id))
+        ts_stats: dict[str, int] = {"invalid_count": 0}
+        builder.add_messages(
+            self._iter_records(
+                records,
+                group_id,
+                time_range,
+                tz,
+                pseudonymizer,
+                report_by_id,
+                ts_stats=ts_stats,
+            )
+        )
+        if ts_stats["invalid_count"] > 0:
+            builder.add_diagnostic(f"invalid_timestamp_fallback:count={ts_stats['invalid_count']}")
 
         return builder.build()
 

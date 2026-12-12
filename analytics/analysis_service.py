@@ -241,6 +241,7 @@ class AnalysisService:
 
             self.recovered_runs = self.store.recover_interrupted(now=self._now())
             self._cleanup_empty_run_dirs()
+            self._cleanup_orphan_run_dirs()
             self._worker = threading.Thread(
                 target=self._worker_loop,
                 name="chatlens-analysis",
@@ -373,7 +374,14 @@ class AnalysisService:
             self._tokens.pop(run_id, None)
             resolved_dir = run_dir.resolve()
             if resolved_dir != runs_root and resolved_dir.is_relative_to(runs_root) and resolved_dir.exists():
-                shutil.rmtree(resolved_dir, ignore_errors=True)
+                try:
+                    shutil.rmtree(resolved_dir)
+                except OSError as error:
+                    LOG.warning(
+                        "analysis run workspace cleanup failed run_id=%s error=%s",
+                        run_id,
+                        type(error).__name__,
+                    )
             return True
 
     def set_retention_policy(self, policy: RetentionPolicy | None) -> None:
@@ -438,6 +446,7 @@ class AnalysisService:
                 skipped_active += 1
             except OSError:
                 failed += 1
+        self._cleanup_orphan_run_dirs()
         return RetentionPurgeResult(
             tuple(deleted),
             kept,
@@ -485,6 +494,37 @@ class AnalysisService:
                     path.rmdir()
                 except OSError:
                     pass
+
+    def _cleanup_orphan_run_dirs(self) -> int:
+        runs_root = (self.workspace / "runs").resolve()
+        if not runs_root.is_dir():
+            return 0
+        removed = 0
+        with self._state_lock:
+            refs = self.store.list_run_refs()
+            known_run_ids = {run_id for run_id, _created_at, _status in refs}
+            exhaustive = len(refs) < 100_000
+            for entry in runs_root.iterdir():
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                run_id = entry.name
+                if run_id in known_run_ids:
+                    continue
+                if not exhaustive and self.store.get_run(run_id) is not None:
+                    continue
+                resolved = entry.resolve()
+                if resolved == runs_root or not resolved.is_relative_to(runs_root):
+                    continue
+                try:
+                    shutil.rmtree(resolved)
+                    removed += 1
+                except OSError as error:
+                    LOG.warning(
+                        "analysis orphan workspace cleanup failed run_id=%s error=%s",
+                        run_id,
+                        type(error).__name__,
+                    )
+        return removed
 
     def _release_lock(self) -> None:
         with self._lock_guard:

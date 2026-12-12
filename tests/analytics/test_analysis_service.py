@@ -1,4 +1,5 @@
 import sqlite3
+import shutil
 import tempfile
 import threading
 import unittest
@@ -7,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from unittest.mock import patch
 from analytics.analysis_service import (
     AnalysisQueueFull,
     AnalysisService,
@@ -557,6 +559,46 @@ class AnalysisServiceTests(unittest.TestCase):
         record = service.wait(run_id, timeout=5)
         self.assertEqual(record.status, RunStatus.succeeded)
         self.assertEqual(record.stages[0].output["threshold"], 1)
+
+    def test_delete_run_logs_error_type_and_recovery_sweeps_orphan_dirs(self):
+        workspace = self.root / "orphan-recovery"
+        service = AnalysisService(
+            AnalyzerRegistry((SyntheticAnalyzer("alpha"),)),
+            workspace,
+        )
+        first_run = service.submit(self.snapshot)
+        second_run = service.submit(self.snapshot)
+        self.assertEqual(service.wait(first_run, timeout=5).status, RunStatus.succeeded)
+        self.assertEqual(service.wait(second_run, timeout=5).status, RunStatus.succeeded)
+
+        # Create an artifact file inside first_run's workspace so rmdir() cannot remove it.
+        artifact_path = service.run_workspace(first_run) / "locked.txt"
+        artifact_path.write_text("locked", encoding="utf-8")
+
+        with self.assertLogs("analytics.analysis_service", level="WARNING") as captured:
+            with patch.object(shutil, "rmtree", side_effect=PermissionError(str(artifact_path))):
+                self.assertTrue(service.delete_run(first_run))
+        joined_logs = "\n".join(captured.output)
+        self.assertIn("PermissionError", joined_logs)
+        self.assertNotIn(str(workspace), joined_logs)
+        self.assertIsNone(service.get(first_run))
+        self.assertTrue(service.run_workspace(first_run).exists())
+
+        # Non-directory entry and an extra orphan dir under runs/.
+        runs_root = workspace / "runs"
+        keep_file = runs_root / "note.txt"
+        keep_file.write_text("keep", encoding="utf-8")
+        orphan_dir = runs_root / "orphan-run-xyz"
+        orphan_dir.mkdir(parents=True, exist_ok=True)
+        (orphan_dir / "leftover.bin").write_bytes(b"123")
+
+        service.close()
+        reopened = AnalysisService(AnalyzerRegistry((SyntheticAnalyzer("alpha"),)), workspace)
+        self.addCleanup(reopened.close)
+        self.assertFalse(reopened.run_workspace(first_run).exists())
+        self.assertFalse(orphan_dir.exists())
+        self.assertTrue(keep_file.is_file())
+        self.assertIsNotNone(reopened.get(second_run))
 
 
 if __name__ == "__main__":

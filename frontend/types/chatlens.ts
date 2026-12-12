@@ -136,6 +136,13 @@ export interface ChatlensActivity{
   top_senders:{sender:string;count:number}[]
 }
 
+export interface ChatlensActivityEnvelope{
+  activity:ChatlensActivity
+  coverage?:Record<string,unknown>
+}
+
+export type ChatlensActivityPayload=ChatlensActivityEnvelope|ChatlensActivity|null
+
 export interface ChatlensSection{
   name:string
   status:'available'|'partial'|'unavailable'|'disabled'|'failed'
@@ -399,7 +406,7 @@ export interface ChatlensReport{
   semantic_updates:Record<string,unknown>[]
   semantic_conflicts:Record<string,unknown>[]
   uncertain_items:Record<string,Record<string,unknown>[]>
-  activity:ChatlensActivity|null
+  activity:ChatlensActivityPayload
   topics:ChatlensTopics|null
   narrative:ChatlensNarrative|null
   sections:Record<string,ChatlensSection>

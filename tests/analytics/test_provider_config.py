@@ -514,6 +514,76 @@ class ProviderSettingsStoreTests(unittest.TestCase):
             })
         self.assertIn("需要 API Key", str(auth_err.exception))
 
+    def test_budget_defaults_backward_compat_validation_and_build_providers(self):
+        # Legacy providers.json without any budget fields loads cleanly with defaults.
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        legacy_payload = {
+            "version": 1,
+            "generation": {
+                "enabled": True,
+                "profile": "openai-compatible",
+                "endpoint": "http://127.0.0.1:11434/v1/chat/completions",
+                "model": "local-qwen",
+                "api_key_env": "CHATLENS_GENERATION_API_KEY",
+                "timeout_seconds": 45.0,
+                "session_id": None,
+                "protected_api_key": None,
+            },
+            "decision": {
+                "enabled": True,
+                "profile": "typesafe",
+                "endpoint": "https://api.typesafe.ai/v1/systemone",
+                "model": "jev-latest",
+                "api_key_env": "TYPESAFE_API_KEY",
+                "timeout_seconds": 30.0,
+                "session_id": None,
+                "protected_api_key": None,
+            },
+        }
+        (self.workspace / "providers.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+        store = ProviderSettingsStore(self.workspace, env={"TYPESAFE_API_KEY": "jev-env-key"})
+        status = store.public_status()
+        self.assertEqual(status["generation"]["max_calls"], 40)
+        self.assertEqual(status["generation"]["max_input_tokens"], 240_000)
+        self.assertEqual(status["generation"]["max_output_tokens"], 24_000)
+        self.assertEqual(status["decision"]["max_calls"], 200)
+
+        # Partial update omitting budget fields preserves defaults; explicit update persists them.
+        store.update({"generation": {"model": "local-qwen-2"}})
+        updated = store.update({
+            "generation": {
+                "max_calls": 12,
+                "max_input_tokens": 50_000,
+                "max_output_tokens": 2048,
+            },
+            "decision": {"max_calls": 75},
+        })
+        self.assertEqual(updated["generation"]["max_calls"], 12)
+        self.assertEqual(updated["generation"]["max_input_tokens"], 50_000)
+        self.assertEqual(updated["generation"]["max_output_tokens"], 2048)
+        self.assertEqual(updated["decision"]["max_calls"], 75)
+
+        dec, gen = store.build_providers()
+        self.assertIsNotNone(dec)
+        self.assertIsNotNone(gen)
+        self.assertEqual(dec.budget.max_calls, 75)
+        self.assertEqual(gen.budget.max_calls, 12)
+        self.assertEqual(gen.budget.max_input_tokens, 50_000)
+        self.assertEqual(gen.budget.max_output_tokens, 2048)
+
+        # Out-of-bounds or boolean budget fields are rejected.
+        for bad_patch in (
+            {"generation": {"max_calls": 0}},
+            {"generation": {"max_calls": True}},
+            {"generation": {"max_input_tokens": 999}},
+            {"generation": {"max_output_tokens": 200_001}},
+            {"decision": {"max_calls": 2001}},
+            {"decision": {"max_input_tokens": 5000}},
+        ):
+            with self.subTest(bad_patch=bad_patch), self.assertRaises(ProviderSettingsError):
+                store.update(bad_patch)
+
 
 if __name__ == "__main__":
     unittest.main()

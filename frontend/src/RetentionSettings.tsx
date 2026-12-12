@@ -70,7 +70,13 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
       const data=await call('chatlens_retention_purge')
       apply(data.status)
       const result=data.result
-      setMessage(result.deleted>0?`已删除 ${result.deleted} 次历史运行，保留 ${result.kept} 次。`:'没有超出当前策略的运行需要删除。')
+      const deletedCount=Array.isArray(result?.deleted_run_ids)?result.deleted_run_ids.length:(result?.deleted??0)
+      const details:string[]=[`保留 ${result.kept} 次`]
+      if(result.skipped_active>0)details.push(`跳过 ${result.skipped_active} 个进行中`)
+      if(result.failed>0)details.push(`失败 ${result.failed} 个`)
+      setMessage(deletedCount>0
+        ? `已删除 ${deletedCount} 次历史运行（${details.join('，')}）。`
+        : `没有超出当前策略的运行需要删除（${details.join('，')}）。`)
     }catch(reason){setError((reason as Error).message)}finally{setBusy(false)}
   }
 
@@ -84,18 +90,18 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
     <p className="text-sm text-muted-foreground">只删除分析工作区中的历史运行及其产物，不会修改微信原始消息或导出到其他位置的文件。未设置策略时不自动删除。</p>
     <div className="space-y-2.5 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <SelectionCheckbox showLabel label="保留最近" checked={useAge} onCheckedChange={checked=>{setUseAge(checked);setConfirmPurge(false)}}/>
-        <Input type="number" min="1" max="3650" className="w-24" value={age} disabled={!useAge} onChange={event=>setAge(event.target.value)}/>
+        <SelectionCheckbox showLabel label="保留最近" disabled={busy} checked={useAge} onCheckedChange={checked=>{setUseAge(checked);setConfirmPurge(false)}}/>
+        <Input type="number" min="1" max="3650" className="w-24" value={age} disabled={busy||!useAge} onChange={event=>setAge(event.target.value)}/>
         <span className="text-muted-foreground">天</span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <SelectionCheckbox showLabel label="保留最近" checked={useRuns} onCheckedChange={checked=>{setUseRuns(checked);setConfirmPurge(false)}}/>
-        <Input type="number" min="1" max="10000" className="w-24" value={maxRuns} disabled={!useRuns} onChange={event=>setMaxRuns(event.target.value)}/>
+        <SelectionCheckbox showLabel label="保留最近" disabled={busy} checked={useRuns} onCheckedChange={checked=>{setUseRuns(checked);setConfirmPurge(false)}}/>
+        <Input type="number" min="1" max="10000" className="w-24" value={maxRuns} disabled={busy||!useRuns} onChange={event=>setMaxRuns(event.target.value)}/>
         <span className="text-muted-foreground">次运行</span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <SelectionCheckbox showLabel label="每" checked={useSchedule} onCheckedChange={checked=>{setUseSchedule(checked);setConfirmPurge(false)}}/>
-        <Input type="number" min="1" max="168" className="w-24" value={scheduleHours} disabled={!useSchedule} onChange={event=>setScheduleHours(event.target.value)}/>
+        <SelectionCheckbox showLabel label="每" disabled={busy} checked={useSchedule} onCheckedChange={checked=>{setUseSchedule(checked);setConfirmPurge(false)}}/>
+        <Input type="number" min="1" max="168" className="w-24" value={scheduleHours} disabled={busy||!useSchedule} onChange={event=>setScheduleHours(event.target.value)}/>
         <span className="text-muted-foreground">小时自动清理一次</span>
       </div>
     </div>
@@ -107,7 +113,7 @@ export function RetentionSettings({demo=false}:{demo?:boolean}){
       <Button size="sm" className="rounded-full" disabled={busy} onClick={()=>void save()}>{busy?<Loader size={14}/>:null}保存策略</Button>
       <Button size="sm" variant={confirmPurge?'destructive':'outline'} className="rounded-full" disabled={busy||!status} onClick={()=>void purge()}><Trash2 className="size-3.5"/>{confirmPurge?'确认清理':'立即清理'}</Button>
     </div>
-    {message&&<p className="text-xs text-muted-foreground">{message}</p>}
-    {error&&<p className="text-xs text-red-600 dark:text-red-300">{error}</p>}
+    {message&&<p role="status" aria-live="polite" className="text-xs text-muted-foreground">{message}</p>}
+    {error&&<p role="alert" className="text-xs text-red-600 dark:text-red-300">{error}</p>}
   </section>
 }

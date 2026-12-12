@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -25,6 +25,7 @@ from typing import Any
 
 from analytics.analyzer import Cancellation
 from analytics.models import Snapshot
+from analytics.privacy import redact_text
 from analytics.providers.decision import (
     DecisionCandidate,
     DecisionCapabilities,
@@ -71,6 +72,7 @@ class SemanticClusteringConfig:
     max_evidence_ids: int = 5000
     max_edges: int = 1000
     decision_timeout: float | None = None
+    redact_terms: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("max_decisions", "max_clusters", "max_member_ids", "max_evidence_ids", "max_edges"):
@@ -86,6 +88,20 @@ class SemanticClusteringConfig:
                 or value <= 0
             ):
                 raise ValueError("decision_timeout must be a positive finite number or None")
+        if isinstance(self.redact_terms, str) or not isinstance(self.redact_terms, Sequence):
+            raise ValueError("redact_terms must be a sequence of strings")
+        cleaned_terms: list[str] = []
+        for term in self.redact_terms:
+            if not isinstance(term, str):
+                raise ValueError("redact_terms must contain only strings")
+            stripped = term.strip()
+            if not 2 <= len(stripped) <= 64:
+                raise ValueError("redact_terms entries must be 2..64 characters")
+            if stripped not in cleaned_terms:
+                cleaned_terms.append(stripped)
+        if len(cleaned_terms) > 200:
+            raise ValueError("redact_terms must contain at most 200 entries")
+        object.__setattr__(self, "redact_terms", tuple(cleaned_terms))
 
 
 @dataclass(frozen=True)
@@ -457,12 +473,41 @@ class SemanticClusterer:
                 older, newer = left_item, right_item
             else:
                 older, newer = right_item, left_item
+            older_text = (
+                redact_text(
+                    older.text,
+                    max_chars=max(2000, len(older.text) * 2),
+                    terms=self.config.redact_terms,
+                )
+                if self.config.redact_terms
+                else older.text
+            )
+            newer_text = (
+                redact_text(
+                    newer.text,
+                    max_chars=max(2000, len(newer.text) * 2),
+                    terms=self.config.redact_terms,
+                )
+                if self.config.redact_terms
+                else newer.text
+            )
+            if not older_text.strip() or not newer_text.strip():
+                empty_text += 1
+                edges.append(SemanticEdge(
+                    left_evidence_id=left,
+                    right_evidence_id=right,
+                    similarity=similarity,
+                    status=SemanticEdgeStatus.rejected,
+                    reason="empty_text",
+                    rank=rank,
+                ))
+                continue
             evaluation = evaluate_decision(
                 self.provider,
                 DecisionCandidate(
                     candidate_id=f"{left}\x1f{right}",
-                    older_text=older.text,
-                    newer_text=newer.text,
+                    older_text=older_text,
+                    newer_text=newer_text,
                 ),
                 questions,
                 policy=self.policy,

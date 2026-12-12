@@ -4,6 +4,13 @@
 
 ---
 
+## 2026-12-11
+
+### 阶段 A 核心正确性、隐私边界与前端稳健性加固（`fix/stage-a-hardening`）
+- **分析核心与隐私**：报告缓存键纳入运行状态与阶段输出指纹且仅缓存终态结果；桌面端 Provider 接入按次隔离的调用/Token 预算，Jev 语义阶段补齐群成员名脱敏词表；修复 `redact=False` 且 `include_canonical_urls=False` 时的链接脱敏与导出文件 POSIX `0600` 权限；运行删除记录目录清理异常并在启动/定时清理中回收孤儿目录；JSONL 适配器对未知时区与非法时间戳输出显式诊断；语义检索超限时保留最近 `max_items` 条消息。
+- **前端拆分与稳健性**：拆分 `AnalyticsPage.tsx` 为 `frontend/src/analytics/` 子模块并修正 `ChatlensReport.activity` 嵌套类型；状态轮询改用 `useVisibleInterval`，补充轮询/报告加载失败重试、后台运行与历史查看分离、终态单条运行删除、证据弹窗加载/空/报错状态、大群重复簇默认折叠与展开；加固 `ProviderSettings` / `RetentionSettings` / `ExportReportDialog` 保存并发锁、待清除密钥状态及可访问性。
+- **回归**：Analytics 增至 394 个测试（1 个 Windows 专属跳过）、Moect WSL 基线 8 个测试全绿；前端新增 4 套组件测试增至 28 个测试，`tsc --noEmit` 与 Vite 构建通过。
+
 ## 2026-12-09
 
 ### 前端可见性轮询（`perf/frontend-polling`）

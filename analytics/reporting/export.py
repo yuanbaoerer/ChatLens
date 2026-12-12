@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from core.themes import ACCENT_IDS
-from analytics.privacy import REDACTION_VERSION, redact_text, resolve_safe_path
+from analytics.privacy import REDACTION_VERSION, ensure_private_file, redact_text, resolve_safe_path
 from analytics.reporting.poster import render_report_poster_png
 from analytics.reporting.report import AnalysisReport
 
@@ -149,16 +149,17 @@ class RedactionPreview:
 
 
 def _export_policy(report: AnalysisReport, options: ExportOptions) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    excluded = ["raw_message_text", "raw_sender_ids"]
+    excluded = ["raw_sender_ids"]
+    if options.redact:
+        excluded.insert(0, "raw_message_text")
     if not options.include_member_pseudonyms:
         excluded.append("member_pseudonyms")
     if not options.include_raw_images:
         excluded.append("raw_images")
-    if options.redact and not options.include_canonical_urls:
+    if not options.include_canonical_urls:
         excluded.append("canonical_urls")
     if not options.include_group_identity:
         excluded.append("group_identity")
-
     warnings = ["pseudonymization_is_not_anonymization_review_before_sharing"]
     if not options.redact:
         warnings.append("unredacted_export_selected")
@@ -315,19 +316,19 @@ def sanitize_report_for_export(
             banter["active_key"] = selected.banter_key
 
     narrative = payload.get("narrative")
+    if not selected.include_canonical_urls:
+        clusters = payload.get("duplicate_clusters", {})
+        if isinstance(clusters, dict):
+            for link in clusters.get("links", ()):
+                if isinstance(link, dict):
+                    link["canonical_url"] = "[链接]"
+                    link["host"] = "[域名]"
+        member_focus = payload.get("member_focus")
+        if isinstance(member_focus, dict):
+            for cluster in member_focus.get("clusters", ()):
+                if isinstance(cluster, dict) and cluster.get("kind") == "link":
+                    cluster["extra_label"] = "[链接]"
     if selected.redact:
-        if not selected.include_canonical_urls:
-            clusters = payload.get("duplicate_clusters", {})
-            if isinstance(clusters, dict):
-                for link in clusters.get("links", ()):
-                    if isinstance(link, dict):
-                        link["canonical_url"] = "[链接]"
-                        link["host"] = "[域名]"
-            member_focus = payload.get("member_focus")
-            if isinstance(member_focus, dict):
-                for cluster in member_focus.get("clusters", ()):
-                    if isinstance(cluster, dict) and cluster.get("kind") == "link":
-                        cluster["extra_label"] = "[链接]"
         if isinstance(narrative, dict):
             for key in ("objective", "roast"):
                 if isinstance(narrative.get(key), str):
@@ -926,5 +927,7 @@ def write_report_export(
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
     temporary.write_bytes(raw_bytes)
+    ensure_private_file(temporary)
     os.replace(temporary, target)
+    ensure_private_file(target)
     return target, preview

@@ -235,6 +235,47 @@ class EmbeddingRetrievalTests(unittest.TestCase):
         self.assertEqual(item_result.output["coverage"]["items_truncated"], 2)
         self.assertIn("items_truncated:2", item_result.diagnostics)
 
+        # When truncated, the most recent max_items eligible occurrences are kept in order.
+        recent_provider = _TableEmbeddingProvider({
+            "oldest item should be dropped": (1.0, 0.0, 0.0, 0.0),
+            "middle item kept in window": (1.0, 0.0, 0.0, 0.0),
+            "newest item kept in window": (1.0, 0.0, 0.0, 0.0),
+        })
+        recent_builder = SnapshotBuilder(
+            source_id="synthetic-source",
+            account_scope="synthetic-account",
+            group_id="synthetic-recent@chatroom",
+            timezone_name="Asia/Shanghai",
+        )
+        for idx, text in enumerate((
+            "oldest item should be dropped",
+            "middle item kept in window",
+            "newest item kept in window",
+        )):
+            recent_builder.add_message(Message(
+                source_id="synthetic-source",
+                account_scope="synthetic-account",
+                group_id="synthetic-recent@chatroom",
+                message_id=f"recent-{idx}",
+                sender_pseudonym="u_a",
+                sent_at=STAMP + timedelta(seconds=idx * 60),
+                kind="text",
+                text=text,
+            ))
+        recent_result = EmbeddingRetrievalAnalyzer(provider=recent_provider).run(
+            recent_builder.build(),
+            AnalysisContext(config={"max_items": 2, "min_similarity": 0.5, "time_window_days": 0}),
+            Cancellation(),
+            ProgressReporter(lambda _v, _m: None),
+        )
+        self.assertEqual(recent_result.output["coverage"]["text_analyzed"], 2)
+        self.assertEqual(recent_result.output["coverage"]["items_truncated"], 1)
+        self.assertIn("items_truncated:1", recent_result.diagnostics)
+        self.assertEqual(recent_result.evidence_ids, ("recent-1", "recent-2"))
+        self.assertEqual(len(recent_result.output["candidates"]), 1)
+        cand = recent_result.output["candidates"][0]
+        self.assertEqual((cand["left_evidence_id"], cand["right_evidence_id"]), ("recent-1", "recent-2"))
+
         comparison_result, _ = self.run_analyzer(config={
             "max_comparisons": 1,
             "min_similarity": 0.0,

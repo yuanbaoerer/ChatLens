@@ -543,3 +543,113 @@ class AnalyticsBridgeTests(unittest.TestCase):
             {"run_id": run_id, "focus_senders": []},
         )
         self.assertIsNone(cleared["member_focus"])
+
+    def test_provider_budgets_enforced_per_run_across_bridge_runs(self):
+        calls: list[dict] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                calls.append(body)
+                prompt_text = json.dumps(body.get("messages", []), ensure_ascii=False)
+                if "banter" in prompt_text.lower() or "style" in prompt_text.lower() or "火星救援" in prompt_text:
+                    content_obj: dict[str, object] = {
+                        "banter": "火星救援快讯：本群暂无高频重复，请继续保持克制交流。",
+                    }
+                else:
+                    import re
+                    ev_match = re.search(r'"evidence_id":\s*"([^"]+)"', body["messages"][1]["content"])
+                    ev_id = ev_match.group(1) if ev_match else ""
+                    content_obj = {
+                        "summary": "Group members chatted.",
+                        "evidence_ids": [ev_id] if ev_id else [],
+                    }
+                payload = {
+                    "id": "chatcmpl-budget",
+                    "model": "mock-budget",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(content_obj, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32},
+                }
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        status = self.bridge.dispatch(
+            "chatlens_providers_set",
+            {
+                "generation": {
+                    "enabled": True,
+                    "profile": "openai-compatible",
+                    "endpoint": f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions",
+                    "model": "mock-budget",
+                    "api_key": "local-test-key",
+                    "max_calls": 1,
+                },
+            },
+        )
+        self.assertEqual(status["generation"]["max_calls"], 1)
+
+        _, first_run = self.start_run()
+        self.assertEqual(self.wait_for_run(first_run)["status"], "succeeded")
+        _, second_run = self.start_run()
+        self.assertEqual(self.wait_for_run(second_run)["status"], "succeeded")
+
+        # Two separate banter calls on max_calls=1 succeed because each gets a fresh per-run budget.
+        first_banter = self.bridge.dispatch(
+            "chatlens_banter_generate",
+            {"run_id": first_run, "style": "mars_rescue"},
+        )
+        self.assertFalse(first_banter["cached"])
+        second_banter = self.bridge.dispatch(
+            "chatlens_banter_generate",
+            {"run_id": second_run, "style": "mars_rescue"},
+        )
+        self.assertFalse(second_banter["cached"])
+        self.assertEqual(len(calls), 2)
+
+        # Within a single run, objective_roast needs >=2 calls and hits GenerationBudgetExceeded on max_calls=1.
+        p = self.bridge.dispatch(
+            "chatlens_preview",
+            {
+                "group_id": GROUP,
+                "start": iso(),
+                "end": iso(10),
+                "options": {"ai_stages": ["objective_roast"]},
+            },
+        )
+        roast_run = self.bridge.dispatch(
+            "chatlens_start",
+            {
+                "preview_id": p["preview_id"],
+                "options": {"consent": True, "ai_stages": ["objective_roast"]},
+            },
+        )["run_id"]
+        self.assertEqual(self.wait_for_run(roast_run)["status"], "partial")
+        roast_report = self.bridge.dispatch("chatlens_report", {"run_id": roast_run})
+        self.assertEqual(roast_report["sections"]["objective_roast"]["status"], "failed")
+        self.assertEqual(
+            roast_report["sections"]["objective_roast"]["error_type"],
+            "GenerationBudgetExceeded",
+        )

@@ -11,6 +11,7 @@ Verified against the official TypeSafe System One contract on 2026-12-01:
 ``{"type": "noul", "noul": 0..1}``. See ``docs/chatlens/05-jev-engine.md``.
 """
 from __future__ import annotations
+import copy
 
 import http.client
 import json
@@ -581,6 +582,13 @@ class DecisionBudget:
             ):
                 raise DecisionBudgetExceeded("decision total token budget exceeded")
 
+    def fresh_copy(self) -> "DecisionBudget":
+        return DecisionBudget(
+            max_calls=self.max_calls,
+            max_input_tokens=self.max_input_tokens,
+            max_total_tokens=self.max_total_tokens,
+        )
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -658,6 +666,17 @@ class MockDecisionProvider:
     def calls(self) -> int:
         with self._lock:
             return self._calls
+
+    @property
+    def budget(self) -> DecisionBudget | None:
+        return self._budget
+
+    def with_fresh_budget(self) -> "MockDecisionProvider":
+        if self._budget is None:
+            return self
+        clone = copy.copy(self)
+        clone._budget = self._budget.fresh_copy()
+        return clone
 
     def capabilities(self) -> DecisionCapabilities:
         return DecisionCapabilities(
@@ -856,6 +875,35 @@ class TypeSafeJevProvider:
     @property
     def endpoint_host(self) -> str:
         return self._endpoint_host
+
+    @property
+    def budget(self) -> DecisionBudget | None:
+        return self._budget
+
+    def with_fresh_budget(
+        self,
+        *,
+        redaction_terms: Sequence[str] | None = None,
+    ) -> "TypeSafeJevProvider":
+        extra_terms: list[str] = list(self._redaction_terms)
+        changed_terms = False
+        if redaction_terms is not None:
+            if isinstance(redaction_terms, str) or not isinstance(redaction_terms, Sequence):
+                raise DecisionConfigurationError("redaction_terms must be a sequence of strings")
+            for term in redaction_terms:
+                if not isinstance(term, str):
+                    raise DecisionConfigurationError("redaction_terms must contain strings")
+                if term not in extra_terms:
+                    extra_terms.append(term)
+                    changed_terms = True
+        if self._budget is None and not changed_terms:
+            return self
+        clone = copy.copy(self)
+        if self._budget is not None:
+            clone._budget = self._budget.fresh_copy()
+        if changed_terms:
+            clone._redaction_terms = tuple(extra_terms)
+        return clone
 
     def __repr__(self) -> str:
         return (

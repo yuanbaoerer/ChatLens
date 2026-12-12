@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import stat
 import tempfile
 import unittest
 from dataclasses import replace
@@ -461,6 +463,65 @@ class ReportExportTests(unittest.TestCase):
             skipped_html,
         )
 
+
+    def test_unredacted_export_without_canonical_urls_masks_urls_and_updates_policy(self):
+        base = self._compose_report()
+        member_focus = {
+            "selected_senders": ["u_alice_secret"],
+            "summary": {
+                "selected_count": 1,
+                "selected_messages": 2,
+                "selected_duplicate_messages": 1,
+                "group_repeat_messages": 1,
+                "internal_duplicate_messages": 0,
+                "pairwise_skipped": False,
+                "pairwise_truncated": False,
+            },
+            "members": [],
+            "pairwise_overlap": [],
+            "clusters": [{
+                "cluster_id": "lnk-focus-1",
+                "kind": "link",
+                "relation": "canonical_url",
+                "scope": "cross_group",
+                "occurrence_count": 2,
+                "selected_occurrence_count": 1,
+                "selected_repeat_count": 0,
+                "selected_senders": ["u_alice_secret"],
+                "unique_sender_count": 2,
+                "extra_label": "https://secret.example.org/private?token=abc",
+                "first_seen": None,
+                "last_seen": None,
+                "sample_evidence_ids": ["m-1"],
+            }],
+        }
+        report = replace(base, member_focus=member_focus)
+        opts = ExportOptions(redact=False, include_canonical_urls=False)
+
+        preview = preview_export(report, format="json", options=opts)
+        self.assertNotIn("raw_message_text", preview.excluded_data)
+        self.assertIn("canonical_urls", preview.excluded_data)
+        self.assertIn("unredacted_export_selected", preview.warnings)
+        self.assertNotIn("canonical_urls_included", preview.warnings)
+
+        payload = json.loads(export_report_json(report, opts))
+        self.assertNotIn("raw_message_text", payload["export_metadata"]["excluded_data"])
+        self.assertIn("canonical_urls", payload["export_metadata"]["excluded_data"])
+        self.assertIn("unredacted_export_selected", payload["export_metadata"]["warnings"])
+        for link in payload["duplicate_clusters"]["links"]:
+            self.assertEqual(link["canonical_url"], "[链接]")
+            self.assertEqual(link["host"], "[域名]")
+        self.assertEqual(payload["member_focus"]["clusters"][0]["extra_label"], "[链接]")
+        self.assertNotIn("secret.example.org/private", json.dumps(payload["duplicate_clusters"]))
+
+    def test_write_report_export_restricts_posix_permissions(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permissions check")
+        report = self._compose_report()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path, _preview = write_report_export(report, Path(tmp), "report.json", format="json")
+            mode = stat.S_IMODE(out_path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
 
 if __name__ == "__main__":
     unittest.main()
