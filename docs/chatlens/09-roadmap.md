@@ -2,9 +2,9 @@
 
 Each task uses focused PR, tests, evidence, no auto-merge. Dependencies are logical task IDs, not assumed GitHub issue numbers.
 
-## Current progress snapshot (2026-12-08)
+## Current progress snapshot (2026-12-13)
 
-Implementation extends Moect `1.4.0` (`sync/upstream-1.4.0`, `7fe8b00`) with CL-00..CL-19 analytics, desktop Jev/LLM provider wiring, `chatrecord` deduplication, repeater ranking + banter, PNG summary poster export, and `fix/opencode-go-provider-ux` (OpenCode Go endpoint normalization, per-profile defaults, `x-opencode-session`, `/models` discovery, and connection probe UX).
+Implementation extends Moect `1.4.0` (`sync/upstream-1.4.0`, `7fe8b00`) with CL-00..CL-19 analytics, desktop Jev/LLM/optional Embedding provider wiring, `chatrecord` deduplication, repeater ranking + banter, PNG summary poster export, OpenCode Go normalization/probe UX, member focus (`cl-12-v2`) with default export privacy masking, Vitest UI tests, read-only local plain media resolution, Stages A/B/C resilience & performance hardening, CI `--require-complete` enforcement, `_phash` optimization, and flat-image / partial AI coverage guards (through `main` `572ba1f`, PR #50).
 
 | Scope | Status | Evidence |
 |---|---|---|
@@ -17,13 +17,16 @@ Implementation extends Moect `1.4.0` (`sync/upstream-1.4.0`, `7fe8b00`) with CL-
 | Review hardening | Merged [PR #32](https://github.com/yuanbaoerer/ChatLens/pull/32) (`af53676`, feature commit `5e42e38`) | 348 Analytics tests; Windows [run 47475048037](https://github.com/yuanbaoerer/ChatLens/actions/runs/47475048037) |
 | CL-19 AI wiring, `chatrecord` dedup, repeaters/banter, PNG poster & Moect UI | **Merged into `main`** (`feat/chatlens-ai-banter-poster`) | 363 Analytics tests (1 skipped on Linux/WSL); 8 Moect tests; `tsc --noEmit` & Vite build |
 | Upstream Moect `1.4.0` sync (`sync/upstream-1.4.0`) | **Merged into local `main`** (`7fe8b00`) | Fork identity & `_chatlens` bridge preserved; Windows version/publisher/acceptance checks & `tsc --noEmit` |
-| OpenCode Go defaults, session header, `/models` & probe UI (`fix/opencode-go-provider-ux`) | **Verified & merging into local `main`** | **365 Analytics tests** (1 Windows-host skip); **8 WSL-compatible Moect tests**; `tsc --noEmit` & Vite build |
-| Group activity sort, member focus, OpenCode catalog filtering (`64cf4b9`) | **Merged into local `main`** | **373 Analytics tests** (7 Windows-host skips, Windows 3.11 venv); `tsc --noEmit` & Vite build; member focus included in JSON/HTML export |
+| OpenCode Go defaults, session header, `/models` & probe UI (`fix/opencode-go-provider-ux`) | **Merged into `main`** (`1f53a13`) | **365 Analytics tests** (1 Windows-host skip); **8 WSL-compatible Moect tests**; `tsc --noEmit` & Vite build |
+| Group activity sort, member focus, OpenCode catalog filtering (`64cf4b9`) | **Merged into `main`** (`64cf4b9`) | **373 Analytics tests** (7 Windows-host skips, Windows 3.11 venv); `tsc --noEmit` & Vite build; member focus included in JSON/HTML export |
+| Member focus hardening, export privacy, caching, UI a11y & Vitest | **Merged** ([PR #34](https://github.com/yuanbaoerer/ChatLens/pull/34)–[PR #45](https://github.com/yuanbaoerer/ChatLens/pull/45)) | Report schema `cl-12-v2`, default group/pseudonym masking, report/member caches, `useVisibleInterval` & Vitest suite |
+| Stages A/B/C hardening, read-only plain media, perf & opt-in Embedding | **Merged** ([PR #46](https://github.com/yuanbaoerer/ChatLens/pull/46)–[PR #48](https://github.com/yuanbaoerer/ChatLens/pull/48), `f2516ab`) | 429 Analytics tests (1 Windows skip), 40 Vitest tests, CI `--require-complete` gate |
+| Media `_phash` optimization, flat-image guard & partial AI coverage | **Merged** ([PR #49](https://github.com/yuanbaoerer/ChatLens/pull/49), [PR #50](https://github.com/yuanbaoerer/ChatLens/pull/50), `572ba1f`) | **433 Analytics tests** (1 Windows-only skip); **8 WSL-compatible Moect tests**; **40 Vitest tests** (8 files), `tsc --noEmit` & Vite build |
 | Native Windows manual acceptance | **Pending** | [windows-acceptance.md](windows-acceptance.md) |
 | Authorized holdout and live provider evaluation | **Pending** | [08-evaluation.md](08-evaluation.md) |
 
-- Latest WSL verification: **365 Analytics tests** (`Ran 365 tests`, 1 Windows-only skip `test_desktop_service_routes_chatlens_actions`) and **8 WSL-compatible Moect tests** (`tests/test_windows_version.py`, `tests/test_publisher_startup.py`; `tests/test_online.py` requires Windows `ctypes.windll`); frontend `tsc --noEmit` and Vite build pass.
-- Desktop AI configuration persists non-secret `generation` (LLM) and `decision` (Jev) settings in `<app_data>/chatlens/providers.json` (`0600` POSIX; Windows DPAPI encrypted blobs / non-Windows session-only memory + env vars).
+- Latest WSL verification on `572ba1f` (`.venv-wsl`, Python 3.11.15): **433 Analytics tests** (`Ran 433 tests`, 1 Windows-only skip `test_desktop_service_routes_chatlens_actions`) and **8 WSL-compatible Moect tests** (`tests/test_windows_version.py`, `tests/test_publisher_startup.py`; `tests/test_online.py` requires Windows `ctypes.windll`); frontend **40 Vitest tests** (8 test files), `tsc --noEmit` and Vite build pass.
+- Desktop AI configuration persists non-secret `generation` (LLM), `decision` (Jev) and optional `embedding` settings in `<app_data>/chatlens/providers.json` (`0600` POSIX; Windows DPAPI encrypted blobs / non-Windows session-only memory + env vars).
 - Retention settings persist in `<app_data>/chatlens/retention-policy.json`; export (`png`, `html`, `json`) saves only to the configured export directory.
 - Native Windows WebView2 interactive UI, DPAPI real key round-trip, live WeChat 4.x database/media coverage, and live LLM/Jev endpoint acceptance remain pending.
 
