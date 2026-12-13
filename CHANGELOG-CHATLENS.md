@@ -4,6 +4,20 @@
 
 ---
 
+## 2026-12-12
+
+### 平坦图片防误判与部分 AI 覆盖率标记（`fix/flat-media-and-ai-coverage` / PR #50，`7972d08`、`572ba1f`）
+- **平坦图片亮度差校验**：`MediaDuplicateAnalyzer` 升级至 `v3`，新增 `_FrameFingerprint.flat_luma` 记录接近纯色/低对比度缩略图的平均亮度；当比对双方帧均为平坦画面且亮度差超过 `_MAX_FLAT_LUMA_DELTA`（`24`）时拒绝判定为近重复，并在 `flat_luma` 诊断项中计数。
+- **部分 AI 分块降级标记**：`ReportComposer` 为 `summary` 与 `topics` 的 `partial_diagnostics` 补充 `partial_chunk_failures:` 前缀匹配，确保分块调用部分失败降级时在报告中显式标记为部分覆盖而非完整结果。
+- **回归**：补充平坦图片拒绝与部分 AI 覆盖率回归测试；WSL Python 3.11 下通过 433 个 Analytics 测试（1 个 Windows 专属跳过）及 8 个 Moect WSL 基线测试；前端通过 8 个文件共 40 个 Vitest 测试，`tsc --noEmit` 与 Vite 构建通过。
+
+### 媒体感知哈希与签名提取性能优化（`perf/media-phash-optimization` / PR #49，`c90df5e`、`1b73074`）
+- **纯 Python + Pillow 性能路径优化**：使用对称折叠二维 DCT 与 `struct.unpack` 替代嵌套生成器计算 `_phash`（与原输出保持 0 比特差异）；`_to_gray32` 采用 `reducing_gap=3.0` 并按像素规模自适应调整缩放与灰度转换顺序；使用 256 项查找表及预乘 `RGBa`/`La` 32×32 `ImageChops` 加速透明底白底合成。
+- **格式解码与动图采样剪枝**：预计算支持格式集合，JPEG 使用 `draft('L', (128, 128))`，非 TIFF 图像的 EXIF 旋转延后至 32×32 缩略图阶段执行，TIFF 先加载再读取方向；移除动图帧 `.copy()`，GIF 仅加载被采样帧并在满足条件时跳过非采样的全画布 `disposal=2` 帧。
+- **回归**：补充 JPEG/TIFF EXIF 方向、`RGBA`/`LA`/`P` 白底合成及 GIF `disposal=2` 跳帧采样回归测试。
+
+---
+
 ## 2026-12-11
 
 ### 阶段 C AI 弹性、可选语义向量检索与 CI 完整性门禁（`feat/stage-c-ai-embedding-resilience`）
