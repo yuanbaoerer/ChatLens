@@ -1,0 +1,57 @@
+.plugin-list {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr));
+  gap:20px;
+}
+.plugin-card {
+  display:flex;
+  flex-direction:column;
+  background:radial-gradient(ellipse 70% 100% at 100% 0%,color-mix(in srgb,var(--primary) 8%,transparent),transparent),var(--card);
+  transition:border-color .2s,box-shadow .2s;
+}
+.plugin-card:hover {
+  border-color:color-mix(in srgb,var(--primary) 24%,var(--border));
+  box-shadow:0 5px 18px color-mix(in srgb,var(--primary) 5%,transparent);
+}
+.plugin-symbol {
+  display:grid;
+  place-items:center;
+  flex:none;
+  width:50px;
+  height:50px;
+  border-radius:16px;
+  background:linear-gradient(140deg,color-mix(in srgb,var(--primary) 75%,white),var(--primary) 75%);
+  color:var(--primary-foreground);
+  box-shadow:inset 0 1px 1px #ffffff52,0 3px 9px color-mix(in srgb,var(--primary) 15%,transparent);
+}
+.plugin-wave {
+  flex:1 1 0;
+  min-width:0;
+  max-width:250px;
+  height:54px;
+  margin-left:auto;
+  fill:var(--primary);
+  opacity:.36;
+  transition:opacity .32s;
+  mask-image:linear-gradient(90deg,transparent,black 35%,black 74%,transparent);
+}
+.plugin-card:hover .plugin-wave { opacity:.6; }
+.plugin-yearline { color:var(--primary); }
+.plugin-yearline circle { transform-box:fill-box; transform-origin:center; }
+@media(prefers-reduced-motion:no-preference) {
+  .plugin-yearline path[pathLength] { stroke-dasharray:1; animation:plugin-trace .84s cubic-bezier(.24,.68,.22,1) both; }
+  .plugin-yearline path:last-child { animation-delay:.08s; }
+  .plugin-yearline circle { animation:plugin-marker .36s .34s ease-out both; }
+  .plugin-card:is(:hover,:focus-within) .plugin-yearline circle { animation:plugin-pulse .78s ease-in-out; }
+  .plugin-card:is(:hover,:focus-within) .plugin-yearline circle:nth-of-type(n+2) { animation-delay:.1s; }
+  .plugin-card:is(:hover,:focus-within) .plugin-yearline circle:nth-of-type(n+3) { animation-delay:.2s; }
+  .plugin-card { animation:plugin-enter .35s cubic-bezier(.2,.82,.2,1); }
+  .plugin-card:hover .plugin-wave rect { animation:plugin-sound .55s ease-in-out; transform-origin:center; }
+  .plugin-card:hover .plugin-wave rect:nth-child(3n) { animation-delay:.06s; }
+  .plugin-card:hover .plugin-wave rect:nth-child(3n+1) { animation-delay:.12s; }
+}
+@keyframes plugin-trace { from { stroke-dashoffset:1; } }
+@keyframes plugin-marker { from { transform:scale(0); } }
+@keyframes plugin-pulse { 40% { transform:scale(1.36); } }
+@keyframes plugin-enter { from { opacity:0; transform:translateY(6px); } }
+@keyframes plugin-sound { 35% { transform:scaleY(.6); } 68% { transform:scaleY(1.1); } }

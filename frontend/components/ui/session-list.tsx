@@ -110,6 +110,8 @@ export interface SessionListProps {
   onToggleBatchMode?: () => void
   onSelectAll?: (filteredIds?: Set<string>) => void
   onClearSelection?: () => void
+  onHideSelected?: (event: React.MouseEvent<HTMLButtonElement>) => void
+  hasHiddenSessions?: boolean
   onToggleItem?: (type: 'group' | 'friend', id: string) => void
   /**
    * Issue #344: shift+click 区间多选 / 区间反选 用的批量增删接口。
@@ -119,10 +121,13 @@ export interface SessionListProps {
   onOpenBatchExportDialog?: (event: React.MouseEvent<HTMLButtonElement>) => void
   canRestoreLastExport?: boolean
   onRestoreLastExport?: () => Promise<boolean>
+  onCancelRestore?: () => void
   onPreviewChat?: (id: string, event: React.SyntheticEvent<HTMLElement>) => void
   onExportChat?: (id: string, event: React.MouseEvent<HTMLElement>) => void
 }
 
+
+const selectionAction = "px-2 py-1.5 text-[13px] text-muted-foreground hover:text-foreground rounded-full hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors disabled:opacity-40"
 
 function SessionListComponent({
   sortPreference,
@@ -136,11 +141,14 @@ function SessionListComponent({
   onToggleBatchMode,
   onSelectAll,
   onClearSelection,
+  onHideSelected,
+  hasHiddenSessions,
   onToggleItem,
   onSelectMany,
   onOpenBatchExportDialog,
   canRestoreLastExport,
   onRestoreLastExport,
+  onCancelRestore,
   onPreviewChat,
   onExportChat,
 }: SessionListProps) {
@@ -178,6 +186,12 @@ function SessionListComponent({
   const searchInputRef = useRef<HTMLInputElement>(null)
   // Issue #344: 记住上一次点击的 row key，用于 shift+click 区间多选。
   const lastClickedKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!batchMode || !selectedItems.size) lastClickedKeyRef.current = null
+  }, [batchMode, selectedItems.size])
+
+  useEffect(() => { onCancelRestore?.() }, [onCancelRestore, search, type, sortField, sortOrder, page, pageSize])
 
   const restoreLastExport = async () => {
     if (await onRestoreLastExport?.()) {
@@ -246,6 +260,7 @@ function SessionListComponent({
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('[role="dialog"], dialog'))) return
       // Don't trigger if user is typing in an input
       const isInputFocused = document.activeElement?.tagName === 'INPUT' ||
                              document.activeElement?.tagName === 'TEXTAREA'
@@ -284,7 +299,6 @@ function SessionListComponent({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [search, setSearch, batchMode, onToggleBatchMode, page, setPage, hasPrevPage, hasNextPage])
 
-  const hasActiveFilters = search || type !== 'all'
   const renderSessionItem = useCallback((item: SessionItem, index: number, items: SessionItem[]) => {
     const isSelected = selectedItems.has(`${item.type}_${item.id}`)
     const isPreviousSelected =
@@ -328,7 +342,6 @@ function SessionListComponent({
           className="[--batch-selection-gap:0.75rem]"
           checked={isSelected}
           label={`选择会话 ${item.name}`}
-          onCheckedChange={() => onToggleItem?.(item.type, item.id)}
         />
 
         <Avatar className="w-10 h-10 rounded-full overflow-hidden flex-shrink-0 mr-3">
@@ -449,18 +462,6 @@ function SessionListComponent({
             )}
           </button>
 
-          {/* Clear Filters */}
-          {hasActiveFilters && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-8 rounded-full text-[13px] leading-none text-muted-foreground hover:text-foreground"
-              onClick={resetFilters}
-            >
-              <X className="w-3.5 h-3.5" />
-              清除
-            </Button>
-          )}
         </div>
       </div>
 
@@ -469,8 +470,10 @@ function SessionListComponent({
         <div className="py-16 mt-4 text-center">
           {groups.length === 0 && friends.length === 0 ? (
             <>
-              <p className="text-sm text-foreground">暂无会话数据</p>
-              <p className="text-xs text-muted-foreground/60 mt-1">请确认 微信归档已连接，然后点击 &quot;刷新列表&quot;</p>
+              <p className="text-sm text-foreground">{hasHiddenSessions ? '暂无可见会话' : '暂无会话数据'}</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                {hasHiddenSessions ? '可在「设置 → 数据来源 → 隐藏列表」中恢复会话。' : '请确认微信归档已连接，然后刷新列表。'}
+              </p>
             </>
           ) : (
             <>
@@ -495,6 +498,7 @@ function SessionListComponent({
       )}
 
       {/* Floating Batch Toolbar */}
+      <div className="contents" inert={!batchMode}>
       <AnimatePresence>
         {batchMode && (
           <motion.div
@@ -512,12 +516,10 @@ function SessionListComponent({
                 已选择 {selectedItems.size} 项
               </span>
               {selectedItems.size > 0 && (
-                <button
-                  onClick={onClearSelection}
-                  className="px-2 py-0.5 text-[12px] text-muted-foreground/60 hover:text-muted-foreground rounded-full hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors mr-1"
-                >
-                  清空
-                </button>
+                <>
+                  <button onClick={onClearSelection} className={selectionAction}>清空</button>
+                  <button onClick={onHideSelected} disabled={!onHideSelected} className={selectionAction}>隐藏</button>
+                </>
               )}
               <span className="w-px h-4 bg-black/[0.08] dark:bg-white/[0.1]" />
               {type === 'all' && (
@@ -578,8 +580,7 @@ function SessionListComponent({
           </motion.div>
         )}
       </AnimatePresence>
-
-
+      </div>
 
       {/* Pagination */}
       {totalPages > 1 && (

@@ -65,7 +65,7 @@ export function ImagePreview({src, alt, label = "放大图片", nested, classNam
         <DialogTitle className="sr-only">图片预览</DialogTitle>
         <div className="mb-2 flex justify-end">
           <DialogClose asChild>
-            <Button variant="ghost" size="sm" className="rounded-full">关闭</Button>
+            <Button data-nested-close={nested ? "" : undefined} variant="ghost" size="sm" className="rounded-full">关闭</Button>
           </DialogClose>
         </div>
         {loadFullSize

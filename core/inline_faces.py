@@ -53,7 +53,7 @@ class ArchiveFaces:
         for child in children if isinstance(children, list) else []:
             self.remember(child, depth + 1)
 
-    def write(self, folder):
+    def write(self, folder, *, script=True):
         mapping, copied = {}, {}
         for name in sorted(self.names):
             self.cancel()
@@ -78,5 +78,7 @@ class ArchiveFaces:
                     continue
             if copied[filename]:
                 mapping[name] = copied[filename]
-        script = 'window.MoectInlineFaces=' + json.dumps(mapping, ensure_ascii=False).replace('<', '\\u003c') + ';\n'
-        (folder / 'builtin-faces.js').write_text(script, encoding='utf-8')
+        if script:
+            data = json.dumps(mapping, ensure_ascii=False).replace('<', '\\u003c')
+            (folder / 'builtin-faces.js').write_text('window.MoectInlineFaces=' + data + ';\n', encoding='utf-8')
+        return mapping

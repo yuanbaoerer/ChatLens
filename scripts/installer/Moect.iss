@@ -1,6 +1,6 @@
 ; Build with scripts/installer/build.ps1 after python scripts/build.py.
 #ifndef AppVersion
-  #define AppVersion "1.4.0"
+  #define AppVersion "2.1.1"
 #endif
 
 [Setup]
@@ -32,7 +32,7 @@ DisableStartupPrompt=yes
 ShowLanguageDialog=no
 UsePreviousAppDir=yes
 CloseApplications=yes
-CloseApplicationsFilter=Moect.exe
+CloseApplicationsFilter=Moect.exe,MoectMCP.exe
 RestartApplications=no
 SetupMutex=MoectChatLensInstaller-4F2C9B7E-6A1D-4C3E-9B52-7D8E1A0F6C24
 VersionInfoVersion={#AppVersion}
@@ -58,6 +58,8 @@ Source: "..\..\build-support\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
 
 [InstallDelete]
 Type: files; Name: "{app}\修复说明.md"
+; Obsolete pywebview HTTPS dependency shipped in 1.4.1.
+Type: files; Name: "{app}\_internal\cryptography\hazmat\bindings\_rust.pyd"; Check: FileExists(ExpandConstant('{app}\Moect.exe'))
 
 [Icons]
 Name: "{userdesktop}\Moect ChatLens"; Filename: "{app}\Moect.exe"; WorkingDir: "{app}"; Tasks: desktopicon

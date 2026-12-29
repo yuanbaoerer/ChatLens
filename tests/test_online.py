@@ -64,6 +64,25 @@ class OnlineTests(unittest.TestCase):
         new=copy.deepcopy(self.feed);new['sequence']=11;new['announcements'].append({**new['announcements'][0],'id':'synthetic-2'})
         self.accept(new);self.assertEqual(self.online.status()['unread_count'],1)
 
+    def test_cached_notice_order_respects_the_clock_and_read_is_idempotent(self):
+        now = datetime.now(timezone.utc)
+        self.feed['announcements'].append(dict(self.feed['announcements'][0], id='future',
+            published_at=(now+timedelta(hours=1)).isoformat(), expires_at=(now+timedelta(hours=3)).isoformat()))
+        self.accept()
+        def ids(hours):
+            with patch('core.online.time.time', return_value=(now+timedelta(hours=hours)).timestamp()):
+                return [item['id'] for item in self.online.status(True)['announcements']]
+        self.assertEqual(ids(0), ['synthetic-1'])
+        self.assertEqual(ids(2), ['future','synthetic-1'])
+        self.assertEqual(ids(3), ['synthetic-1'])
+        self.assertEqual(ids(144), [])
+        self.online.visible['synthetic-1'] = (2.1,None)
+        first = self.online.notice_read({'id':'synthetic-1'})
+        with patch.object(self.online,'_save',side_effect=AssertionError('duplicate write')):
+            again = self.online.notice_read({'id':'synthetic-1'})
+        self.assertEqual(first['revision'], again['revision'])
+        self.assertTrue(again['announcements'][0]['read'])
+
     def test_read_save_failure_does_not_consume_notice(self):
         self.online.visible['synthetic-1']=(2.1,None)
         with patch.object(self.online,'_save',side_effect=OSError('Synthetic failure')):
@@ -74,6 +93,35 @@ class OnlineTests(unittest.TestCase):
         data=copy.deepcopy(self.feed);n=data['announcements'][0];n['expires_at']=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat();self.accept(data);self.assertEqual(self.online.status()['unread_count'],0)
         data=copy.deepcopy(self.feed);data['announcements'][0]['published_at']=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat();self.accept(data);self.assertEqual(self.online.status()['unread_count'],0)
         data=copy.deepcopy(self.feed);data['announcements'][0]['min_version']='99.0.0';self.accept(data);self.assertEqual(self.online.status()['unread_count'],0)
+
+    def test_distinct_notice_images_can_share_a_url(self):
+        url, digest = next(iter(self.feed['announcements'][0]['assets'].items()))
+        newer = dict(self.feed['announcements'][0], id='different-picture', assets={url:'0'*64})
+        self.feed['announcements'].insert(0, newer)
+        self.accept()
+        request = {'url':url, 'digest':digest}
+        with patch.object(self.online, '_bytes', return_value=PNG) as fetch:
+            image = self.online.image(request)
+            self.assertTrue(image['url'].startswith('data:image/png;base64,'))
+            self.assertEqual(self.online.image(dict(request, cached_only=True)), image)
+            self.assertEqual(self.online.image(dict(request, digest='f'*64)), {'url':''})
+            self.feed['announcements'].pop()
+            self.accept()
+            self.assertEqual(self.online.image(request), {'url':''})
+            fetch.assert_called_once()
+
+    def test_cached_only_notice_picture_never_downloads_or_uses_stale_content(self):
+        url, digest = next(iter(self.feed['announcements'][0]['assets'].items()))
+        request = {'url':url, 'digest':digest, 'cached_only':True}
+        with patch.object(self.online, '_bytes', side_effect=AssertionError('No prefetch over network')):
+            self.assertEqual(self.online.image(request), {'url':''})
+            cached = self.online.root/'images'/digest
+            cached.parent.mkdir(exist_ok=True)
+            cached.write_bytes(b'corrupt')
+            self.assertEqual(self.online.image(request), {'url':''})
+            cached.write_bytes(PNG)
+            self.assertEqual(self.online.image(dict(request,digest='0'*64)), {'url':''})
+            self.assertTrue(self.online.image(request)['url'].startswith('data:image/png;base64,'))
 
     def test_images_require_signed_hash_are_local_data_and_cache_reused(self):
         with patch.object(self.online,'_bytes',return_value=PNG) as fetch:
@@ -189,13 +237,17 @@ class OnlineTests(unittest.TestCase):
         return app
 
     def test_apply_waits_for_jobs_and_uses_external_helper_before_rejecting_new_jobs(self):
-        app=self.ready_installer();self.service.config['tasks']=[{'status':'running','kind':'export'}]
+        app=self.ready_installer()
+        with patch.object(self.service.plugins, 'operation', ('sensevoice', None)):
+            with self.assertRaisesRegex(ValueError, '插件'):self.online.prepare_apply()
+        self.service.config['tasks']=[{'status':'running','kind':'export'}]
         with self.assertRaisesRegex(ValueError,'任务结束'):self.online.prepare_apply()
         self.service.config['tasks']=[]
         with patch.object(self.online,'install_mode',return_value='installer'),patch('core.online.sys.executable',str(app/'Moect.exe')),patch('core.online.subprocess.Popen') as process:
             self.assertEqual(self.online.prepare_apply(),{'ready':True})
             helper=Path(process.call_args.args[0][0]);self.assertFalse(helper.is_relative_to(app));self.assertTrue(helper.is_file())
         with self.assertRaisesRegex(ValueError,'更新'):self.service._new_job('export','Synthetic blocked export')
+        with self.assertRaisesRegex(ValueError,'更新'):self.service.call('plugin_install', {'id':'sensevoice'})
 
     def test_apply_waits_for_background_cache_scan_before_and_after_fetch(self):
         app = self.ready_installer()

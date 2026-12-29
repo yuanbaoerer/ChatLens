@@ -7,6 +7,7 @@ dist/
 release/
 build-support/
 *.spec
+!scripts/windows.spec
 *.log
 version_info.txt
 viewer-syntax.js

@@ -1,6 +1,7 @@
 """Instrumented desktop UI smoke test. Uses only the fictional demo."""
 import json
 from PySide6.QtCore import QTimer
+from tests.edge_smoke import PICKER_MOTION
 
 
 def run(window, directory, app):
@@ -21,9 +22,10 @@ def run(window, directory, app):
         ('sessions-loaded',"[...document.querySelectorAll('button')].filter(b=>b.textContent.trim()==='导出').length===7",lambda:capture('02-sessions')),
         ('open-preview',"window.__wce.showPreview('demo_design@chatroom');true",None),
         ('preview-loaded',"document.body.textContent.includes('周末的天气看起来不错')",lambda:capture('03-message-preview')),
+        ('date-picker-motion',PICKER_MOTION,None),
         ('close-preview',"window.__wce.closePreview();true",None),
         ('show-export',"window.__wce.chooseItems(['demo_design@chatroom','demo_lin']);true",None),
-        ('export-dialog',"document.querySelector('[role=dialog]')?.textContent.includes('配置就绪')",lambda:capture('04-export-dialog')),
+        ('export-dialog',"document.querySelector('.moect-workspace-dialog[data-state=open]:not(.moect-chat-preview)')?.textContent.includes('配置就绪')",lambda:capture('04-export-dialog')),
         ('create-export',"[...document.querySelectorAll('button')].find(b=>b.textContent==='开始批量导出').click();true",None),
         ('job-completed',"window.__wce.state.tasks.some(t=>t.kind==='export'&&t.status==='completed')",lambda:capture('05-tasks')),
         ('theme',"document.querySelector('[title=切换亮暗]').click();true",None),

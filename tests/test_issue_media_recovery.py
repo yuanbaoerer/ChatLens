@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from core.account_exporting import export_moments
 from core.exporting import export_session
-from core.image_recovery import recent_image_samples, recover_local_images
+from core.image_recovery import recent_image_samples
 from core.resources import ResourceStore
 from core.service import Service
 from core.sticker_cache import StickerCache
@@ -38,7 +38,7 @@ class IssueMediaRecoveryTests(unittest.TestCase):
         context.start();self.addCleanup(context.stop)
 
     def test_preview_is_local_and_encrypted_is_not_reported_as_missing(self):
-        with patch('core.image_recovery.find_dat_aes_key', side_effect=AssertionError('No automatic recovery')):
+        with patch('core.resources.ResourceStore._download', side_effect=AssertionError('Preview must stay offline')):
             preview = self.service.account_assets({'kind': 'moments'})
         post = next(post for post in preview['posts'] if post['id'] == '100')
         self.assertFalse(post['thumbnails'])
@@ -51,66 +51,6 @@ class IssueMediaRecoveryTests(unittest.TestCase):
         self.assertEqual(post['media_diagnostics'][0]['reason'], 'aes_key_unavailable')
         self.assertGreater(result['resource_summary']['encrypted'], 0)
         self.assertNotIn(self.key.decode(), (output / 'resource-report.jsonl').read_text(encoding='utf-8'))
-
-    def test_recovery_help_preference_is_strict_durable_and_rolled_back_on_save_failure(self):
-        self.assertFalse(self.service.state()['image_recovery_skip_help'])
-        for value in ('true',1,None,[]):
-            with self.subTest(value=value),self.assertRaises(ValueError):
-                self.service.settings({'image_recovery_skip_help':value})
-        with patch.object(self.service,'save',side_effect=OSError('Synthetic write failure')):
-            with self.assertRaises(OSError):self.service.settings({'image_recovery_skip_help':True})
-        self.assertFalse(self.service.state()['image_recovery_skip_help'])
-        self.service.settings({'image_recovery_skip_help':True})
-        reloaded=Service(ASSETS,self.root/'state')
-        try:self.assertTrue(reloaded.state()['image_recovery_skip_help'])
-        finally:reloaded.shutdown()
-
-    def test_recovery_clears_failed_preview_and_exports_with_the_verified_key(self):
-        self.service.account_assets({'kind': 'moments'})
-        revision = self.service.state()['library']['data_revision']
-        with patch('core.image_recovery.find_dat_aes_key', return_value=self.key) as scanner:
-            job = self.service.call('recover_images', {})
-            self.service.pool.shutdown(wait=True)
-        self.assertEqual(self.service.config['tasks'][-1]['status'], 'completed')
-        self.assertEqual(self.service.config['tasks'][-1]['id'], job['job'])
-        self.assertLessEqual(scanner.call_args.kwargs['timeout'], 45)
-        self.assertNotEqual(self.service.state()['library']['data_revision'], revision)
-        self.assertFalse(self.service._moments_preview_cache)
-        result = self.service.account_assets({'kind': 'moments'})
-        post = next(post for post in result['posts'] if post['id'] == '100')
-        self.assertTrue(post['thumbnails'])
-        output = self.root / 'recovered-export';output.mkdir()
-        with self.service.read_archive() as archive:
-            export_moments(archive, self.library, {}, output, ASSETS, lambda *args: None, lambda: None, lambda _: None)
-        result = json.loads((output / 'data.json').read_text(encoding='utf-8'))
-        self.assertTrue(next(post for post in result['items'] if post['id'] == '100')['resources'])
-        self.assertEqual(self.service._cache_readers, 0)
-
-    def test_cancelled_account_recovery_cannot_restore_a_logged_out_library(self):
-        def recover(*args, **kwargs):
-            self.service.logout()
-            return self.key
-        with patch('core.image_recovery.find_dat_aes_key', side_effect=recover):
-            self.service.recover_images();self.service.pool.shutdown(wait=True)
-        self.assertIsNone(self.service.library)
-        self.assertEqual(self.service.config['tasks'][-1]['status'], 'cancelled')
-        self.assertFalse(list((self.root / 'state').rglob('image-keys.json')))
-
-    def test_invalid_recovered_key_is_not_saved(self):
-        with self.service.read_archive() as archive:
-            with patch('core.image_recovery.find_dat_aes_key', return_value=b'WrongSynthetic01'):
-                with self.assertRaisesRegex(ValueError, '未通过完整校验'):
-                    recover_local_images(archive.data, lambda: None, lambda _: None)
-        self.assertFalse(list((self.root / 'state').rglob('image-keys.json')))
-
-    def test_process_permission_failure_is_distinct_from_missing_files(self):
-        def denied(*args, **kwargs):
-            kwargs['diagnostics'].update(processes_found=3, processes_readable=0)
-            return None
-        with self.service.read_archive() as archive:
-            with patch('core.image_recovery.find_dat_aes_key', side_effect=denied):
-                with self.assertRaisesRegex(ValueError, '无法读取微信进程'):
-                    recover_local_images(archive.data, lambda: None, lambda _: None)
 
     def test_recent_samples_are_sorted_and_do_not_include_other_accounts(self):
         recent = self.sns.with_name('f' * 32)
@@ -151,11 +91,6 @@ class IssueMediaRecoveryTests(unittest.TestCase):
                 self.assertEqual(store.sticker_decoder.scan_timeout, 0)
             finally:
                 store.close()
-
-    def test_recovery_is_blocked_during_storage_maintenance(self):
-        self.service._maintenance = True
-        with self.assertRaisesRegex(ValueError, '整理缓存'):
-            self.service.recover_images()
 
     def test_unverified_emoticon_key_is_not_persisted(self):
         output = self.root / 'invalid-emoji';output.mkdir()

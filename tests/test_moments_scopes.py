@@ -124,7 +124,7 @@ class MomentsScopeTests(unittest.TestCase):
 const assert=require('node:assert/strict');
 const first=Date.parse('2026-11-01T00:00:00+08:00')/1000,last=Date.parse('2026-11-01T23:59:59+08:00')/1000;
 const f={sticker:false,group:'friend',q:'',from:first,to:last};
-for(const time of [first,last])assert.equal(matchesCollectionItem({author:'friend',create_time:time},f),true);
+for(const time of [first,last,last+0.75])assert.equal(matchesCollectionItem({author:'friend',create_time:time},f),true);
 for(const time of [first-1,last+1])assert.equal(matchesCollectionItem({author:'friend',create_time:time},f),false);
 assert.equal(matchesCollectionItem({author:'other',create_time:first},f),false);
 assert.equal(isSystemMessage({kind:'system'}),true);assert.equal(isSystemMessage({type:10002}),true);

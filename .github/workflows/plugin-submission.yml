@@ -1,0 +1,42 @@
+name: 插件投稿检查
+run-name: 插件投稿检查 ${{ github.event.issue.number || '自测' }}
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  push:
+    branches: [main]
+    paths:
+      - .github/ISSUE_TEMPLATE/plugin.yml
+      - .github/scripts/*plugin_submission.py
+      - .github/workflows/plugin-submission.yml
+      - core/plugin_spec.py
+      - core/plugin_registry.py
+      - core/*_manifest.py
+      - core/plugin_submissions.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: >-
+      github.event_name != 'issues' ||
+      startsWith(github.event.issue.title, '[插件]') ||
+      (contains(github.event.issue.body, '### 插件 ID') && contains(github.event.issue.body, '### 提交 SHA'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    concurrency:
+      group: plugin-submission-${{ github.event.issue.number || 'test' }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            core
+      - name: 检查提交内容
+        run: python3 -B .github/scripts/check_plugin_submission.py

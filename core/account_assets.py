@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
 
-from wx4.reader import ZSTD_MAGIC, decompress_zstd, sqlite_text
+from wx4.reader import ZSTD_MAGIC, backup_uri, decompress_zstd, sqlite_text
 
 HASH=re.compile(r'^[a-fA-F0-9]{32}$')
 
@@ -35,14 +35,17 @@ def fields(row):return {str(k).lower().strip('_'):v for k,v in dict(row).items()
 def identity(value):return hashlib.sha256(text(value).encode('utf-8')).hexdigest()[:20]
 
 
+def asset_db_path(library,relative):
+    target=Path(library.get('assets_root') or library['root'])/relative
+    return target if target.is_file() else Path(library['root'])/relative
+
+
 def open_asset_db(library,relative):
-    root=Path(library.get('assets_root') or library['root'])
-    target=root/relative
-    if not target.is_file():target=Path(library['root'])/relative
+    target=asset_db_path(library,relative)
     if not target.is_file():return None
     con=None
     try:
-        con=sqlite3.connect(target.resolve().as_uri()+'?mode=ro',uri=True)
+        con=sqlite3.connect(backup_uri(target),uri=True)
         con.row_factory=sqlite3.Row;con.text_factory=sqlite_text
         con.execute('PRAGMA query_only=ON')
         return con
@@ -310,7 +313,9 @@ def moment_from_row(row,owner=None):
 
 def moment_preview(post, name_of):
     return {**{key:post.get(key) for key in ('id','author','text','title','create_time','status')},
-            'author_name':name_of(post['author']) or post['author']}
+            'key':post['_key'],'author_name':name_of(post['author']) or post['author'],
+            'image_count':sum(m['kind']=='image' for m in post['media'][:9]),
+            'thumbnails':[],'thumbnail_refs':[],'media_status':[]}
 
 
 class MomentsCatalog:
@@ -319,28 +324,82 @@ class MomentsCatalog:
         self.library=library;self.owner=owner;self.scope=scope;self.author_id=author_id
         self.available=False
 
-    def posts(self,cancel=lambda:None, *, start=None, end=None, row_id=None):
+    PAGE_SIZE = 12
+    STALE = '朋友圈快照或筛选范围已变化，请重新加载列表后再选择。'
+
+    def revision(self, start, end):
+        # Bind row keys to the actual local database and filter, including imported backups.
+        path = asset_db_path(self.library, 'sns/sns.db').resolve()
+        def stamp(file):
+            try:
+                info = file.stat()
+            except FileNotFoundError:
+                return None
+            # SQLite may create an empty WAL when opening a fresh snapshot read-only.
+            return (info.st_ino, info.st_size, info.st_mtime_ns) if info.st_size else None
+        return identity((str(path), stamp(path), stamp(Path(str(path)+'-wal')), self.owner,
+                         self.library.get('assets_revision'), self.scope, self.author_id, start, end))
+
+    @staticmethod
+    def valid_key(key):
+        if not isinstance(key, str) or not re.fullmatch(r'-?[0-9]{1,19}', key):
+            return False
+        value = int(key)
+        return -(1<<63) <= value < (1<<63) and str(value) == key
+
+    def selection(self, options):
+        if not {'momentRevision','ids','exclude_ids','selectedCount'}.intersection(options):
+            return None, set()
+        if options.get('momentRevision') != self.revision(options.get('_start'), options.get('_end')):
+            raise ValueError(self.STALE)
+        ids, excluded, count = options.get('ids'), options.get('exclude_ids', []), options.get('selectedCount')
+        if type(count) is not int or count < 1 or ids == []:
+            raise ValueError('请至少选择一条朋友圈。')
+        if not isinstance(excluded, list) or ids is not None and (not isinstance(ids, list) or excluded):
+            raise ValueError('朋友圈选择无效。')
+        keys = ids if ids is not None else excluded
+        if not all(map(self.valid_key, keys)):
+            raise ValueError('朋友圈选择无效。')
+        unique = set(keys)
+        if len(unique) != len(keys) or ids is not None and count != len(keys):
+            raise ValueError('朋友圈选择无效。')
+        return (unique, set()) if ids is not None else (None, unique)
+
+    def posts(self,cancel=lambda:None, *, start=None, end=None, row_id=None, keys=None, exclude=()):
         con=open_asset_db(self.library,'sns/sns.db')
         if con is None:return
         try:
-            if 'SnsTimeLine' not in tables(con):return
-            columns={r[1] for r in con.execute('PRAGMA table_info(SnsTimeLine)')}
+            table = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='SnsTimeLine'").fetchone()
+            if not table:return
+            columns={r[1].lower() for r in con.execute('PRAGMA table_info(SnsTimeLine)')}
             if not {'tid','user_name','content'}<=columns:raise ValueError('朋友圈数据库结构暂不受支持。')
             if self.scope=='self' and not self.owner:raise ValueError('无法确定当前账号 UID，已停止朋友圈导出。请重新连接微信。')
             self.available=True
             if self.scope=='account' and not self.author_id:return
             target=self.owner if self.scope=='self' else self.author_id if self.scope=='account' else None
-            query='SELECT tid,user_name,content'+(',pack_info_buf' if 'pack_info_buf' in columns else '')+' FROM SnsTimeLine'
+            # The XML ID and tid can repeat. Keep the SQLite locator private to this snapshot.
+            source = 'SnsTimeLine'
+            if 'rowid' in columns or re.search(r'\bWITHOUT\s+ROWID\b', table[0], re.I):
+                source = '(SELECT row_number() OVER (ORDER BY tid,user_name) AS rowid,* FROM SnsTimeLine)'
+            query='SELECT rowid AS locator,tid,user_name,content'+(',pack_info_buf' if 'pack_info_buf' in columns else '')+' FROM '+source
             where, args = [], []
             if target is not None:
                 where.append('user_name=?'); args.append(target)
             if row_id is not None:
                 where.append('tid=?'); args.append(row_id)
+            if keys is not None and len(keys)<=400:
+                if not keys:return
+                where.append('rowid IN ('+','.join('?' for _ in keys)+')')
+                args.extend(map(int, keys))
             if where:
                 query += ' WHERE ' + ' AND '.join(where)
-            for row in con.execute(query+' ORDER BY tid DESC',args):
-                cancel();post=moment_from_row(row,target)
+            for row in con.execute(query+' ORDER BY tid DESC, rowid DESC',args):
+                cancel()
+                key=str(row['locator'])
+                if key in exclude or keys is not None and key not in keys:continue
+                post=moment_from_row(row,target)
                 if post is None:continue
+                post['_key']=key
                 if (start is not None and post['create_time']<start) or (end is not None and post['create_time']>end):continue
                 yield post
         except sqlite3.Error:raise ValueError('朋友圈数据库无法读取，请重新整理微信后重试。') from None
@@ -356,13 +415,33 @@ class MomentsCatalog:
         except sqlite3.Error:raise ValueError('朋友圈账号列表无法读取，请刷新资源快照。') from None
         finally:con.close()
 
-    def summary(self,start=None,end=None,name_of=lambda uid:uid, *, render_previews=None):
-        previews=[];count=0;unparsed=0
-        for post in self.posts(start=start,end=end):
-            count+=1
-            if post['status']!='available':unparsed+=1
-            if len(previews)<12:previews.append(post)
-        previews = render_previews(previews) if render_previews else [moment_preview(post,name_of) for post in previews]
-        return {'available':self.available,'count':count,'unparsed':unparsed,'posts':previews,'scope':self.scope,
-                'authors':self.authors(name_of),
+    def summary(self,start=None,end=None,name_of=lambda uid:uid, *, render_previews=None, page=1, index=None):
+        if type(page) is not int or page < 1:
+            raise ValueError('朋友圈页码无效。')
+        offset = (page-1)*self.PAGE_SIZE
+        if index is None:
+            # Filter once. Retain only row keys, not the XML, comments or decoded images.
+            keys, previews, unparsed = [], [], 0
+            for post in self.posts(start=start,end=end):
+                if offset <= len(keys) < offset+self.PAGE_SIZE:
+                    previews.append(post)
+                keys.append(post['_key'])
+                unparsed += post['status'] != 'available'
+            index = keys, unparsed, self.authors(name_of)
+        else:
+            wanted = index[0][offset:offset+self.PAGE_SIZE]
+            previews = list(self.posts(start=start,end=end,keys=set(wanted)))
+            if [post['_key'] for post in previews] != wanted:
+                raise ValueError(self.STALE)
+        self.index = index
+        keys, unparsed, authors = index
+        pages = max(1, (len(keys)+self.PAGE_SIZE-1)//self.PAGE_SIZE)
+        if page > pages:
+            raise ValueError('朋友圈页码超出范围，请重新加载列表。')
+        if render_previews and any(m['kind']=='image' for post in previews for m in post['media'][:9]):
+            previews = render_previews(previews)
+        else:
+            previews = [moment_preview(post,name_of) for post in previews]
+        return {'available':self.available,'count':len(keys),'unparsed':unparsed,'posts':previews,'scope':self.scope,
+                'authors':authors,'page':page,'pages':pages,
                 'notice':'读取本地已缓存的朋友圈。手动在微信浏览新内容后，点击刷新资源快照即可更新。'}

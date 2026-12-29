@@ -296,6 +296,7 @@ let toastCounter = 0
 const toastStore = {
   subscribe(listener: (items: ToastData[]) => void) {
     listeners.push(listener)
+    listener(toasts)
     return () => {
       listeners = listeners.filter((item) => item !== listener)
     }
@@ -305,7 +306,9 @@ const toastStore = {
     listeners.forEach((listener) => listener(toasts))
   },
   removeToast(id?: string) {
-    toasts = id ? toasts.filter((item) => item.id !== id) : []
+    const remaining = id ? toasts.filter((item) => item.id !== id) : []
+    if (remaining.length === toasts.length) return
+    toasts = remaining
     listeners.forEach((listener) => listener(toasts))
   },
   updateToast(id: string, data: Partial<ToastData>) {
@@ -632,7 +635,7 @@ export const Toast = React.memo(({
 
           {toast.description && renderDescription(
             toast.description,
-            `text-[13px] font-normal ${theme.textSecondary} leading-snug pr-4`,
+            `text-[13px] font-normal ${theme.textSecondary} leading-snug [overflow-wrap:anywhere]`,
           )}
 
           {resolvedActions.length > 0 && (
@@ -784,7 +787,7 @@ export const Toaster: React.FC<ToasterProps> = ({
     <div
       data-qce-toaster=""
       aria-live="polite"
-      className={`fixed ${positionClasses[position]} w-[calc(100vw-32px)] sm:w-[360px] z-[1000] pointer-events-none`}
+      className={`fixed ${positionClasses[position]} w-[min(328px,calc(100vw-32px))] z-[1000] pointer-events-none`}
       style={{ height: items.length > 0 ? (isHovered ? totalHeight : 80) : 0 }}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}

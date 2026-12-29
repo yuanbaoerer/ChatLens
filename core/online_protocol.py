@@ -44,8 +44,7 @@ def digest(value):
     return value
 
 
-def verify_feed(envelope,public_key,hosts,now=None,minimum_sequence=0):
-    now=datetime.now(timezone.utc).timestamp() if now is None else now
+def signed_payload(envelope,public_key):
     try:
         if not isinstance(envelope,dict):raise ValueError()
         raw=base64.b64decode(envelope['payload'],validate=True)
@@ -56,6 +55,12 @@ def verify_feed(envelope,public_key,hosts,now=None,minimum_sequence=0):
         eddsa.new(key,'rfc8032').verify(raw,signature)
         data=json.loads(raw)
     except (KeyError,ValueError,TypeError,UnicodeError):raise ValueError('发布信息签名校验失败，已停止使用该内容') from None
+    return data
+
+
+def verify_feed(envelope,public_key,hosts,now=None,minimum_sequence=0):
+    now=datetime.now(timezone.utc).timestamp() if now is None else now
+    data=signed_payload(envelope,public_key)
     if not isinstance(data,dict) or data.get('schema')!=1 or data.get('channel')!='stable':raise ValueError('发布协议不受支持')
     sequence=data.get('sequence')
     if type(sequence) is not int or not minimum_sequence<=sequence<10**16:raise ValueError('收到过期的发布序列，已忽略')

@@ -2,10 +2,13 @@
 import base64
 import ctypes
 import os
+import stat
 import zipfile
 from pathlib import Path
 from ctypes import wintypes
 from time import localtime
+
+from .paths import is_link_stat
 
 
 def protect_password(value, decrypt=False):
@@ -84,13 +87,24 @@ def export_options(current, payload):
 
 
 def archive_files(folder, cancel):
-    folder = Path(folder).resolve()
-    for path in folder.rglob('*'):
-        cancel()
-        if path.is_symlink() or not path.resolve().is_relative_to(folder):
-            raise ValueError('归档目录包含无效的链接文件。')
-        if path.is_file():
-            yield path, path.stat().st_size
+    # rglob silently drops unreadable subdirectories, which can make a partial ZIP pass CRC checks.
+    def walk(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                cancel()
+                info = entry.stat(follow_symlinks=False)
+                if is_link_stat(info):
+                    raise ValueError('归档目录包含无效的链接文件。')
+                if stat.S_ISDIR(info.st_mode):
+                    yield from walk(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    yield Path(entry.path), info.st_size
+                else:
+                    raise ValueError('归档目录包含非普通文件。')
+    folder = Path(folder)
+    if is_link_stat(folder.lstat()):
+        raise ValueError('归档目录包含无效的链接文件。')
+    yield from walk(folder.resolve())
 
 
 def package_folder(folder, destination, password, cancel, status, progress=lambda _: None, *, root_name=None, files=None):
@@ -133,9 +147,13 @@ def package_folder(folder, destination, password, cancel, status, progress=lambd
                 entry.compress_type = zipfile.ZIP_STORED if path.suffix.lower() in already_compressed else zipfile.ZIP_DEFLATED
                 entry.file_size = size
                 with path.open('rb') as source, archive.open(entry, 'w') as target:
+                    remaining = size
                     while True:
                         cancel()
                         block = source.read(1024 * 1024)
+                        remaining -= len(block)
+                        if remaining < 0 or (not block and remaining):
+                            raise ValueError('导出文件在压缩过程中发生变化，请重新导出。')
                         if not block:
                             break
                         target.write(block)
@@ -166,8 +184,12 @@ def folder_sizes(folder, cancel=lambda: None, *, files=None):
         cancel()
         result['bytes'] += size
         parts = path.relative_to(folder).parts
-        if 'resources' in parts:
+        if parts[0] in ('media', 'media-extra') and len(parts) > 2:
+            category = parts[-2]
+        elif 'resources' in parts:
             index = parts.index('resources')
             category = parts[index + 1] if len(parts) > index + 2 else 'other'
-            result['resources'][category] = result['resources'].get(category, 0) + size
+        else:
+            continue
+        result['resources'][category] = result['resources'].get(category, 0) + size
     return result

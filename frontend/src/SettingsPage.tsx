@@ -5,12 +5,14 @@ import {StoragePage} from './StoragePage'
 import {ProviderSettings} from './ProviderSettings'
 import {RetentionSettings} from './RetentionSettings'
 import {ThemeToggleIcon} from './ThemeToggleIcon'
+import {McpTutorial} from './McpTutorial'
 
 type Props={state:any;changingAppearance:boolean;onTheme:(event:MouseEvent<HTMLButtonElement>)=>void;
   onAccent:(id:string)=>void;onAction:(action:string)=>void;onConnect:()=>void;
-  onImport:()=>void;onDemo:()=>void;onTutorial:()=>void;onStorageChanged:()=>Promise<any>;onError:(error:any)=>void}
+  onImport:()=>void;onShowHidden?:(event:MouseEvent<HTMLButtonElement>)=>void;onDemo:()=>void;onTutorial:()=>void;mcpTutorialOpen:boolean;onMcpTutorialChange:(open:boolean)=>void;
+  onStorageChanged:()=>Promise<any>;onError:(error:any)=>void}
 
-export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction,onConnect,onImport,onDemo,onTutorial,onStorageChanged,onError}:Props){
+export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction,onConnect,onImport,onShowHidden,onDemo,onTutorial,mcpTutorialOpen,onMcpTutorialChange,onStorageChanged,onError}:Props){
   return <div className="page-shell settings-page">
     <header className="page-heading"><h2>设置</h2></header>
     <div className="settings-grid">
@@ -26,6 +28,7 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
         <div className="flex flex-wrap gap-2">
           <Button className="rounded-full" onClick={onConnect}>连接微信</Button>
           <Button variant="outline" className="rounded-full" onClick={onImport}>打开已有备份</Button>
+          <Button variant="outline" className="rounded-full" onClick={onShowHidden} disabled={!onShowHidden}>隐藏列表</Button>
           <Button variant="ghost" className="rounded-full" onClick={onDemo}>{state.library?.demo?'返回':'演示模式'}</Button>
         </div>
       </section>
@@ -36,7 +39,7 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
           </Button>
         </header>
         <div className="accent-grid">{state.accents?.map((item:any)=><button key={item.id} type="button" disabled={changingAppearance} onClick={()=>onAccent(item.id)} aria-pressed={state.accent===item.id} className="accent-choice">
-          <span className="accent-swatch" style={{backgroundColor:item.color}}>{state.accent===item.id&&<Check className="w-3.5 h-3.5"/>}</span><span>{item.name}</span>
+          <span className="accent-swatch" style={{backgroundColor:item.color}}>{state.accent===item.id&&<Check className="w-3.5 h-3.5"/>}</span><span className="truncate" title={item.name}>{item.name}</span>
         </button>)}</div>
       </section>
       <ProviderSettings demo={!!state.library?.demo}/>
@@ -46,6 +49,7 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
         <header className="settings-card-heading"><h3><HelpCircle/>使用帮助</h3></header>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" className="rounded-full" onClick={onTutorial}>重新播放入门教程</Button>
+          <McpTutorial open={mcpTutorialOpen} onOpenChange={onMcpTutorialChange}/>
           <Button variant="outline" className="rounded-full" onClick={()=>onAction('choose_diagnostics')}>导出诊断信息</Button>
         </div>
       </section>

@@ -1,9 +1,9 @@
-import {useEffect,useRef,useState,type ReactNode} from 'react'
+import {useRef,useState,type ReactNode} from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {AnimatePresence,motion,useReducedMotion} from 'framer-motion'
 import {ArrowLeft,ArrowRight,Check,CheckCircle2,Download,FileText,FolderOpen,Images,Info,MessageCircle,RefreshCw} from 'lucide-react'
 import {WindowControls,WindowDragRegion} from '@/components/ui/window-controls'
-import {BrowseIllustration,RefreshIllustration,ResourceButtonGuide} from './AssetTutorial'
+import {prepareTutorial,BrowseIllustration,RefreshIllustration,ResourceButtonGuide} from './AssetTutorial'
 import './app-tutorial.css'
 
 const pages=[
@@ -13,12 +13,12 @@ const pages=[
   {label:'02 / 导出聊天',title:<>找到会话<br/><em>预览后再导出</em></>,
     copy:'进入“会话”，找到联系人或群聊，打开预览后点“导出”。想带上图片，就保留图片选项，关闭“快速导出”。',
     note:'需要的原图先在电脑微信确认能打开；语音先完整播放。聊天或语音没更新，就重新连接并整理。'},
-  {label:'03 / 分清按钮',title:<>内容没更新、图片打不开<br/><em>要用不同的按钮</em></>,
+  {label:'03 / 分清按钮',title:<>内容没更新？<br/><em>看这里怎么刷新</em></>,
     copy:'按右边的情况选按钮。任务完成后检查预览，确认内容正确，再导出。',
-    note:'恢复图片读取不会下载未缓存的原图。按提示操作后仍失败，可到“设置”导出诊断信息。'},
+    note:'如果预览里已经有你要的内容，可以直接导出。'},
   {label:'04 / 朋友圈和表情',title:<>先在微信打开<br/><em>再回来刷新资源</em></>,
     copy:'朋友圈：在电脑微信浏览目标日期或账号主页。表情包：打开对应分类。然后回 Moect 点“刷新资源快照”，选内容导出。',
-    note:'日期只筛选本机已有的朋友圈，不会自动加载微信里的历史内容。图片打不开时，再用“恢复图片读取”。'},
+    note:'日期只筛选本机已有的朋友圈，不会自动加载微信里的历史内容。'},
   {label:'05 / 查看导出文件',title:<>到“任务”打开文件夹<br/><em>双击 index.html</em></>,
     copy:'HTML 用浏览器就能看。复制或分享时，请带上整个导出文件夹，里面还放着图片、视频等资源。',
     note:'以后想再看这份教程：设置 → 重新播放入门教程。朋友圈和表情包页面也各有“新手教程”。'},
@@ -55,13 +55,12 @@ function Scene({page}:{page:number}){
   </MockFrame>
 }
 
-export function AppTutorial({open,onClose}:{open:boolean;onClose:()=>void}){
+export function AppTutorial({onClose}:{onClose:()=>void}){
   const [page,setPage]=useState(0),[direction,setDirection]=useState(1)
   const title=useRef<HTMLHeadingElement>(null),reduced=useReducedMotion(),current=pages[page]
-  useEffect(()=>{if(open){setPage(0);setDirection(1);title.current?.focus()}},[open])
   const go=(next:number)=>{if(next<0||next>=pages.length)return;setDirection(next>page?1:-1);setPage(next)}
-  return <Dialog.Root open={open} onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal>
-    <Dialog.Content className="app-onboarding" aria-describedby="onboarding-copy" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus()}}>
+  return <Dialog.Root open onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal>
+    <Dialog.Content ref={prepareTutorial} className="app-onboarding" aria-describedby="onboarding-copy" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus({preventScroll:true})}}>
       <header className="onboarding-topbar"><span className="onboarding-brand"><img src="./icon.svg" alt=""/>Moect <small>使用教程</small></span><WindowDragRegion/><WindowControls/></header>
       <main className="onboarding-stage"><AnimatePresence initial={false} mode="wait" custom={direction}>
         <motion.div key={page} className="onboarding-slide" custom={direction} onAnimationComplete={()=>title.current?.focus({preventScroll:true})}

@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import {ArrowRight,BookOpen,Check,CheckCircle2,Download,FolderHeart,Image,Images,KeyRound,MessageCircle,RefreshCw,Smile,Sticker,X} from 'lucide-react'
+import {ArrowRight,BookOpen,Check,CheckCircle2,Copy,Download,FolderHeart,Image,Images,MessageCircle,RefreshCw,Smile,Sticker,X} from 'lucide-react'
 import {WindowControls,WindowDragRegion} from '@/components/ui/window-controls'
 import {Button} from '@/components/ui/button'
 import {toast} from '@/components/ui/toast'
@@ -9,6 +9,36 @@ import './asset-tutorial.css'
 
 type Kind='moments'|'stickers'|'favorites'|'app'
 const shownThisSession=new Set<Kind>()
+
+// Give the compositor a frame to paint the full-screen guide before its entrance starts.
+export function prepareTutorial(node:HTMLDivElement|null){
+  if(!node||matchMedia('(prefers-reduced-motion: reduce)').matches)return
+  node.dataset.preparing=''
+  requestAnimationFrame(async()=>{
+    if(!node.isConnected)return
+    await document.fonts.ready
+    // A cold WebView can queue frames before its first paint. Bound the wait
+    // for hosts without paint timing, and let the illustration layers settle.
+    const warmupFrames=node.querySelector('.tutorial-steps')?4:1
+    let frames=0
+    const start=()=>{
+      if(!node.isConnected)return
+      frames++
+      if(frames<warmupFrames||(frames<8&&!performance.getEntriesByType('paint').length)){
+        requestAnimationFrame(start)
+        return
+      }
+      delete node.dataset.preparing
+    }
+    requestAnimationFrame(start)
+  })
+}
+
+// Startup and first display must use the same answer, even after tutorial_seen is saved.
+let startupStatus:Promise<{seen:boolean}>|undefined
+export function appTutorialStatus(){
+  return startupStatus??=call('tutorial_status',{kind:'app'}).catch(()=>({seen:false}))
+}
 
 /** Read first; acknowledge only when shown, so a cancelled React mount loses nothing. */
 export function useAssetTutorial(kind:Kind,enabled=true){
@@ -22,7 +52,7 @@ export function useAssetTutorial(kind:Kind,enabled=true){
       setChecked(true)
       if(!seen&&!shownThisSession.has(kind)){shownThisSession.add(kind);setOpen(true)}
     }
-    if(enabled&&!shownThisSession.has(kind))void call('tutorial_status',{kind})
+    if(enabled&&!shownThisSession.has(kind))void (kind==='app'?appTutorialStatus():call('tutorial_status',{kind}))
       .then(result=>showIfNeeded(result.seen===true)).catch(()=>showIfNeeded(false))
     return()=>{stopped=true}
   },[kind,enabled])
@@ -67,14 +97,66 @@ export function ExportIllustration({kind}:{kind:Kind}){
   </div><div className="mock-saved-file"><FolderHeart size={19}/><span>{sticker?'我的表情包':'朋友圈.html'}</span><CheckCircle2 size={14}/></div></div>
 }
 
+// Text only, from Moect issue #63. The tutorial never runs a script.
+const momentsPrompt=`仅适用于 Windows。请先确认是我本人的账号或已获账号本人同意，否则停止。自动翻页可能触发微信限制。
+请帮我把电脑微信里【我本人的 / 已获本人同意的】朋友圈高清图补进本地缓存，之后我用 Moect 导出。
+1. 我已经打开朋友圈窗口。请写一个本机脚本，用 PostMessage 向该窗口的 Qt 子窗口发送 WM_MOUSEWHEEL，在后台慢速滚动列表。
+2. 每次滚 3 到 5 格，停 1.6 到 2.9 秒；每几分钟休息 25 到 80 秒。不要点击，不要点开图片，不要读取微信内存或密钥。
+3. 每 20 秒统计 cache/年-月/Sns/Img 新增的文件数，写进日志。
+4. 微信到前台、窗口变化、画面不动、到达目标月份时自动停止；一旦出现验证或限制提示，立即停止并告诉我，不要重试。
+5. 先只翻两到三个月就停下，让我在 Moect 刷新快照、预览抽查。确认高清比例后，再继续翻剩下的部分。`
+
+function MomentsPrompt(){
+  const [status,setStatus]=useState<'ready'|'copied'|'manual'>('ready')
+  const fallback=useRef<HTMLTextAreaElement>(null)
+  useEffect(()=>{
+    if(status==='manual')fallback.current?.select()
+    if(status==='copied'){
+      const timer=setTimeout(()=>setStatus('ready'),2500)
+      return()=>clearTimeout(timer)
+    }
+  },[status])
+  async function copy(){
+    try{
+      await navigator.clipboard.writeText(momentsPrompt)
+      setStatus('copied')
+    }catch{
+      setStatus('manual')
+    }
+  }
+  return <div className="tutorial-moments-prompt">
+    <div>
+      <p>用 AI 辅助翻页（仅限 Windows）</p>
+      <small id="moments-prompt-risk">自动翻页可能触发微信限制，请先征得账号本人同意。</small>
+    </div>
+    <Button type="button" variant="secondary" size="sm" className="min-w-32 text-xs" aria-describedby="moments-prompt-risk" onClick={copy}>
+      {status==='copied'?<Check/>:<Copy/>}<span aria-live="polite">{status==='copied'?'已复制提示词':'复制 AI 提示词'}</span>
+    </Button>
+    {status==='manual'&&<label>无法访问剪贴板，请手动复制下方提示词。
+      <textarea readOnly ref={fallback} aria-label="朋友圈 AI 提示词" rows={5} value={momentsPrompt}/>
+    </label>}
+  </div>
+}
+
 export function ResourceButtonGuide({kind}:{kind:Kind}){
   const sticker=kind==='stickers'
   return <div className="tutorial-button-guide">
     {kind==='app'&&<section><MessageCircle/><div><small>聊天或语音没更新</small><h3>重新连接并整理</h3><p>重新读取本机记录，更新会话和语音。</p></div></section>}
-    <section><RefreshCw/><div><small>{sticker?'少了表情分类':kind==='app'?'朋友圈或表情内容没更新':kind==='favorites'?'少了收藏，或收藏语音没更新':'少了朋友圈内容'}</small><h3>刷新资源快照</h3><p>{sticker?'先在微信打开对应分类，再点它，更新分类和数量。':kind==='favorites'?'先在微信打开收藏、下载附件或播放语音，再点它，更新收藏及语音快照。':'在微信浏览后点它，让刚加载的内容出现在列表里。'}</p></div></section>
-    {sticker?<section><Download/><div><small>提前准备所选分类的表情文件</small><h3>缓存所选表情资源</h3><p>先用本机文件，缺少时尝试下载。也可直接导出，并勾选尝试下载。</p></div></section>
-      :<section><KeyRound/><div><small>本机有图片，但打不开</small><h3>恢复图片读取</h3><p>先在微信打开一张近期原图，再点它。任务完成后重新检查预览。</p></div></section>}
+    <section className={kind==='moments'?'tutorial-moments-guide':undefined}>
+      <RefreshCw/><div><small>{sticker?'少了表情分类':kind==='app'?'朋友圈或表情内容没更新':kind==='favorites'?'少了收藏，或收藏语音没更新':'少了朋友圈内容'}</small><h3>刷新资源快照</h3><p>{sticker?'先在微信打开对应分类，再点它，更新分类和数量。':kind==='favorites'?'先在微信打开收藏、下载附件或播放语音，再点它，更新收藏及语音快照。':'在微信浏览后点它，让刚加载的内容出现在列表里。'}</p></div>
+      {kind==='moments'&&<MomentsPrompt/>}
+    </section>
+    {sticker&&<section><Download/><div><small>提前准备所选分类的表情文件</small><h3>缓存所选表情资源</h3><p>先用本机文件，缺少时尝试下载。也可直接导出，并勾选尝试下载。</p></div></section>}
   </div>
+}
+
+export function TutorialTopBar({label}:{label:string}){
+  return <header className="tutorial-topbar">
+    <span className="tutorial-brand"><img src="./icon.svg" alt=""/>Moect</span>
+    <span className="tutorial-header-divider"/>
+    <span className="tutorial-header-label"><BookOpen size={13}/>{label}</span>
+    <WindowDragRegion/><WindowControls/>
+  </header>
 }
 
 export function AssetTutorial({kind,open,onClose}:{kind:Exclude<Kind,'app'>;open:boolean;onClose:()=>void}){
@@ -89,9 +171,9 @@ export function AssetTutorial({kind,open,onClose}:{kind:Exclude<Kind,'app'>;open
     ['点“刷新资源快照”','回到 Moect 点右上角这个按钮，更新表情分类和数量。'],
     ['勾选分类，再导出','选好分类，点“导出所选分类”。缺少资源时，可先点“缓存所选表情资源”。'],
   ]:[
-    ['微信里打开目标内容','在电脑微信浏览到目标日期，或打开自己、好友的朋友圈。需要原图就点开原图。'],
+    ['在电脑微信浏览朋友圈','慢慢翻到目标日期，等图片加载。这样可能缓存高清图，不一定要逐张点开。翻太快可能只有缩略图。'],
     ['点“刷新资源快照”','回到 Moect 点右上角这个按钮，更新朋友圈内容列表。'],
-    ['检查预览，再导出','选择“我的朋友圈”“公共朋友圈”或“指定账号”，按需筛选日期，再点导出。'],
+    ['检查预览，再导出','选好账号和日期后默认全选。想只导出几条，可以取消全选，再跨页勾选。'],
   ]
   const finish=()=>{
     onClose()
@@ -102,8 +184,8 @@ export function AssetTutorial({kind,open,onClose}:{kind:Exclude<Kind,'app'>;open
       setTimeout(()=>target.classList.remove('asset-tutorial-target'),2800)
     })
   }
-  return <Dialog.Root open={open} onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal><Dialog.Content className="asset-tutorial" aria-describedby="asset-tutorial-description" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus()}}>
-    <header className="tutorial-topbar"><span className="tutorial-brand"><img src="./icon.svg" alt=""/>Moect</span><span className="tutorial-header-divider"/><span className="tutorial-header-label"><BookOpen size={13}/>{name} · 新手教程</span><WindowDragRegion/><WindowControls/></header>
+  return <Dialog.Root open={open} onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal><Dialog.Content ref={prepareTutorial} className="asset-tutorial" aria-describedby="asset-tutorial-description" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus({preventScroll:true})}}>
+    <TutorialTopBar label={name+' · 新手教程'}/>
     <main className="tutorial-main"><div className="tutorial-hero"><Dialog.Title ref={title} tabIndex={-1}>{name}怎么导出？</Dialog.Title><Dialog.Description id="asset-tutorial-description">{sticker?'微信打开分类 → Moect 刷新 → 勾选分类导出。':favorite?'微信打开收藏 → Moect 刷新 → 勾选收藏导出。':'微信打开内容 → Moect 刷新 → 检查预览后导出。'}</Dialog.Description><span className="tutorial-hero-count">01 <i/> 02 <i/> 03</span></div>
       <div className="tutorial-steps">{steps.map(([title,copy],index)=><section className="tutorial-step" key={title}><div className="tutorial-step-number"><span>0{index+1}</span>{index===0?'在微信':index===1?'在 Moect':'保存到电脑'}</div>{index===0?<BrowseIllustration kind={kind}/>:index===1?<RefreshIllustration kind={kind}/>:<ExportIllustration kind={kind}/>}<h2>{title}</h2><p>{copy}</p>{index<2&&<FlowArrow/>}</section>)}</div>
       <ResourceButtonGuide kind={kind}/>

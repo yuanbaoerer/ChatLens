@@ -60,6 +60,8 @@ Python, PySide6/Qt (including Qt WebEngine/Chromium), psutil, PyCryptodome, Zsta
 
 The Windows host uses pywebview (BSD), pythonnet (MIT), clr-loader and the Microsoft WebView2 SDK/runtime. License files are included under THIRD_PARTY_LICENSES. HarmonyOS Sans SC is bundled from the locally installed original font at the user's explicit request; original font copyright/license metadata is retained in THIRD_PARTY_LICENSES/HarmonyOS-Sans-metadata.txt. The Violet Conversation SVG was supplied by the user.
 
+MoectMCP uses the official Model Context Protocol Python SDK (MIT). Source and license: https://github.com/modelcontextprotocol/python-sdk . The executable includes the SDK and dependency distribution metadata and license files.
+
 ## Media and native-frame corrections (2026-10-31)
 
 - QCE resource indexing and structured reply design: https://github.com/shuakami/qq-chat-exporter/blob/master/qq-chat-export-core/src/resource_index.rs and reply_preview_renderer.rs / reply_render.rs. The Python implementation keeps WeChat resource IDs and credentials separate from QQ/NapCat APIs.

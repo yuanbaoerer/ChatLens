@@ -34,47 +34,22 @@ env=os.environ.copy()
 win=Path(env.get('SystemRoot',r'C:\Windows'))
 env['PATH']=os.pathsep.join([str(Path(sys.executable).parent),str(Path(sys.base_prefix)),
                             str(win/'System32'),str(win)])
-subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--clean','--windowed','--onedir',
-               '--name','Moect','--icon',str(icon),
-               '--manifest',str(root/'scripts/windows.manifest'),
-               '--version-file',str(version_file),
-               '--add-data','ui-qce;ui-qce','--add-data','ui/viewer.html;ui',
-               '--add-data','ui/collection.html;ui',
-               '--add-data','ui/favorites.html;ui',
-               '--add-data','ui/archive-shell.css;ui',
-               '--add-data','ui/archive-shell.js;ui',
-               '--add-data','ui/glass.css;ui',
-               '--add-data','ui/date-range-picker.js;ui',
-               '--add-data','ui/archive-print.js;ui',
-               '--add-data','ui/archive-media.js;ui',
-               '--add-data','ui/inline-faces.js;ui',
-               '--add-data','ui/wechat-faces.json;ui',
-               '--add-data','ui/wechat-faces;ui/wechat-faces',
-               '--add-data','ui/wechat-game-emojis.json;ui',
-               '--add-data','ui/wechat-game-emojis;ui/wechat-game-emojis',
-               '--add-data','ui/online-config.json;ui',
-               '--add-data','LICENSE;.',
-               '--add-data','THIRD_PARTY_LICENSES;THIRD_PARTY_LICENSES',
-               '--exclude-module','PyQt5','--exclude-module','PyQt6',
-               '--exclude-module','PySide6',
-               '--exclude-module','pywinauto','--exclude-module','comtypes',
-               '--exclude-module','tkinter','--exclude-module','wx4.gui',
-               '--exclude-module','wx4.cli','--exclude-module','wx4.export',
-               '--collect-all','webview','--collect-all','pythonnet','--collect-all','clr_loader',
-               '--collect-all','imageio_ffmpeg',
-               '--collect-all','pysilk',
-               '--collect-all','pilk','--copy-metadata','pilk',
-               '--collect-all','pyzipper','--collect-all','xlsxwriter',
-               '--hidden-import','webview.platforms.edgechromium','--hidden-import','webview.platforms.winforms',
-               'edge_app.py'],cwd=root,env=env,check=True)
+
+
+def freeze(*args):
+    subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', *args],
+                   cwd=root, env=env, check=True)
+
+
+freeze('scripts/windows.spec')
 
 # The update helper has its own bundled trust key and runs outside the app dir.
-subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--clean','--windowed','--onefile',
-    '--name','MoectUpdater','--icon',str(icon),'--distpath','build-support/updater',
-    '--manifest',str(root/'scripts/windows.manifest'),
-    '--workpath','build-support/updater-build','--specpath','build-support',
-    '--add-data',str(root/'ui/online-config.json')+';ui','--exclude-module','PySide6','--exclude-module','webview',
-    str(root/'updater.py')],cwd=root,env=env,check=True)
-destination=root/'dist/Moect';shutil.copy2(root/'build-support/updater/MoectUpdater.exe',destination/'MoectUpdater.exe')
+freeze('--windowed', '--onefile', '--name', 'MoectUpdater', '--icon', str(icon),
+       '--distpath', 'build-support/updater', '--manifest', str(root/'scripts/windows.manifest'),
+       '--workpath', 'build-support/updater-build', '--specpath', 'build-support',
+       '--add-data', str(root/'ui/online-config.json')+';ui',
+       '--exclude-module', 'PySide6', '--exclude-module', 'webview', str(root/'updater.py'))
+destination=root/'dist/Moect'
+shutil.copy2(root/'build-support/updater/MoectUpdater.exe',destination)
 managed=sorted(p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file() and p.name!='program-files.json')
 (destination/'program-files.json').write_text(json.dumps({'version':VERSION,'files':managed},ensure_ascii=False,indent=2),encoding='utf-8')

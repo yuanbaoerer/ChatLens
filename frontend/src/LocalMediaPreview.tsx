@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { call } from "./native";
 import { Button } from "@/components/ui/button";
 import { ImagePreview } from "@/components/ui/image-preview";
@@ -9,15 +9,27 @@ export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint:
   const holder = useRef<HTMLDivElement>(null);
   const [result, setResult] = useState<any>(null),
     [attempt, setAttempt] = useState(0),
-    [recoveryRevision, setRecoveryRevision] = useState(0);
-  useEffect(() => {
-    const recovered = () => {
-      setAttempt(0);
-      setRecoveryRevision((value) => value + 1);
-    };
-    window.addEventListener("moect-media-recovered", recovered);
-    return () => window.removeEventListener("moect-media-recovered", recovered);
+    [photoRevision, setPhotoRevision] = useState(0);
+  const [changing, setChanging] = useState(false);
+  const reloadPhotos = useCallback(() => {
+    setAttempt(0);
+    setPhotoRevision((value) => value + 1);
   }, []);
+  const changePhoto = async (action: "choose_photo" | "unlink_photo") => {
+    setChanging(true);
+    try {
+      const response = await call(action, { ...hint, photo_id: result.photo_id, photo_epoch: result.photo_epoch });
+      if (!response.cancelled) reloadPhotos();
+    } catch (error) {
+      setResult({ ...result, notice: (error as Error).message });
+    } finally {
+      setChanging(false);
+    }
+  };
+  useEffect(() => {
+    window.addEventListener("moect-local-photos-changed", reloadPhotos);
+    return () => window.removeEventListener("moect-local-photos-changed", reloadPhotos);
+  }, [reloadPhotos]);
   useEffect(() => {
     let cancelled = false,
       started = false;
@@ -57,7 +69,7 @@ export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint:
       cancelled = true;
       observer.disconnect();
     };
-  }, [hint.session, hint.shard, hint.local_id, hint.server_id, attempt, recoveryRevision]);
+  }, [hint.scope, hint.session, hint.shard, hint.local_id, hint.server_id, attempt, photoRevision]);
   return (
     <div ref={holder} className="mt-2 min-h-10 max-w-full">
       {!result && (
@@ -92,7 +104,7 @@ export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint:
           variant="ghost"
           size="sm"
           className="mt-1 text-xs"
-          disabled={refreshing}
+          disabled={refreshing || changing}
           onClick={async()=>{
             if(hint.kind==='voice'&&onRefresh){
               const pending=await onRefresh()
@@ -103,6 +115,19 @@ export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint:
         >
           重试读取
         </Button>
+      )}
+      {hint.kind === "image" && result?.photo_id && (
+        <>
+          <Button variant="ghost" size="sm" className="mt-1 text-xs" disabled={changing || refreshing}
+            title="为这条消息选择本地图片，重新导出时使用，仅本次连接有效"
+            onClick={() => changePhoto("choose_photo")}>
+            {result.linked ? "更换图片" : "选择本地图片"}
+          </Button>
+          {result.linked && (
+            <Button variant="ghost" size="sm" className="mt-1 text-xs" disabled={changing || refreshing}
+              onClick={() => changePhoto("unlink_photo")}>取消关联</Button>
+          )}
+        </>
       )}
     </div>
   );

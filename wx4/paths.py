@@ -121,20 +121,24 @@ def _roots_from_config() -> list[str]:
     if not os.path.isdir(cfg_dir):
         return out
     for ini in glob.glob(os.path.join(cfg_dir, "*.ini")):
-        raw = None
-        for enc in ("utf-8", "gbk"):
-            try:
-                with open(ini, "r", encoding=enc) as f:
-                    raw = f.read(1024).strip()
-                break
-            except (UnicodeDecodeError, OSError):
-                continue
-        if not raw:
+        try:
+            with open(ini, 'rb') as stream:
+                data = stream.read(8192)
+        except OSError:
             continue
-        if raw.rstrip("\\/") == "MyDocument:":
-            out.append(_documents_dir())
-        elif os.path.isdir(raw):
-            out.append(raw)
+        # Some valid GBK paths also decode as UTF-8. Accept only an existing location.
+        encodings = ('utf-16',) if data.startswith((b'\xff\xfe', b'\xfe\xff')) else ('utf-8-sig', 'gbk')
+        for encoding in encodings:
+            try:
+                raw = data.decode(encoding).rstrip('\0').strip()
+            except UnicodeDecodeError:
+                continue
+            if raw.rstrip('\\/').casefold() in ('mydocument', 'mydocument:', 'mydocument:5', 'mydocument:32773'):
+                out.append(_documents_dir())
+                break
+            if raw and '\0' not in raw and os.path.isdir(raw):
+                out.append(raw)
+                break
     return out
 
 

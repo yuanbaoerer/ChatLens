@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 148" width="820" height="148" role="img" aria-labelledby="title description" lang="zh-CN">
+  <title id="title">插件审核严格，每个版本都要重新审核</title>
+  <desc id="description">为防止用户信息泄露，所有插件必须通过隐私审核，并完整兼容 Windows、macOS 和 Linux。</desc>
+  <rect width="820" height="148" rx="13" fill="#fff1f0"/>
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" fill="#b91c1c" text-anchor="middle">
+    <text x="410" y="48" font-size="34" font-weight="bold">插件审核严格，每个版本都要重新审核</text>
+    <text x="410" y="89" font-size="24" font-weight="600">为防止用户信息泄露，我会逐项核查数据读写和联网行为。</text>
+    <text x="410" y="124" font-size="24" font-weight="600">插件必须完整兼容 Windows、macOS 和 Linux 三端。</text>
+  </g>
+</svg>

@@ -1,0 +1,93 @@
+name: 插件投稿
+description: 提交一个开源插件，或为已收录的插件申请更新。
+title: "[插件] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![🔴 每个版本都要严格审核，严防用户信息泄露，须完整兼容 Windows、macOS 和 Linux。](https://raw.githubusercontent.com/mofan6/Moect/main/docs/images/plugin-review.svg)
+
+        请先阅读[投稿指南和示例](https://github.com/mofan6/Moect/blob/main/docs/plugin-submission.md)。每次只提交一个版本，标题写上插件名称。
+        这里的内容会公开。请勿上传真实聊天记录、账号信息、密钥或未脱敏的截图。
+        **首次上架和后续更新均须人工审核。** 请说明三端验证结果及数据访问范围。自动检查通过后仍需等待审核。
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 插件类型
+      options:
+        - 配色主题
+        - 功能类型
+    validations:
+      required: true
+  - type: input
+    id: plugin_id
+    attributes:
+      label: 插件 ID
+      description: 使用小写字母开头，允许数字和连字符，共 3–40 个字符。更新时沿用原 ID。
+      placeholder: ocean-blue
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本号
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: 源码仓库
+      description: 请填写公开的 GitHub 仓库首页地址。主题的 plugin.json 和 LICENSE 放在仓库根目录。
+      placeholder: https://github.com/owner/repo
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: 提交 SHA
+      description: 在 GitHub 的提交记录中复制本次投稿对应的完整 40 位提交哈希。修改代码后请同步更新此处。
+    validations:
+      required: true
+  - type: input
+    id: license
+    attributes:
+      label: 许可证
+      description: 请填写与源码仓库一致的许可证名称。
+      placeholder: MIT
+    validations:
+      required: true
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: 兼容系统
+      description: 所有插件均须兼容以下三个系统，请逐一验证后全部勾选。
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: features
+    attributes:
+      label: 功能说明
+      description: 简述用途、使用方式，并写明在三个系统上的验证步骤及结果。更新时请说明改动。功能类型请列出需要 Moect 提供的接口。
+    validations:
+      required: true
+  - type: textarea
+    id: permissions
+    attributes:
+      label: 数据访问与联网
+      description: 配色主题请填“无”。功能类型请说明读取或写入哪些数据、用途、是否联网及请求目标。
+      placeholder: 无
+    validations:
+      required: true
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: 投稿确认
+      options:
+        - label: 我有权提交此版本并允许按上述许可证分发，投稿内容已脱敏。
+          required: true

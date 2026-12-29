@@ -79,16 +79,16 @@ moect-date-range::part(panel)::backdrop {
   }
 }
 
-.pill-trigger,
+:is(.pill-trigger, .archive-glass-bar :where(button, .download)),
 moect-date-range::part(trigger) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  height: var(--pill-height);
   min-height: 0;
   padding: 0 10px 0 12px;
   border: 1px solid rgb(0 0 0 / 3%);
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   background-color: #fff;
   color: #404040;
   box-shadow: 0 1px 2px rgb(0 0 0 / 2%);
@@ -99,7 +99,7 @@ moect-date-range::part(trigger) {
   transition: background-color 150ms, border-color 150ms;
 }
 
-.dark .pill-trigger,
+.dark :is(.pill-trigger, .archive-glass-bar :where(button, .download)),
 .dark moect-date-range::part(trigger),
 .dark .theme-control {
   border-color: color-mix(in srgb, var(--primary) 16%, var(--border));
@@ -107,20 +107,20 @@ moect-date-range::part(trigger) {
   color: var(--foreground);
 }
 
-.pill-trigger:hover,
+:is(.pill-trigger, .archive-glass-bar :where(button, .download)):hover,
 moect-date-range::part(trigger):hover {
   border-color: rgb(0 0 0 / 8%);
   background-color: #fafafa;
 }
 
-.dark .pill-trigger:hover,
+.dark :is(.pill-trigger, .archive-glass-bar :where(button, .download)):hover,
 .dark moect-date-range::part(trigger):hover,
 .dark .theme-control:hover {
   border-color: color-mix(in srgb, var(--primary) 30%, var(--border));
   background-color: color-mix(in srgb, var(--primary) 17%, var(--card));
 }
 
-.pill-trigger:focus-visible,
+:is(.pill-trigger, .archive-glass-bar :where(button, .download)):focus-visible,
 moect-date-range::part(trigger):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
@@ -130,7 +130,7 @@ moect-date-range::part(trigger):focus-visible {
   border-color: var(--ring);
 }
 
-.pill-trigger:disabled,
+:is(.pill-trigger, .archive-glass-bar :where(button)):disabled,
 moect-date-range::part(trigger):disabled {
   pointer-events: none;
   opacity: 0.5;
@@ -153,6 +153,8 @@ moect-date-range::part(trigger-chevron) {
 }
 
 :root {
+  --pill-height: 32px;
+  --pill-radius: 999px;
   --dropdown-enter: dropdown-in 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 

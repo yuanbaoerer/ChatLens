@@ -54,6 +54,9 @@ def run(report):
             # importing successfully alone cannot catch omitted HTML assets.
             from .favorites import export_favorites
             base=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parents[1]))
+            from .annual_html import render
+            page = render(base/'ui-qce'/'annual', '年报自检', '{}')
+            result['checks']['annual_html'] = b'mountReport(' in page and b'<style>' in page
             snapshot=root/'收藏快照';database=snapshot/'favorite/favorite.db';database.parent.mkdir(parents=True)
             with closing(sqlite3.connect(database)) as con,con:
                 con.execute('CREATE TABLE fav_db_item(local_id INTEGER,type INTEGER,flag INTEGER,update_time INTEGER,content TEXT,fromusr TEXT,realchatname TEXT)')

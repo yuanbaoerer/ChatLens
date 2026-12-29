@@ -19,6 +19,7 @@ from .publisher_cloud import CloudflareR2, NoRedirect, fetch_public
 from .online_protocol import web_url
 from .channel_control import release_key
 from .publisher_management import PublicationManagement
+from .publisher_plugins import PluginDesk, ACTIONS as PLUGIN_ACTIONS, READ_ONLY
 from .publisher_paths import prepare_author_root
 
 
@@ -50,6 +51,7 @@ class PublisherService(PublicationManagement):
         self.setup_diagnostic = {}
         self.trust = {}
         self.refresh_setup()
+        self.plugins = PluginDesk(self)
 
     def _read(self, name, fallback):
         try:
@@ -123,7 +125,7 @@ class PublisherService(PublicationManagement):
             draft = self._read('draft.json', {'announcements': [], 'release': None, 'sequence': 0})
             release = draft.get('release')
             cloud = self._read('cloudflare.json', {})
-            return {'editor': copy.deepcopy(self.editor), 'theme': self.config.get('theme', 'light'),
+            return {'plugins': self.plugins.snapshot(), 'editor': copy.deepcopy(self.editor), 'theme': self.config.get('theme', 'light'),
                 'setup_error': self.setup_error,'setup_error_code':self.setup_error_code,'author_dir':str(self.root), 'connection': dict(self.connection), 'job': dict(self.job),
                 'endpoint': self.trust.get('endpoint', ''), 'bucket': cloud.get('bucket', ''),
                 'notices': copy.deepcopy(draft.get('announcements', [])), 'release': copy.deepcopy(release),'release_key':release_key(release),
@@ -202,9 +204,13 @@ class PublisherService(PublicationManagement):
         return '已发布成功 · 用户下次联网启动时会检查'
 
     def start(self, payload):
-        if not self.refresh_setup():raise ValueError(self.setup_error)
         snapshot=copy.deepcopy(payload)
         kind=snapshot.get('kind')
+        if kind in PLUGIN_ACTIONS:
+            if kind not in (*READ_ONLY, 'plugin_decide') and not self.refresh_setup():
+                raise ValueError(self.setup_error)
+            return self._run(kind, lambda: self.plugins.run(snapshot))
+        if not self.refresh_setup():raise ValueError(self.setup_error)
         management=('withdraw_notice','withdraw_release','delete_notice','delete_release','delete_retired','retry_cleanup')
         if kind not in ('announcement','release','validate_release',*management):
             raise ValueError('发布操作无效。')
@@ -305,4 +311,6 @@ class PublisherService(PublicationManagement):
         if len(body)>64000:raise ValueError('正文超过64000字。')
         return {'body':body}
 
-    def close(self):self.pool.shutdown(wait=False,cancel_futures=True)
+    def close(self):
+        self.pool.shutdown(wait=False,cancel_futures=True)
+        self.plugins.clear_preview()

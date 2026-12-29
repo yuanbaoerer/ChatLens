@@ -202,6 +202,32 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(export('cached'), ('available', PNG))
             recover.assert_not_called()
 
+    def test_image_key_scan_budget_and_diagnostics(self):
+        from core.media_codec import ImageKeys
+        key=b'0123456789abcdef'
+        padding=16-len(PNG)%16
+        padded=PNG+bytes([padding])*padding
+        raw=SIG_V2+struct.pack('<LL',len(PNG),0)+b'\x00'+AES.new(key,AES.MODE_ECB).encrypt(padded)
+        source=self.root/'sample.dat'
+        source.write_bytes(raw)
+        keys=ImageKeys(self.archive.data,lambda:None)
+
+        def fake_scan(_sample, **kwargs):
+            self.assertEqual(kwargs['timeout'], 45)
+            kwargs['diagnostics'].update(processes_found=5, processes_readable=1,
+                                         account_strings=44, account_objects=9, timed_out=True)
+            return None
+
+        with patch('core.media_codec.find_dat_aes_key', side_effect=fake_scan) as recover:
+            self.assertIsNone(keys.decode(raw, source, (source,)))
+            recover.assert_called_once()
+        self.assertEqual(keys.reason, 'aes_key_unavailable')
+        self.assertEqual(keys.diagnostics['processes_found'], 5)
+        self.assertEqual(keys.diagnostics['processes_readable'], 1)
+        self.assertEqual(keys.diagnostics['account_strings'], 44)
+        self.assertEqual(keys.diagnostics['account_objects'], 9)
+        self.assertTrue(keys.diagnostics['timed_out'])
+
     def test_native_task_names_migration_delete_and_file_open(self):
         service=Service(ASSETS,self.root/'state');service.library=self.lib
         service.config['export_dir']=str(self.root/'exports')

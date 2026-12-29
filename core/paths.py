@@ -16,6 +16,19 @@ def atomic_write_bytes(path, data):
         temporary.unlink(missing_ok=True)
 
 
+def sqlite_stamp(path):
+    """Detect in-place backup edits even on copies preserving size and mtime."""
+    info = path.stat()
+    # On Windows ctime is the birth time. Use SQLite's file change counter.
+    # On Unix avoid closing another descriptor while SQLite holds process locks.
+    if os.name == 'nt':
+        with path.open('rb', buffering=0) as stream:
+            change = int.from_bytes(stream.read(28)[24:28], 'big')
+    else:
+        change = info.st_ctime_ns
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, change
+
+
 def is_link(path):
     """Include Windows junctions and other reparse points in link checks."""
     try:

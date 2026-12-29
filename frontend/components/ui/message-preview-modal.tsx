@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react"
 import {LocalMediaPreview} from "@/src/LocalMediaPreview"
 import {WeChatText} from "@/src/WeChatText"
 import { Button } from "@/components/ui/button"
+import { PagePicker } from "./page-picker"
 import { DateRangePicker } from "@/components/ui/date-range-picker"
 import { Dialog, DialogContent, DialogTitle, type DialogTriggerShape } from "@/components/ui/dialog"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -18,7 +19,6 @@ import {
   ChevronLeft,
   ChevronRight,
 } from "lucide-react"
-import { format } from "date-fns"
 import { cn } from "@/lib/utils"
 import { call } from "@/src/native"
 import { canLoadNextMessagePage } from "@/lib/message-preview-pagination"
@@ -26,6 +26,8 @@ import { canLoadNextMessagePage } from "@/lib/message-preview-pagination"
 export interface PreviewChat {
   type: 'group' | 'friend'
   id: string
+  scope?: string
+  initialFilter?: PreviewFilter
   name: string
 }
 
@@ -34,7 +36,7 @@ interface MessagePreviewModalProps {
   onClose: () => void
   chat: PreviewChat | null
   triggerShape?: DialogTriggerShape
-  onExport?: (start: string, end: string, event: React.MouseEvent<HTMLButtonElement>) => void
+  onExport?: (filter: PreviewFilter, event: React.MouseEvent<HTMLButtonElement>) => void
   onRefresh?: () => Promise<boolean | void>
   refreshing?: boolean
   revision?: string
@@ -60,11 +62,13 @@ interface MessagePreviewResponse {
   hasNext: boolean
 }
 
-type PreviewFilter = {start?: string; end?: string; query?: string}
+export type PreviewFilter = {start?: string; end?: string; query?: string}
 
-function messageTime(timestamp: number, pattern: string) {
-  const date = new Date(timestamp * 1000)
-  return Number.isFinite(date.getTime()) ? format(date, pattern) : ''
+function messageTime(timestamp: number) {
+  // Match the archive's fixed UTC+08:00 clock, regardless of the viewer's timezone.
+  if (!timestamp) return ''
+  const date = new Date((timestamp + 8 * 3600) * 1000)
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 19).replace('T', ' ') : ''
 }
 
 function messageText(text: string) {
@@ -106,22 +110,26 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
   const fetchMessages = async (page: number, filter: PreviewFilter = appliedFilter) => {
     if (!chat) return
     const generation=++fetchGeneration.current
+    setCurrentPage(page)
     setLoading(true)
     setError(null)
 
     try {
       const data: MessagePreviewResponse = await call('qce_preview', {
+        scope: chat.scope,
         peer: {chatType: chat.type === 'group' ? 2 : 1, peerUid: chat.id}, page, limit: 50,
         filter: {
           startTime: filter.start ? Date.parse(filter.start + ':00+08:00') : 0,
-          endTime: filter.end ? Date.parse(filter.end + ':59.999+08:00') : Date.now(),
+          endTime: filter.end ? Date.parse(filter.end + ':59.999+08:00') : 0,
           query: filter.query ?? '',
         },
       })
       if(generation!==fetchGeneration.current)return
+      const pages = Math.max(1, data.totalPages || 1)
+      if (page > pages) return void fetchMessages(pages, filter)
       setMessages(data.messages || [])
       setTotalCount(data.totalCount || 0)
-      setTotalPages(data.totalPages || 1)
+      setTotalPages(pages)
       setHasNext(data.hasNext || false)
     } catch (err) {
       if(generation!==fetchGeneration.current)return
@@ -131,46 +139,41 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
     }
   }
 
-  const reloadCurrentMessages=()=>{
-    setCurrentPage(1)
-    void fetchMessages(1)
-  }
   const refreshArchive=async()=>{
     const generation=fetchGeneration.current
     const pending=await onRefresh?.()
-    if(!pending&&generation===fetchGeneration.current)reloadCurrentMessages()
+    if(!pending&&generation===fetchGeneration.current)void fetchMessages(currentPage)
   }
   useEffect(()=>{
     if(previousRevision.current===revision)return
     previousRevision.current=revision
-    if(open&&chat)reloadCurrentMessages()
+    if(open&&chat)void fetchMessages(currentPage)
   },[revision])
 
   const applyFilter = (patch: PreviewFilter) => {
     const next = {...appliedFilter, ...patch}
     setAppliedFilter(next)
-    setCurrentPage(1)
     void fetchMessages(1, next)
   }
 
   const handleSearch = () => applyFilter({query: searchQuery.trim()})
 
-  const handleExportWithTimeRange = (event: React.MouseEvent<HTMLButtonElement>) => {
-    onExport?.(appliedFilter.start || '', appliedFilter.end || '', event)
+  const handleExport = (event: React.MouseEvent<HTMLButtonElement>) => {
+    onExport?.(appliedFilter, event)
     onClose()
   }
 
   useEffect(() => {
     if (open && chat) {
       setMessages([])
-      setCurrentPage(1)
       setTotalPages(1)
       setTotalCount(0)
       setSearchQuery("")
       setError(null)
       setHasNext(false)
-      setAppliedFilter({})
-      void fetchMessages(1, {})
+      const initial = chat.initialFilter ?? {}
+      setAppliedFilter(initial)
+      void fetchMessages(1, initial)
     }
     return ()=>{fetchGeneration.current++}
   }, [open, chat])
@@ -243,7 +246,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
         </div>
 
         {/* Messages */}
-        <div className="flex-1 min-h-0 overflow-y-auto">
+        <div key={currentPage} className="flex-1 min-h-0 overflow-y-auto">
           <div className="px-2 py-4">
             {loading && (
               <div className="flex flex-col items-center justify-center py-20">
@@ -269,7 +272,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
               <div className="space-y-1">
                 {messages.map((msg, idx) => {
                   const text = msg.elements.map(element => element.textElement?.content || '').join('')
-                  if(msg.isSystem)return <div key={`${msg.msgId}-${idx}`} title={messageTime(msg.msgTime,'yyyy-MM-dd HH:mm:ss')} className="px-6 py-2 text-center text-xs text-muted-foreground/70 whitespace-pre-wrap [overflow-wrap:anywhere]">{messageText(text)}</div>
+                  if(msg.isSystem)return <div key={`${msg.msgId}-${idx}`} title={messageTime(msg.msgTime)} className="px-6 py-2 text-center text-xs text-muted-foreground/70 whitespace-pre-wrap [overflow-wrap:anywhere]">{messageText(text)}</div>
                   const isFromSelf = msg.sendType === 1
                   const title = typeof msg.richContent?.title === 'string' ? msg.richContent.title.trim() : ''
                   return (
@@ -292,7 +295,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
                             {msg.sendMemberName || msg.sendNickName || `用户${msg.senderUin}`}
                           </span>
                           <span className="text-xs text-muted-foreground/50">
-                            {messageTime(msg.msgTime, 'MM-dd HH:mm')}
+                            {messageTime(msg.msgTime).slice(5, 16)}
                           </span>
                         </div>
                         {msg.richContent?.forward?<ForwardPreview record={msg.richContent.forward}/>:<div className="text-sm text-foreground/80 [overflow-wrap:anywhere] leading-relaxed">
@@ -320,20 +323,18 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
                 variant="ghost"
                 size="sm"
                 aria-label="上一页"
-                onClick={() => { setCurrentPage(currentPage - 1); fetchMessages(currentPage - 1) }}
+                onClick={() => void fetchMessages(currentPage - 1)}
                 disabled={currentPage <= 1 || loading}
                 className="rounded-full h-8 w-8 p-0"
               >
                 <ChevronLeft className="w-4 h-4" />
               </Button>
-              <span className="text-xs text-muted-foreground px-2">
-                {currentPage} / {totalPages}
-              </span>
+              <PagePicker key={revision} page={currentPage} total={totalPages} disabled={loading} onChange={fetchMessages} />
               <Button
                 variant="ghost"
                 size="sm"
                 aria-label="下一页"
-                onClick={() => { setCurrentPage(currentPage + 1); fetchMessages(currentPage + 1) }}
+                onClick={() => void fetchMessages(currentPage + 1)}
                 disabled={!canLoadNextMessagePage(currentPage, totalPages, hasNext) || loading}
                 className="rounded-full h-8 w-8 p-0"
               >
@@ -358,7 +359,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
               {refreshing?'正在整理':'刷新'}
             </Button>
             {onExport && (
-              <Button size="sm" onClick={handleExportWithTimeRange} className="rounded-full h-8 text-xs px-4">
+              <Button size="sm" onClick={handleExport} className="rounded-full h-8 text-xs px-4">
                 <Download className="w-3.5 h-3.5 mr-1.5" />
                 导出
               </Button>

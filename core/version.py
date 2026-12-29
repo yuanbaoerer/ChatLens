@@ -1,4 +1,4 @@
-VERSION = '1.4.0'
+VERSION = '2.1.1'
 # Change only when a redesigned guide needs to be shown again.
 TUTORIAL_REVISION = '1.3.0'
 APP_NAME = 'Moect'
@@ -11,4 +11,5 @@ SOURCE_URLS = {
     'wx4':'https://github.com/chenanhan230-del/WeChatMsg-4x',
     'project':PROJECT_URL,'qce':PROJECT_URL,
     'website':'https://mofan6.github.io/moect/',
+    'plugin_submit':PROJECT_URL+'/issues/new?template=plugin.yml',
 }

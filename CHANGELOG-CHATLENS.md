@@ -4,6 +4,30 @@
 
 ---
 
+## 2026-12-29
+
+### 同步上游 Moect `v2.1.1`（`sync/upstream-2.1.1`）
+- **合并基线**：在快进纳入 PR #50 / `fix/sync-progress-docs` 后的 `main`（`c771e59`）基础上，于 `sync/upstream-2.1.1` 分支以 `--no-ff` 合并上游标签 `v2.1.1`（`b5c6e15`；未合并 `upstream/main`）。
+- **同步的上游主要变更（`v1.4.1`–`v2.1.1`）**：
+  - 插件页（在线安装、本地导入、更新、卸载）与默认关闭的内置个人/双人年报；
+  - 语音转文字导出、朋友圈按月查看高清/缩略/缺失图片状态、会话隐藏列表与启动加载页/公告动画修复；
+  - SQLite 导出格式、HTML/JSON/JSONL 增量更新与附件补导、多层合并转发及同名附件漏导修复、导出 HTML 宽屏自适应侧栏；
+  - 本地只读 MCP 服务与 `MoectMCP.exe` / `scripts/windows.spec` 打包配置。
+- **保留的 Fork 隔离与界面集成**：
+  - `core/service.py` 保留上游插件与配置关闭逻辑，仅维持 `_chatlens` 瘦桥接（`chatlens_*` 路由、锁与关闭清理，保持纯 CRLF）；
+  - `ui/online-config.json` 保持清空（禁用上游在线更新通道）；
+  - `scripts/installer/Moect.iss` 保留 `Moect ChatLens`、`AppId`/`SetupMutex`（`4F2C9B7E-6A1D-4C3E-9B52-7D8E1A0F6C24`）、`yuanbaoerer/ChatLens` URL、`%LOCALAPPDATA%\Programs\Moect-ChatLens` 与 `Moect-ChatLens-<version>-Setup-x64.exe`（同时保留上游 `AppVersion "2.1.1"`、`CloseApplicationsFilter=Moect.exe,MoectMCP.exe` 及 `_rust.pyd` `[InstallDelete]`）；
+  - `scripts/build.py` 保留 `FileDescription`/`ProductName='Moect ChatLens'` 并调用 `scripts/windows.spec`；`scripts/publish_release.py` 整合 `_git_token()` 与 `--plugins`，默认发布仓库保持 `yuanbaoerer/ChatLens` 与 `Moect-ChatLens-*` 资产名，并新增拒绝 `mofan6/Moect`、`mofan6/moect-plugins` 及非本 Fork `--plugins` 的 fail-closed 护栏；`scripts/windows_acceptance.py` 6 项 `release_identity()` 校验全部通过；
+  - `frontend/src/App.tsx`、`SettingsPage.tsx`、`PublisherApp.tsx` 保留 `AnalyticsPage`、`ProviderSettings`/`RetentionSettings`、`useFocusTrap`、`useVisibleInterval` 与 Vitest/Testing Library 依赖（`package.json`/`package-lock.json` 版本同步至 `2.1.1`），并重建 `ui-qce/`（`assets/index-10GMEwEH.js`、`assets/index-CQqybPsP.css`），移除旧父分支产物。
+- **Linux/WSL 验证与未覆盖项披露**（`.venv-wsl` Python 3.11.15）：
+  - **Analytics**：并发运行（与 83 子进程探测同时执行）`.venv-wsl/bin/python -m unittest discover -s tests/analytics` 为 `Ran 433 tests in 365.588s`（`FAILED (failures=1, skipped=1)`，`test_gui_bridge.AnalyticsBridgeTests.test_provider_budgets_enforced_per_run_across_bridge_runs` 在高负载下于 `wait_for_run` 超时）；单独重跑 `.venv-wsl/bin/python -m unittest tests.analytics.test_gui_bridge` 为 `Ran 20 tests in 87.248s` — `OK (skipped=1)`（跨两次运行共 432 通过、1 Windows 专属跳过 `test_desktop_service_routes_chatlens_actions`）。
+  - **Moect 基线**：`.venv-wsl/bin/python -m unittest tests/test_windows_version.py tests/test_publisher_startup.py` — `Ran 8 tests in 0.006s`、`OK`。
+  - **其余 83 个上游 `tests/test_*.py` 探测**（未安装额外包）：**8 通过**（`test_annual_stats`、`test_archive_photos`、`test_forward_structure`、`test_json_records`、`test_plugin_submissions`、`test_publisher_official`、`test_publisher_upstream`、`test_startup_cards`）、**1 预期 Fork 标识失败**（`test_publisher_github.py`: `'yuanbaoerer/ChatLens' != 'mofan6/Moect'`，上游测试保持未改）、**56 Windows 专属错误**（缺少 `ctypes.windll`/`WinDLL`）、**18 缺失可选依赖错误**（`playwright` 9、`pysilk` 4、`mcp` 3、`pyzipper` 2）。
+  - **前端**：`npx tsc --noEmit` 通过；高负载并发运行 `npm test` 为 `Test Files 2 failed | 6 passed (8)`、`Tests 2 failed | 38 passed (40)`（`Duration 97.44s`，两项 5000ms 超时：`AnalyticsPage.test.tsx` 与 `SearchableSelect.test.tsx`）；单独重跑 `npx vitest run src/AnalyticsPage.test.tsx src/SearchableSelect.test.tsx` 为 `Test Files 2 passed (2)`、`Tests 17 passed (17)`（`Duration 27.78s`），8 个文件共 40 项测试全部通过；`npm run build` 通过（`28.87s`，输出 `ui-qce/assets/index-10GMEwEH.js`、`ui-qce/assets/index-CQqybPsP.css`、`ui-qce/annual/report.{js,css}`）。
+  - **未运行项**：WSL/Linux 环境未执行 Windows 专属打包（PyInstaller/Inno Setup）、WebView2 交互、`MoectMCP.exe`、`ctypes.windll`/DPAPI、真实微信 4.x 及可选 `mcp`/`playwright`/`pysilk`/`pyzipper` 测试。
+
+---
+
 ## 2026-12-12
 
 ### 平坦图片防误判与部分 AI 覆盖率标记（`fix/flat-media-and-ai-coverage` / PR #50，`7972d08`、`572ba1f`）

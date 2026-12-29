@@ -12,13 +12,15 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from itertools import chain, islice
+from io import BytesIO
 
 from .account_assets import StickerCatalog,MomentsCatalog,HASH,moment_selection,moment_preview
 from .avatars import image_type
+from .media_preview import cached_media_file, cached_thumbnail, image_response, jpeg_thumbnail
 from .exporting import safe_name,clean
-from .resources import ResourceStore
+from .resources import ResourceStore, IMAGE_VARIANT, best_images, thumbnail_candidate
 from .sticker_cache import StickerCache
-from .media_codec import encrypted_media_variants,media_type
+from .media_codec import encrypted_media_variants,media_type,valid_image
 from .version import APP_NAME,VERSION
 from .sns_codec import sns_variants
 from .themes import archive_viewer_template,archive_theme
@@ -90,8 +92,8 @@ def collection_media(records, store, process, fork, prepare, needs_media, status
                 return None, group, None
             folder = Path(temporary)/str(index)
             folder.mkdir()
-            with closing(ResourceStore(store.data, '', folder, store.cancel, status,
-                                       {'includeAvatars': False}, report=False)) as worker:
+            with closing(type(store)(store.data, '', folder, store.cancel, status,
+                                       store.preferences, report=False, transcribe=store.transcribe)) as worker:
                 resolve = fork(worker)
                 results = [resolve(item) for item in group]
                 return folder, results, worker.stats
@@ -198,10 +200,58 @@ def export_stickers(archive,library,payload,folder,assets,progress,cancel,status
     return {'name':name,'path':str(folder/'index.html'),'count':len(data['items']),'format':'stickers','resource_summary':data['resource_summary']}
 
 
+class MomentImageStore(ResourceStore):
+    """Read the dimensions from verified image bytes, before worker files are moved or zipped."""
+    def _copy(self, source, category, blob=None, *args, **kwargs):
+        result = super()._copy(source, category, blob, *args, **kwargs)
+        if category == 'image' and blob:
+            from PIL import Image
+            try:
+                with Image.open(BytesIO(blob)) as image:
+                    result['_hd'] = max(image.size) >= 700
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                pass
+        return result
+
+
+class MomentImageMonths:
+    def __init__(self):
+        self.counts = {}
+
+    def add(self, timestamp, media):
+        row = None
+        for item in media:
+            # Count each post image once. Video covers and explicitly skipped images don't count.
+            hd = False
+            for resource in item['resources']:
+                if resource.pop('_hd', False) and resource.get('role') == 'main':
+                    hd = True
+            if item['kind'] != 'image' or item['status'] == 'skipped':
+                continue
+            if row is None:
+                month = ''
+                if timestamp:
+                    try:
+                        month = datetime.fromtimestamp(timestamp, WECHAT_TIME_ZONE).strftime('%Y-%m')
+                    except (ValueError, OverflowError, OSError):
+                        pass
+                row = self.counts.setdefault(month, dict(month=month or '未知月份', hd=0, thumbnail=0, missing=0))
+            if not item['resources']:
+                row['missing'] += 1
+            elif hd and item['status'] != 'thumbnail':
+                row['hd'] += 1
+            else:
+                row['thumbnail'] += 1
+
+    def rows(self):
+        return [self.counts[key] for key in sorted(self.counts, reverse=True)]
+
+
 class MomentResources:
-    def __init__(self,resources,cache=None,index_seconds=None,max_image_bytes=64*1024*1024):
+    def __init__(self,resources,cache=None,index_seconds=None,max_image_bytes=64*1024*1024,*,wanted_hashes=None):
         self.resources=resources;self.index=None;self.cache=Path(cache).resolve() if cache else None;self.cached={}
         self.index_seconds=index_seconds;self.max_image_bytes=max_image_bytes
+        self.wanted_hashes=wanted_hashes
         self.key_samples=None;self.last_failure=None
         self.source=None
         self.dat_lock=threading.Lock()
@@ -253,25 +303,31 @@ class MomentResources:
                     for directory,dirs,files in os.walk(base,followlinks=False):
                         if time.monotonic()>=deadline:break
                         self.resources.cancel();dirs[:]=[n for n in dirs if not (Path(directory)/n).is_symlink()]
+                        prefix=os.path.basename(directory).lower()
                         for name in files:
                             if time.monotonic()>=deadline:break
+                            stem=os.path.splitext(name)[0].lower()
+                            stem=IMAGE_VARIANT.sub('',stem)
+                            digest=stem if len(stem)==32 else prefix+stem
+                            # Previews only need this page. Avoid filesystem calls for unrelated files.
+                            if self.wanted_hashes is not None and digest not in self.wanted_hashes:continue
+                            if not HASH.fullmatch(digest):continue
                             p=Path(directory)/name
-                            stem=p.stem.lower()
-                            digest=stem if HASH.fullmatch(stem) else (p.parent.name+stem).lower()
-                            if HASH.fullmatch(digest) and not p.is_symlink() and p.resolve().is_relative_to(account):
+                            if not p.is_symlink() and p.resolve().is_relative_to(account):
                                 index.setdefault(digest,[]).append(p)
             self.index=index
             return index
 
     def local_candidates(self,hints):
+        if not hints.get('hashes'):return []
         index=(self.source or self)._local_index()
-        result=[]
+        result={}
         for digest in hints.get('hashes',[]):
             for path in index.get(digest,[]):
-                thumbnail=digest in hints.get('thumbnail_hashes',[]) and digest not in hints.get('main_hashes',[]) or path.suffix.lower()=='.thumb' or any('thumb' in part.lower() for part in path.parts)
-                result.append((path,'thumbnail' if thumbnail else 'main'))
-        result.sort(key=lambda row:(row[1]!='main',row[0].suffix.lower()=='.tmp'))
-        return result
+                thumbnail=thumbnail_candidate(path,hints,digest) or any('thumb' in part.lower() for part in path.parent.parts[-2:])
+                result[path]='thumbnail' if thumbnail else 'main'
+        if len(result)<2:return list(result.items())
+        return [(p,result[p]) for p in best_images(result, lambda path:result[path]=='thumbnail')]
 
     def convert(self,path,kind,hints):
         store=self.resources
@@ -346,94 +402,117 @@ class MomentResources:
         if (kind=='image' and not include_images) or (kind=='video' and not include_videos):
             store.stats['skipped']+=1;return {'kind':kind,'status':'skipped','resources':[]}
         cached=self.cached.get(self.media_key(item)) if self.cached else None
-        if cached and self.cache:
+        photos = getattr(store.data, 'local_photos', None)
+        thumbnails=[];failures=[]
+        if isinstance(cached,dict) and self.cache and isinstance(cached.get('resources'),list):
             copied=[]
-            for resource in cached.get('resources',[]):
-                if not allow_thumbnail and (cached.get('status')=='thumbnail' or resource.get('role')=='thumbnail'):
+            for resource in cached['resources']:
+                if not isinstance(resource,dict) or resource.get('kind') not in ('image','video') or not isinstance(resource.get('path'),str):
                     continue
                 try:
-                    source=(self.cache/resource['path']).resolve()
-                    if not source.is_relative_to(self.cache) or not source.is_file():continue
-                    if resource['kind']=='image' and source.stat().st_size>self.max_image_bytes:continue
-                    result=store._copy(source,resource['kind'],extension=source.suffix)
-                except OSError:
+                    source=cached_media_file(self.cache,resource['path'])
+                    if not source:continue
+                    if cached.get('status')=='thumbnail' or resource.get('role')=='thumbnail':
+                        if allow_thumbnail and resource['kind']=='image':thumbnails.append(source)
+                        continue
+                    if resource['kind']!=kind:continue
+                    # Only publish the verified bytes. A truncated cached image may still have a valid header.
+                    blob=None
+                    with source.open('rb') as stream:
+                        if kind=='image':
+                            size=os.fstat(stream.fileno()).st_size
+                            if not 0<size<=self.max_image_bytes:continue
+                            blob=stream.read(size+1)
+                            if len(blob)!=size or not valid_image(blob):continue
+                        else:
+                            media=media_type(stream.read(16))
+                            if not media or not media[1].startswith('video/'):continue
+                    extension='.'+image_type(blob)[0] if kind=='image' else source.suffix
+                    result=store._copy(source,kind,blob,extension=extension)
+                except (OSError,ValueError):
                     continue
                 if result:
                     if resource.get('role'):result['role']=resource['role']
                     copied.append(result)
-            if copied:return {**cached,'resources':copied}
-        thumbnails=[];failures=[]
+            if copied:
+                details = {k:cached[k] for k in ('reason','diagnostics') if k in cached}
+                return {**details,'kind':kind,'status':cached.get('status','available'),'resources':copied}
         for source,role in self.local_candidates(hints):
             if role=='thumbnail':thumbnails.append(source);continue
             resource=self.convert(source,kind,hints)
             if resource:return {'kind':kind,'status':'available','resources':[resource]}
             if self.last_failure:failures.append(dict(self.last_failure))
+        if kind == 'image' and photos:
+            supplied = store.local_photo(hints)
+            if supplied:
+                return {'kind':kind, 'status':'available', 'resources':[supplied]}
+        preview=[]
         if include_images and allow_thumbnail:
             for source in thumbnails:
                 resource=self.convert(source,'image',hints)
                 if resource:
-                    resource['role']='thumbnail';return {'kind':kind,'status':'thumbnail','resources':[resource]}
+                    resource['role']='thumbnail'
+                    preview.append(resource)
+                    break
                 if self.last_failure:failures.append(dict(self.last_failure))
+        # A thumbnail can be shown while the full attachment is still missing.
+        result={'kind':kind,'status':'missing','resources':preview}
         if failures:
             failure=next((value for value in failures if value['status']=='encrypted'),failures[0])
-            store.stats[failure['status']]+=1
-            return {'kind':kind,'status':failure['status'],'reason':failure['reason'],
-                    'diagnostics':failure,'resources':[]}
-        store.stats['missing']+=1;return {'kind':kind,'status':'missing','resources':[]}
+            result.update(status=failure['status'],reason=failure['reason'],diagnostics=failure)
+        store.stats[result['status']]+=1
+        if preview:result['status']='thumbnail'
+        return result
 
 
-def _local_moment_resolver(resources, library, *, index_seconds, max_image_bytes):
+def _local_moment_resolver(resources, library, images, *, index_seconds, max_image_bytes):
     resources.keys.scan_remaining = 0  # Previews reuse saved keys and never scan the process.
     return MomentResources(resources, Path(library.get('assets_root') or library['root'])/'preview',
-                           index_seconds=index_seconds, max_image_bytes=max_image_bytes)
+                           index_seconds=index_seconds, max_image_bytes=max_image_bytes,
+                           wanted_hashes={h for image in images for h in image['_media'].get('hashes',())})
 
 
 def local_moments_previews(archive,library,posts):
     """Read local media only. No WeChat UI, process scan or network request."""
     if not posts:return []
-    import io
-    from PIL import Image
     previews=[];legacy_cache=Path(library['root']).parent/'moments-thumbnails';deadline=time.monotonic()+6
     cache_root=getattr(archive.data,'cache_root',None)
     cache=Path(cache_root)/'previews' if cache_root else legacy_cache
     scope=str(Path(library.get('account_dir') or library['root']).resolve())
     with tempfile.TemporaryDirectory(prefix='moect-moments-preview-') as temporary:
         resources=ResourceStore(archive.data,'',Path(temporary),options={'includeAvatars':False})
-        resolver=_local_moment_resolver(resources,library,index_seconds=2,max_image_bytes=8*1024*1024)
         try:
+            images=(m for post in posts for m in post['media'][:9] if m['kind']=='image')
+            resolver=_local_moment_resolver(resources,library,images,index_seconds=2,max_image_bytes=8*1024*1024)
             for post in posts:
-                item=moment_preview(post,archive.data.name_of);item['thumbnails']=[];item['thumbnail_refs']=[];item['media_status']=[]
-                item['image_count']=sum(m['kind']=='image' for m in post['media'][:9])
+                item=moment_preview(post,archive.data.name_of)
                 for index, media in enumerate(post['media'][:9]):
                     if media['kind']!='image':continue
                     media_key=MomentResources.media_key(media)
-                    marker=hashlib.sha256((str(library.get('assets_revision',''))+media_key).encode()).hexdigest()
+                    marker=hashlib.sha256((str(library.get('assets_revision',''))+str(library.get('media_revision',''))+media_key).encode()).hexdigest()
                     legacy=legacy_cache/(marker+'.jpg')
                     token=hashlib.sha256((scope+'\0'+marker).encode()).hexdigest()
                     target=cache/('moments-'+token+'.jpg') if cache_root else legacy
                     blob=None
                     for source in dict.fromkeys((target,legacy)):
-                        try:
-                            with source.open('rb') as stream:
-                                value=stream.read(128*1024+1)
-                            if 0<len(value)<=128*1024:
-                                blob=value
-                                break
-                        except OSError:
-                            continue
+                        blob=cached_thumbnail(source,220)
+                        if blob:break
                     try:
                         if blob is None and time.monotonic()<deadline:
                             result=resolver.resolve(media,True,False)
                             item['media_status'].append(result['status'])
                             for resource in result['resources']:
                                 if resource['kind']!='image':continue
-                                with Image.open(Path(temporary)/resource['path']) as image:
-                                    image.seek(0);image.thumbnail((220,220));output=io.BytesIO();image.convert('RGB').save(output,format='JPEG',quality=72)
-                                blob=output.getvalue();cache.mkdir(parents=True,exist_ok=True);atomic_write_bytes(target,blob);break
+                                blob=jpeg_thumbnail(Path(temporary),resource['path'],220,72)
+                                if not blob:continue
+                                if resource.get('source') != 'local_photo':
+                                    cache.mkdir(parents=True,exist_ok=True)
+                                    atomic_write_bytes(target,blob)
+                                break
                     except (OSError,ValueError):pass
                     if blob:
                         item['thumbnails'].append('data:image/jpeg;base64,'+base64.b64encode(blob).decode())
-                        item['thumbnail_refs'].append({'row':post['_row_id'],'index':index,'key':media_key})
+                        item['thumbnail_refs'].append({'locator':post['_key'],'row':post['_row_id'],'index':index,'key':media_key})
                 previews.append(item)
         finally:resources.close()
     return previews
@@ -441,15 +520,23 @@ def local_moments_previews(archive,library,posts):
 
 def local_moment_image(archive, library, payload, cancel):
     """Resolve the selected thumbnail's matching full-size source from this snapshot."""
-    from .media_preview import image_response
-    row_id, index, key = payload.get('row'), payload.get('index'), payload.get('key')
-    digits = row_id.removeprefix('-') if isinstance(row_id, str) else ''
-    if (len(digits)>20 or not digits.isascii() or not digits.isdecimal() or type(index) is not int or not 0<=index<9
-            or not isinstance(key,str) or len(key)!=64):
+    index, key = payload.get('index'), payload.get('key')
+    if type(index) is not int or not 0<=index<9 or not isinstance(key,str) or len(key)!=64:
         raise ValueError('朋友圈图片定位无效。')
 
     catalog = MomentsCatalog(library, archive.data.wxid, 'timeline')
-    with closing(catalog.posts(cancel, row_id=row_id)) as posts:
+    if 'locator' in payload:
+        locator = payload['locator']
+        if not catalog.valid_key(locator):
+            raise ValueError('朋友圈图片定位无效。')
+        location = {'keys': {locator}}
+    else:  # Older previews referenced the original tid only.
+        row_id = payload.get('row')
+        digits = row_id.removeprefix('-') if isinstance(row_id, str) else ''
+        if len(digits)>20 or not digits.isascii() or not digits.isdecimal():
+            raise ValueError('朋友圈图片定位无效。')
+        location = {'row_id': row_id}
+    with closing(catalog.posts(cancel, **location)) as posts:
         for post in posts:
             if index >= len(post['media']):
                 continue
@@ -463,25 +550,46 @@ def local_moment_image(archive, library, payload, cancel):
     with tempfile.TemporaryDirectory(prefix='moect-moments-image-') as temporary:
         folder = Path(temporary).resolve()
         with closing(ResourceStore(archive.data,'',folder,cancel,options={'includeAvatars':False})) as resources:
-            resolver = _local_moment_resolver(resources,library,index_seconds=4,max_image_bytes=limit)
+            resolver = _local_moment_resolver(resources,library,[media],index_seconds=4,max_image_bytes=limit)
             resolved = resolver.resolve(media,True,False,allow_thumbnail=False)
             for resource in resolved['resources']:
                 cancel()
                 if resource['kind'] != 'image':
                     continue
-                path = (folder/resource['path']).resolve()
-                if not path.is_relative_to(folder) or not path.is_file():
+                path = cached_media_file(folder, resource['path'])
+                if not path:
                     continue
-                with path.open('rb') as stream:
-                    blob = stream.read(limit+1)
+                try:
+                    with path.open('rb') as stream:
+                        blob = stream.read(limit+1)
+                except OSError:
+                    continue
                 if len(blob)>limit:
                     return {'notice': '原图较大，当前显示缩略图。可导出后查看原图。'}
                 return image_response(blob,max_dimension=2560)
     if resolved['status']=='encrypted':
-        return {'notice': '原图暂时无法解密，当前显示缩略图。可先恢复图片读取。'}
+        return {'notice': '原图暂时无法解密，当前显示缩略图。'}
     if resolved['status']=='unsupported':
         return {'notice': '当前显示缩略图。可导出后查看原图。'}
     return {'notice': '本机暂无可用高清图，当前显示缩略图。可在微信打开原图后重试。'}
+
+
+def snapshot_image_months(archive, library, filters, dates, cancel):
+    """Use the local preview path without making thumbnails, writing an export or downloading media."""
+    data = archive.data
+    selection = moment_selection(filters, data.wxid, data.contacts, allow_empty=True)
+    catalog = MomentsCatalog(library, data.wxid, selection['scope'], selection['author_id'])
+    folder = Path(library.get('assets_root') or library['root'])
+    months = MomentImageMonths()
+    with closing(MomentImageStore(data, '', folder, cancel, preview=True, remote_media=False, probe=True)) as store:
+        resolver = MomentResources(store, folder/'preview')
+        with closing(catalog.posts(cancel, start=dates.get('start'), end=dates.get('end'))) as posts:
+            for post in posts:
+                months.add(post['create_time'], (resolver.resolve(item, True, False)
+                                                for item in post['media'] if item['kind'] == 'image'))
+    if not catalog.available:
+        raise ValueError('朋友圈快照不可用，请重新刷新。')
+    return months.rows()
 
 
 def export_moments(archive,library,payload,folder,assets,progress,cancel,status):
@@ -492,13 +600,19 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
     data=metadata(name,'moments',profile);data.update(items=[],scope=selection,theme=archive_theme(payload.get('_theme')),filters={k:payload[k] for k in ('start','end') if payload.get(k)},
         notice='范围：'+selection['label']+'。包含本次已整理的可访问动态、评论和点赞；微信权限和资源有效期可能使结果不完整。HTML 内可按作者和时间继续筛选本次归档。')
     status('正在筛选待导出的朋友圈…')
-    with closing(catalog.posts(cancel,start=payload.get('_start'),end=payload.get('_end'))) as source:
+    keys, excluded = catalog.selection(payload)
+    start, end = payload.get('_start'), payload.get('_end')
+    with closing(catalog.posts(cancel,start=start,end=end,keys=keys,exclude=excluded)) as source:
         posts=deque(source)
+    if 'momentRevision' in payload and (len(posts) != payload['selectedCount']
+            or catalog.revision(start,end) != payload['momentRevision']):
+        raise ValueError(catalog.STALE)
     if not catalog.available:raise ValueError('尚无可读取的朋友圈数据库。请先在微信浏览朋友圈，再刷新资源快照。')
     if not posts:raise ValueError('本机尚未缓存所选范围和时间段的朋友圈。请在微信浏览相应时间线或账号主页，再刷新资源快照。')
     total=len(posts)
     progress(0,total)
-    resources=ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})
+    months=MomentImageMonths()
+    resources=MomentImageStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})
     resolver=MomentResources(resources,Path(library.get('assets_root') or library['root'])/'preview')
     avatars={}
     def avatar(uid):
@@ -544,7 +658,8 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
                 if person.get('reply_uid'):
                     person['reply_name']=archive.data.name_of(person['reply_uid']) or person.get('reply_name') or person['reply_uid']
             for comment,attachments in zip(item.get('comments',[]),comment_media):
-                comment['resources']=attachments
+                comment['resources']=clean(attachments)
+            months.add(post['create_time'],post_media)
             if post['status']=='unsupported':resources.stats['unsupported']+=1
             for result in post_media:
                 item['resources'].extend(result['resources']);item['media_status'].append(result['status'])
@@ -552,7 +667,7 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
             if item['create_time']:
                 try:item['time_str']=datetime.fromtimestamp(item['create_time'],WECHAT_TIME_ZONE).strftime('%Y-%m-%d %H:%M:%S')
                 except (ValueError,OverflowError,OSError):item['time_str']='时间未知'
-            resources.report.write(json_line({'id':item['id'],'status':item['status'],'media_status':item['media_status'],
+            resources.report.write(json_line({'id':item['id'],'create_time':item['create_time'],'status':item['status'],'media_status':item['media_status'],
                                               'media_diagnostics':item['media_diagnostics']}))
             data['items'].append(item)
             progress(count,total)
@@ -562,4 +677,5 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
     cancel();write_collection(folder,assets,data,cancel)
     timestamps=[p['create_time'] for p in data['items'] if p['create_time']]
     return {'name':name,'path':str(folder/'index.html'),'count':count,'format':'moments','resource_summary':data['resource_summary'],
+            'moment_months':months.rows(),
             'scope':selection,'start_time':min(timestamps) if timestamps else None,'end_time':max(timestamps) if timestamps else None}

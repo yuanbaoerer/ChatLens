@@ -36,7 +36,7 @@ class OnlineChannel:
     def __init__(self,service,config=None):
         self.service=service;self.root=service.root/'online';self.lock=threading.RLock()
         self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='public-channel')
-        self.stop=threading.Event();self.feed=None;self.envelope=None;self.notices={};self.checked_at='';self.error='';self.checking=False;self.started=False
+        self.stop=threading.Event();self.feed=None;self.envelope=None;self.notices=[];self.checked_at='';self.error='';self.checking=False;self.started=False
         self.revision=0;self.visible={};self.download={'status':'idle','progress':0,'received':0,'total':0};self.downloading=False
         self.apply_pending=False
         self.initial_check_done=False;self.download_cancel=threading.Event();self.download_epoch=0
@@ -51,14 +51,14 @@ class OnlineChannel:
             key=self.config.get('public_key')
             self.configured=isinstance(key,str) and bool(key.strip())
         except (ValueError,TypeError):pass
-        try:self.saved=json.loads((self.root/'state.json').read_text(encoding='utf-8'))
-        except (OSError,ValueError):self.saved={}
-        if not isinstance(self.saved,dict):self.saved={}
-        self.read=set(v for v in self.saved.get('read',[]) if isinstance(v,str)) if isinstance(self.saved.get('read',[]),list) else set()
-        self.sequence=self.saved.get('sequence',0)
+        try:saved=json.loads((self.root/'state.json').read_text(encoding='utf-8'))
+        except (OSError,ValueError):saved={}
+        if not isinstance(saved,dict):saved={}
+        self.read=set(v for v in saved.get('read',[]) if isinstance(v,str)) if isinstance(saved.get('read',[]),list) else set()
+        self.sequence=saved.get('sequence',0)
         if type(self.sequence) is not int or self.sequence<0:self.sequence=0
-        if self.configured and self.saved.get('envelope'):
-            try:self._accept(self.saved['envelope'],persist=False)
+        if self.configured and saved.get('envelope'):
+            try:self._accept(saved['envelope'],persist=False)
             except ValueError:pass
 
     def _save(self):
@@ -68,6 +68,18 @@ class OnlineChannel:
 
     def _accept(self,envelope,persist=True):
         data=verify_feed(envelope,self.config['public_key'],self.hosts,minimum_sequence=self.sequence)
+        # Parse and sort once per verified feed. Visibility still follows the live clock.
+        deadline = timestamp(data['expires_at'])
+        current = version(VERSION)
+        notices = []
+        for item in data['announcements']:
+            if item.get('min_version') and current < version(item['min_version']):
+                continue
+            if item.get('max_version') and current > version(item['max_version']):
+                continue
+            expiry = min(deadline, timestamp(item['expires_at'])) if item.get('expires_at') else deadline
+            notices.append((timestamp(item['published_at']), expiry, item))
+        self.notices = sorted(notices, key=lambda row: row[0], reverse=True)
         previous=self.feed
         self.feed=data;self.envelope=envelope;self.sequence=data['sequence'];self.revision+=1
         try:
@@ -103,15 +115,8 @@ class OnlineChannel:
                 'error':'此前更新已被撤回、删除或替换，已停止使用该更新，请重新检查。'}
 
     def _active_notices(self):
-        if not self.feed or timestamp(self.feed['expires_at'])<=time.time():return []
-        now=time.time();current=version(VERSION);items=[]
-        for item in self.feed['announcements']:
-            if timestamp(item['published_at'])>now:continue
-            if item.get('expires_at') and timestamp(item['expires_at'])<=now:continue
-            if item.get('min_version') and current<version(item['min_version']):continue
-            if item.get('max_version') and current>version(item['max_version']):continue
-            items.append({**item,'read':item['id'] in self.read})
-        return sorted(items,key=lambda i:timestamp(i['published_at']),reverse=True)
+        now = time.time()
+        return [item for start, end, item in self.notices if start <= now < end]
 
     @staticmethod
     def install_mode():
@@ -123,10 +128,12 @@ class OnlineChannel:
             notices=self._active_notices();release=(self.feed or {}).get('release')
             eligible=bool(release and timestamp(self.feed['expires_at'])>time.time() and timestamp(release['published_at'])<=time.time() and version(release['version'])>version(VERSION))
             result={'configured':self.configured,'checking':self.checking,'checked_at':self.checked_at,'error':self.error,
-                    'revision':self.revision,'unread_count':sum(not i['read'] for i in notices),'has_update':eligible,
+                    'revision':self.revision,'unread_count':sum(i['id'] not in self.read for i in notices),'has_update':eligible,
                     'latest_version':release['version'] if release else '', 'download':dict(self.download),'install_mode':self.install_mode()}
             result['initial_check_done']=self.initial_check_done;result['download']['active']=self.downloading
-            if details:result.update(announcements=notices,release=release if eligible else None)
+            if details:
+                result['announcements'] = [dict(item, read=item['id'] in self.read) for item in notices]
+                result['release'] = release if eligible else None
             return result
 
     def _opener(self):return urllib.request.build_opener(TrustedRedirect(self.hosts))
@@ -172,24 +179,27 @@ class OnlineChannel:
         if not isinstance(uid,str):raise ValueError('公告编号无效')
         with self.lock:
             if uid not in {i['id'] for i in self._active_notices()}:raise ValueError('该公告已不可用')
+            if uid in self.read:
+                return self.status(True)
             elapsed,started=self.visible.get(uid,(0,None))
             if started is not None:elapsed+=max(0,time.monotonic()-started)
-            if uid not in self.read and elapsed<2:raise ValueError('请阅读两秒后再确认')
-            already=uid in self.read;self.read.add(uid)
+            if elapsed<2:raise ValueError('请阅读两秒后再确认')
+            self.read.add(uid)
             try:self._save()
             except OSError:
-                if not already:self.read.discard(uid)
+                self.read.discard(uid)
                 raise ValueError('已读状态未保存，请检查数据目录写入权限。') from None
             self.revision+=1
         return self.status(True)
 
     def image(self,payload):
-        url=payload.get('url');expected=None
+        url=payload.get('url')
         if not isinstance(url,str):return {'url':''}
         with self.lock:
             for notice in self._active_notices():
-                if url in notice.get('assets',{}):expected=notice['assets'][url];break
-        if not expected:return {'url':''}
+                expected=notice.get('assets',{}).get(url)
+                if expected and payload.get('digest',expected)==expected:break
+            else:return {'url':''}
         target=self.root/'images'/expected
         limit=5*1024*1024
         try:
@@ -200,6 +210,7 @@ class OnlineChannel:
         cached=len(blob)<=limit and hashlib.sha256(blob).hexdigest()==expected
         try:
             if not cached:
+                if payload.get('cached_only'):return {'url':''}
                 blob=self._bytes(url,limit)
                 if hashlib.sha256(blob).hexdigest()!=expected:raise ValueError('公告图片校验失败')
             with Image.open(io.BytesIO(blob)) as picture:
@@ -271,6 +282,8 @@ class OnlineChannel:
         return self.status()
 
     def _require_idle(self):
+        if self.service.plugins.operation:
+            raise ValueError('请等待插件操作完成后再更新。')
         if (self.service._maintenance or self.service._cache_readers
                 or any(t['status'] in ('queued','running') for t in self.service.config['tasks'])):
             raise ValueError('请等待当前任务结束、预览加载完成后再更新。')

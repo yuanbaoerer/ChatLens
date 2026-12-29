@@ -23,7 +23,7 @@ from core.account_exporting import cache_stickers,export_stickers,export_moments
 from core.data import Archive
 from core.exporting import export_folder_name,unused_folder
 from core.media_codec import MediaCodec
-from core.service import Service
+from core.service import Service, session_scope
 from core.sticker_cache import StickerCache,derive_emoticon_key
 from core.themes import ACCENT_IDS,palette
 from core.sns_codec import Isaac64
@@ -153,6 +153,47 @@ class AccountAssetTests(unittest.TestCase):
         for post in posts:self.assertEqual(post['author'],USER)
         self.assertIsNone(moment_from_row({'tid':1,'user_name':'friend','content':'anything'},USER))
 
+    def test_damaged_moment_cache_falls_back_to_a_valid_local_picture(self):
+        folder=self.root/'moments';folder.mkdir()
+        cache=self.root/'prepared';cache.mkdir()
+        (cache/'bad.png').write_bytes(PNG[:16])
+        local=Path(self.library['account_dir'])/'cache/2026-10/Sns'
+        local.mkdir(parents=True,exist_ok=True)
+        (local/(THUMB+'_h.png')).write_bytes(PNG)
+        item={'kind':'image','_media':{'hashes':[THUMB]}}
+        with closing(ResourceStore(self.archive.data,'',folder,remote_media=False)) as store:
+            resolver=MomentResources(store,cache)
+            resolver.cached[resolver.media_key(item)]={'status':'available','resources':[{'kind':'image','path':'bad.png'}]}
+            result=resolver.resolve(item,True,False)
+            self.assertEqual(result['status'],'available')
+            resource,=result['resources']
+            self.assertEqual((folder/resource['path']).read_bytes(),PNG)
+            self.assertEqual(store.stats['available'],1)
+
+    def test_moment_thumbnail_counts_missing_main_and_preview_regenerates_bad_jpeg(self):
+        from core.account_exporting import local_moments_previews
+        image={'kind':'image','_media':{'hashes':[THUMB]}}
+        post=next(p for p in MomentsCatalog(self.library,USER).posts() if p['id']=='100')
+        post['media']=[image]
+        local=Path(self.library['account_dir'])/'cache/2026-10/Sns'
+        local.mkdir(parents=True,exist_ok=True)
+        (local/(THUMB+'_t.png')).write_bytes(PNG)
+        self.archive.data.cache_root=self.root/'my-cache'
+        first,=local_moments_previews(self.archive,self.library,[post])
+        self.assertEqual(len(first['thumbnails']),1)
+        cached,=(self.root/'my-cache/previews').glob('moments-*.jpg')
+        cached.write_bytes(cached.read_bytes()[:16])
+        again,=local_moments_previews(self.archive,self.library,[post])
+        self.assertEqual(again['thumbnails'],first['thumbnails'])
+        with patch.object(MomentResources,'resolve',side_effect=AssertionError('valid thumbnail was ignored')):
+            hit,=local_moments_previews(self.archive,self.library,[post])
+            self.assertEqual(hit['thumbnails'],first['thumbnails'])
+        folder=self.root/'export';folder.mkdir()
+        with closing(ResourceStore(self.archive.data,'',folder,remote_media=False)) as store:
+            result=MomentResources(store).resolve(image,True,False)
+            self.assertEqual(result['status'],'thumbnail')
+            self.assertEqual((store.stats['available'],store.stats['missing']),(1,1))
+
     def test_moments_export_uses_verified_local_image_and_never_exports_media_credentials(self):
         destination=self.root/'moments';destination.mkdir()
         db=Path(self.library['root'])/'sns/sns.db'
@@ -219,6 +260,32 @@ class AccountAssetTests(unittest.TestCase):
         self.assertIsNotNone(result)
         with Image.open(io.BytesIO(result)) as image:self.assertGreaterEqual(image.n_frames,3)
 
+    def test_only_media_refresh_preserves_resource_requests_and_stale_jobs_never_queue(self):
+        service=Service(ASSETS,self.root/'state')
+        self.addCleanup(service.shutdown)
+        service.library=self.library
+        payload={'kind':'stickers','assetsRevision':service.state()['library']['assets_revision']}
+        self.library['media_revision']='photos-indexed'
+        self.assertTrue(service.account_assets(payload)['total'])
+
+        def replace_snapshot(library):
+            service.library=dict(library,assets_revision='updated')
+            return 0
+
+        with patch('core.service.storage.source_database_bytes',side_effect=replace_snapshot):
+            with self.assertRaisesRegex(ValueError,'快照已更换'):
+                service.export_account(payload)
+        for action in (service.account_assets,service.refresh_assets,service.favorite_preview,service.preview_media):
+            with self.subTest(action=action.__name__), self.assertRaisesRegex(ValueError,'快照已更换'):
+                action(dict(payload,id='1',kind='moment_image'))
+        payload['assetsRevision']=service.state()['library']['assets_revision']
+        with service.lock:
+            service._invalidate_connections()
+        for kind in ('favorites','moments','stickers'):
+            with self.assertRaisesRegex(ValueError,'账号'):
+                service.export_account(dict(payload,kind=kind))
+        self.assertEqual(service.state()['tasks'],[])
+
     def test_bridge_export_job_opens_correct_collection_and_invalid_groups_clean_staging(self):
         service=Service(ASSETS,self.root/'state');service.library=self.library;service.config['export_dir']=str(self.root/'exports')
         try:
@@ -227,9 +294,35 @@ class AccountAssetTests(unittest.TestCase):
             service.pool.shutdown(wait=True)
             tasks=service.state()['tasks'];self.assertEqual(tasks[0]['status'],'failed');self.assertEqual(tasks[1]['status'],'completed')
             self.assertEqual(service.task_file(first['job']).name,'index.html')
+            self.assertEqual(service.config['tasks'][0]['session_scope'],session_scope(self.library))
+            self.assertNotIn('session_scope',tasks[1])
+            self.assertNotIn('can_match_photos',tasks[1])
             self.assertIn('我的朋友圈',service.task_folder(first['job']).name)
             self.assertFalse(list((self.root/'exports').glob('.partial_*')))
         finally:service.shutdown()
+
+    def test_cancel_queued_account_work_allows_immediate_retry_before_worker_runs(self):
+        service=Service(ASSETS,self.root/'queue-state')
+        self.addCleanup(service.shutdown)
+        service.library=service.config['library']=self.library
+        service.accounts['test']={'dir_name':'synthetic'}
+        with patch.object(service.pool,'submit') as submit:
+            for kind,title in [('favorites','刷新收藏资源快照'),('stickers','缓存所选表情资源')]:
+                job_id=service.refresh_assets({'kind':kind})['job']
+                saved=json.loads(service.config_path.read_text('utf8'))['tasks'][-1]
+                self.assertEqual((saved['title'],saved['category']),(title,kind))
+                service.cancel(job_id)
+                self.assertEqual(service.state()['tasks'][0]['status'],'cancelled')
+            service.cancel(service.connect('test')['job'])
+            service.refresh_assets()
+            service.demo()
+        saved=json.loads(service.config_path.read_text('utf8'))['tasks']
+        self.assertEqual([t['status'] for t in saved],['cancelled']*4)
+        with patch.object(service,'save') as save:
+            for call in submit.call_args_list:
+                run,job,_=call.args
+                run(job,lambda:self.fail('Cancelled task started'))
+            save.assert_not_called()
 
     def test_refresh_cancelled_by_logout_cannot_restore_library(self):
         service=Service(ASSETS,self.root/'refresh-state');service.library=service.config['library']=self.library

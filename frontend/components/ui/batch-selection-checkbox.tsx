@@ -1,18 +1,20 @@
 "use client"
 
 import { cn } from "@/lib/utils"
-import { Check } from "lucide-react"
+import { Check, Minus } from "lucide-react"
 
 interface SelectionCheckboxProps {
-  checked: boolean
+  checked: boolean | "mixed"
   label: string
   disabled?: boolean
   title?: string
   showLabel?: boolean
-  onCheckedChange: (checked: boolean) => void
+  children?: React.ReactNode
+  // Omit the handler when the entire parent row already handles selection.
+  onCheckedChange?: (checked: boolean) => void
 }
 
-export function SelectionCheckbox({ checked, label, disabled, title, showLabel, onCheckedChange }: SelectionCheckboxProps) {
+export function SelectionCheckbox({ checked, label, disabled, title, showLabel, children, onCheckedChange }: SelectionCheckboxProps) {
   return (
     <button
       type="button"
@@ -21,16 +23,16 @@ export function SelectionCheckbox({ checked, label, disabled, title, showLabel, 
       aria-label={label}
       disabled={disabled}
       title={title}
-      className={showLabel ? "selection-checkbox selection-checkbox-labeled" : "selection-checkbox"}
-      onClick={(event) => {
+      className={cn("selection-checkbox", showLabel && "selection-checkbox-labeled", children && "selection-checkbox-row")}
+      onClick={onCheckedChange && ((event) => {
         event.stopPropagation()
-        onCheckedChange(!checked)
-      }}
+        onCheckedChange(checked !== true)
+      })}
     >
       <span className="selection-checkbox-mark" aria-hidden="true">
-        <Check size={14} strokeWidth={2.5} />
+        {checked === "mixed" ? <Minus size={14} strokeWidth={2.5} /> : <Check size={14} strokeWidth={2.5} />}
       </span>
-      {showLabel && <span>{label}</span>}
+      {children ?? (showLabel && <span>{label}</span>)}
     </button>
   )
 }
