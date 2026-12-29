@@ -2,8 +2,11 @@
 (() => {
   if (customElements.get('moect-date-range')) return;
   const pad = n => String(n).padStart(2, '0');
-  const day = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const valid = v => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v) && !isNaN(Date.parse(v));
+  // Read the Beijing clock through UTC fields so the host timezone never shifts a day.
+  const today = () => new Date(Date.now() + 8 * 3600000);
+  const calendar = (year, month, date = 1) => new Date(Date.UTC(year, month, date));
+  const day = d => d.toISOString().slice(0, 10);
+  const valid = v => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v) && !isNaN(Date.parse(v + 'Z'));
   const chevron = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>';
   const css = `
     :host{display:inline-block;max-width:100%;font:inherit;color:inherit;--bg:var(--popover,#fff);--fg:var(--popover-foreground,#30283c);--line:var(--border,#e6dfed);--accent:var(--primary,#8163cb);--on-accent:var(--primary-foreground,#fff);--soft:color-mix(in srgb,var(--accent) 9%,var(--bg));--dim:color-mix(in srgb,var(--fg) 56%,var(--bg))}
@@ -19,12 +22,18 @@
     .actions{margin-top:auto;display:grid;grid-template-columns:1fr 1fr;gap:8px}.actions button{height:32px;border-radius:18px;font-size:12px}.actions .apply{grid-column:1/-1;background:var(--accent);color:var(--on-accent);height:35px}.actions .cancel{grid-column:1/-1;border:1px solid var(--line)}.quiet{color:var(--dim)}.quiet:hover{color:var(--accent);background:var(--soft)}.error{color:#c54848;font-size:11px;min-height:16px}
     .flyout{position:absolute;z-index:5;width:232px;padding:12px;border:1px solid var(--line);border-radius:15px;background:var(--bg);box-shadow:0 12px 36px #0002}.flyout-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:12px;color:var(--dim)}.flyout-close{width:24px;height:24px;border-radius:8px;font-size:17px}.flyout-close:hover{color:var(--accent);background:var(--soft)}.option-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;max-height:190px;overflow:auto;padding:2px}.option-grid.years{grid-template-columns:repeat(4,minmax(0,1fr))}.option{height:32px;border-radius:9px;font-size:12px;font-variant-numeric:tabular-nums;flex-shrink:0}.option:hover{background:var(--soft);color:var(--accent)}.option[aria-selected=true]{background:var(--accent);color:var(--on-accent);font-weight:500}
     .time-columns{display:grid;grid-template-columns:1fr 1fr;gap:9px}.column-label{text-align:center;font-size:11px;color:var(--dim);margin:0 0 6px}.time-list{height:174px;overflow:auto;display:flex;flex-direction:column;gap:3px;padding:3px;border-radius:11px;background:var(--soft);overscroll-behavior:contain}.time-list .option{width:100%;height:31px;font-size:14px}.flyout-actions{display:flex;gap:7px;margin-top:11px}.flyout-actions button{flex:1;height:31px;border-radius:17px;font-size:12px}.time-apply{background:var(--accent);color:var(--on-accent)}.time-cancel{border:1px solid var(--line)}
+    /* Chromium 140 looks up ::part animations inside this shadow root.
+       glass.css still owns the timing and reduced-motion preference. */
+    @keyframes dropdown-in {
+      from { opacity: 0; transform: translateY(var(--dropdown-enter-offset, -8px)) scale(0.96); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
     @media(max-width:560px){.panel{flex-direction:column;width:300px}.calendar,aside{width:100%}aside{border-left:0;border-top:1px solid var(--line);gap:8px;padding:16px}.endpoints{display:grid;grid-template-columns:1fr 1fr;gap:16px}.endpoint+.endpoint{margin-top:0}.clock{gap:4px}.time-part{min-width:53px;padding:0 5px;gap:4px}.actions .cancel{grid-column:2}.actions .apply{grid-column:1}.flyout{width:232px}}
   `;
 
   class DateRange extends HTMLElement {
     static get observedAttributes() { return ['start', 'end', 'empty-label', 'trigger-label', 'pressed', 'disabled']; }
-    constructor() { super(); this.attachShadow({mode: 'open'}); this.month = new Date(); this.s = ''; this.e = ''; this.stage = 0; this.menu = null; }
+    constructor() { super(); this.attachShadow({mode: 'open'}); this.month = today(); this.s = ''; this.e = ''; this.stage = 0; this.menu = null; }
     connectedCallback() { this.render(); }
     attributeChangedCallback() { if (this.isConnected) this.updateTrigger(); }
     q(selector) { return this.shadowRoot.querySelector(selector); }
@@ -47,23 +56,32 @@
       for (const button of this.shadowRoot.querySelectorAll('button')) button.type = 'button';
       const dialog = this.q('dialog'), trigger = this.q('.trigger');
       this.updateTrigger();
-      trigger.onclick = () => {
-        const s = this.getAttribute('start') || '', e = this.getAttribute('end') || '';
-        this.s = s; this.e = e; this.stage = 0; this.month = valid(s) ? new Date(s) : new Date(); this.fill();
-        dialog.showModal(); trigger.setAttribute('aria-expanded', 'true'); this.modal(true);
+      const position = () => {
         const r = trigger.getBoundingClientRect();
         dialog.style.left = Math.max(12, Math.min(r.left, innerWidth - dialog.offsetWidth - 12)) + 'px';
         dialog.style.top = Math.max(12, Math.min(r.bottom + 8, innerHeight - dialog.offsetHeight - 12)) + 'px';
       };
-      this.q('.prev').onclick = () => { this.closeMenu(); this.month = new Date(this.month.getFullYear(), this.month.getMonth() - 1, 1); this.fill(); };
-      this.q('.next').onclick = () => { this.closeMenu(); this.month = new Date(this.month.getFullYear(), this.month.getMonth() + 1, 1); this.fill(); };
+      // The archive may move its controls between the header and sidebar on resize.
+      const reposition = () => requestAnimationFrame(position);
+      trigger.onclick = () => {
+        const s = this.getAttribute('start') || '', e = this.getAttribute('end') || '';
+        this.s = s; this.e = e; this.stage = 0; this.month = valid(s) ? new Date(s + 'Z') : today(); this.fill();
+        dialog.showModal(); trigger.setAttribute('aria-expanded', 'true'); this.modal(true);
+        position();
+        window.addEventListener('resize', reposition);
+      };
+      this.q('.prev').onclick = () => { this.closeMenu(); this.month = calendar(this.month.getUTCFullYear(), this.month.getUTCMonth() - 1); this.fill(); };
+      this.q('.next').onclick = () => { this.closeMenu(); this.month = calendar(this.month.getUTCFullYear(), this.month.getUTCMonth() + 1); this.fill(); };
       this.q('.year').onclick = event => this.openMenu('year', event.currentTarget);
       this.q('.mon').onclick = event => this.openMenu('month', event.currentTarget);
-      this.q('.today-button').onclick = () => { this.closeMenu(); const d = day(new Date()); this.month = new Date(); this.s = d + 'T00:00'; this.e = d + 'T23:59'; this.stage = 0; this.fill(); };
+      this.q('.today-button').onclick = () => { this.closeMenu(); this.month = today(); const d = day(this.month); this.s = d + 'T00:00'; this.e = d + 'T23:59'; this.stage = 0; this.fill(); };
       this.q('.cancel').onclick = () => dialog.close();
       this.q('.clear').onclick = () => this.commit('', '');
       this.q('.apply').onclick = () => { if (this.valid()) this.commit(this.s, this.e); };
-      dialog.addEventListener('close', () => { trigger.setAttribute('aria-expanded', 'false'); this.closeMenu(); this.modal(false); });
+      dialog.addEventListener('close', () => {
+        window.removeEventListener('resize', reposition);
+        trigger.setAttribute('aria-expanded', 'false'); this.closeMenu(); this.modal(false);
+      });
       dialog.addEventListener('cancel', event => { if (this.menu) { event.preventDefault(); this.closeMenu(true); } });
       dialog.addEventListener('keydown', event => {
         if (event.key !== 'Escape') return;
@@ -102,12 +120,12 @@
       if (type === 'time') this.timeMenu(flyout, key, part);
       else {
         const grid = document.createElement('div'); grid.className = 'option-grid' + (type === 'year' ? ' years' : ''); grid.setAttribute('role', 'listbox'); grid.setAttribute('aria-label', label);
-        const first = type === 'year' ? Math.min(2005, this.month.getFullYear()) : 0;
-        const last = type === 'year' ? Math.max(new Date().getFullYear(), this.month.getFullYear()) : 11;
-        const selected = type === 'year' ? this.month.getFullYear() : this.month.getMonth();
+        const first = type === 'year' ? Math.min(2005, this.month.getUTCFullYear()) : 0;
+        const last = type === 'year' ? Math.max(today().getUTCFullYear(), this.month.getUTCFullYear()) : 11;
+        const selected = type === 'year' ? this.month.getUTCFullYear() : this.month.getUTCMonth();
         for (let value = first; value <= last; value++) {
           const button = this.button(type === 'year' ? String(value) : `${value + 1}月`, 'option', () => {
-            this.month = type === 'year' ? new Date(value, this.month.getMonth(), 1) : new Date(this.month.getFullYear(), value, 1);
+            this.month = type === 'year' ? calendar(value, this.month.getUTCMonth()) : calendar(this.month.getUTCFullYear(), value);
             this.closeMenu(); this.fill(); anchor.focus();
           });
           button.setAttribute('role', 'option'); button.setAttribute('aria-selected', String(value === selected)); grid.append(button);
@@ -162,13 +180,14 @@
       flyout.append(columns, actions);
     }
     fill() {
-      const year = this.month.getFullYear(), month = this.month.getMonth();
+      const year = this.month.getUTCFullYear(), month = this.month.getUTCMonth();
       this.q('.year span').textContent = year; this.q('.mon span').textContent = `${month + 1}月`;
       const days = this.q('.days'); days.replaceChildren();
-      for (let i = 0; i < new Date(year, month, 1).getDay(); i++) days.append(document.createElement('span'));
-      for (let n = 1; n <= new Date(year, month + 1, 0).getDate(); n++) {
-        const value = day(new Date(year, month, n)), s = this.s.slice(0, 10), e = this.e.slice(0, 10);
-        const button = this.button(n, 'day' + (value === s || value === e ? ' edge' : value > s && value < e ? ' between' : '') + (value === day(new Date()) ? ' today' : ''), () => {
+      for (let i = 0; i < calendar(year, month).getUTCDay(); i++) days.append(document.createElement('span'));
+      const last = calendar(year, month + 1, 0).getUTCDate(), current = day(today());
+      for (let n = 1; n <= last; n++) {
+        const value = day(calendar(year, month, n)), s = this.s.slice(0, 10), e = this.e.slice(0, 10);
+        const button = this.button(n, 'day' + (value === s || value === e ? ' edge' : value > s && value < e ? ' between' : '') + (value === current ? ' today' : ''), () => {
           this.closeMenu();
           if (!this.stage) { this.s = value + 'T' + (this.s.slice(11) || '00:00'); this.e = value + 'T' + (this.e.slice(11) || '23:59'); this.stage = 1; }
           else { if (value < this.s.slice(0,10)) { const previous = this.s.slice(0,10); this.s = value + 'T' + this.s.slice(11); this.e = previous + 'T' + this.e.slice(11); } else this.e = value + 'T' + this.e.slice(11); this.stage = 0; }

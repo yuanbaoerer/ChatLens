@@ -7,10 +7,16 @@ import shutil
 import stat
 import uuid
 from pathlib import Path
-from .paths import is_link, is_link_stat
+from .config_file import locked_file
+from .paths import is_link, is_link_stat, sqlite_stamp
 
-MANAGED = ('archives', 'media-cache', 'avatar-cache', 'previews')
+MANAGED = ('archives', 'media-cache', 'avatar-cache', 'previews', 'mcp-cache', 'transcript-cache')
 LIMITS_GB = (1, 3, 5, 10, 20, 0)
+
+
+def mcp_lock(data_dir):
+    # Keep the lock outside movable storage and independent of the desktop config writer.
+    return locked_file(Path(data_dir)/'.mcp-cache.lock', 'MCP 缓存正在使用或整理中，请稍后重试。')
 
 
 def valid_limit(value):
@@ -71,14 +77,19 @@ def managed_root(service, root):
 
 
 def protected_paths(service, root, *, snapshots=True):
-    export_folders = [service.config['export_dir'], *(task['folder'] for task in service.config['tasks'] if task.get('folder'))]
+    export_folders = {service.config['export_dir'], *(task['folder'] for task in service.config['tasks'] if task.get('folder'))}
     # A user may keep exports beside MoectData under the same parent.
-    protected = [folder for value in export_folders if (folder := Path(value).resolve()).is_relative_to(root)]
+    protected = {folder for value in export_folders if (folder := Path(value).resolve()).is_relative_to(root) and folder != root}
+    # After resetting to the default location, a retired MoectData can be its child.
+    if root in service.storage_root.parents:
+        protected.add(service.storage_root)
+    if snapshots and service._pending_partial:
+        protected.add(Path(service._pending_partial[1]['root']).resolve())
     fields = ('root', 'assets_root', 'account_dir') if snapshots else ('account_dir',)
     for library in (service.library, service.config.get('library'), service._demo_previous):
         for field in fields:
             if library and library.get(field):
-                protected.append(Path(library[field]).resolve())
+                protected.add(Path(library[field]).resolve())
     return protected
 
 
@@ -91,6 +102,30 @@ def file_stamp(path):
     return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino
 
 
+def snapshot_stamp(root, *, partial=False):
+    """One database inventory for MCP revisions and partial-open confirmations."""
+    from wx4.reader import database_files, message_db_name
+    stamps = []
+    for db in database_files(root):
+        if not (message_db_name(db.name) or db.name.startswith(('contact', 'session'))):
+            continue
+        for suffix in ('', '-wal', '-journal'):
+            path = db.with_name(db.name + suffix) if suffix else db
+            try:
+                stamp = sqlite_stamp(path) if partial or not suffix else file_stamp(path)
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            except OSError:
+                if not partial:
+                    raise
+                stamp = None  # Keep the rejected shard in the confirmation.
+            if not suffix or not stamp or stamp[0]:
+                stamps.append((str(path), stamp))
+    return sorted(stamps)
+
+
 def file_digest(path, check):
     digest = hashlib.sha256()
     with path.open('rb') as stream:
@@ -101,10 +136,9 @@ def file_digest(path, check):
 
 
 def retired_roots(service):
-    for path in dict.fromkeys(service.config['storage_history']):
-        candidate = Path(path)
+    for candidate in dict.fromkeys(map(Path, service.config['storage_history'])):
         try:
-            if candidate.is_absolute() and candidate.is_dir() and candidate == candidate.resolve() and candidate != service.storage_root:
+            if candidate != service.storage_root:
                 yield managed_root(service, candidate)
         except (OSError, ValueError):
             continue
@@ -138,7 +172,7 @@ def restore_legacy_media_key(path, target, relative, check):
 
 def clean_migrated_copies(service, root, check, verified=None):
     """Retire old copies after verifying them against the active location."""
-    protected = [service.storage_root, *protected_paths(service, root)]
+    protected = protected_paths(service, root)
     destination_protected = protected_paths(service, service.storage_root, snapshots=False)
     freed = 0
     for name in MANAGED:
@@ -181,7 +215,7 @@ def prune_storage_history(service, roots, check):
             managed_root(service, root)
         except (OSError, ValueError):
             continue
-        protected = [service.storage_root, *protected_paths(service, root)]
+        protected = protected_paths(service, root)
         for name in MANAGED:
             category = root/name
             if not category.is_dir() or is_link(category):
@@ -243,9 +277,7 @@ def storage_info(service, cancel=lambda: None):
         except (OSError, ValueError):
             incomplete = True
             continue
-        protected = set(protected_paths(service, root, snapshots=False))
-        if root != service.storage_root:
-            protected.add(service.storage_root)
+        protected = protected_paths(service, root, snapshots=False)
         categories = dict.fromkeys(MANAGED, 0)
         for name in MANAGED:
             category = root/name
@@ -265,8 +297,15 @@ def storage_info(service, cancel=lambda: None):
 
 
 def migrate(service, parent, job):
+    with mcp_lock(service.root):
+        return _migrate(service, parent, job)
+
+
+def _migrate(service, parent, job):
     source = managed_root(service, service.storage_root)
     parent = Path(parent).resolve()
+    if parent.is_relative_to(service.root.resolve()/'plugins'):
+        raise ValueError('请将缓存保存在插件目录之外。')
     if service.storage_warning:
         raise ValueError('请先连接原缓存磁盘，再迁移缓存。')
     check = lambda: service._check(job)
@@ -289,7 +328,7 @@ def migrate(service, parent, job):
         destination = parent/('MoectData_' + str(number))
         number += 1
     staging = parent/('.moect-migration-' + uuid.uuid4().hex)
-    protected = set(protected_paths(service, source, snapshots=False))
+    protected = protected_paths(service, source, snapshots=False)
     inventory = [(path, info.st_size) for name in MANAGED for path, info in file_entries(source/name, check, protected)
                  if not overlaps(path, protected)]
     total = sum(size for _, size in inventory)
@@ -349,6 +388,7 @@ def migrate(service, parent, job):
                 service.library = relocated(service.library)
                 service._demo_previous = relocated(service._demo_previous)
                 service.config['library'] = relocated(service.config.get('library'))
+                service.relocate_session_preferences(old_config.get('library'))
                 service.config['storage_dir'] = str(destination)
                 service.config['storage_history'] = list(dict.fromkeys([*service.config['storage_history'], str(source)]))
                 service.save()
@@ -356,10 +396,22 @@ def migrate(service, parent, job):
                 service.config = old_config
                 service.library, service._demo_previous = old_library, old_demo
                 raise
+            committed = True
             service.storage_root = destination
             service._storage_epoch += 1
+            pending = service._pending_partial
             service._invalidate_connections()
-            committed = True
+            if pending:
+                old = pending[1]
+                new = relocated(old)
+                if new['root'] != old['root']:
+                    # Verified copies have new file IDs. Only rebind unchanged snapshots.
+                    try:
+                        if old['pending_stamp'] == snapshot_stamp(old['root'], partial=True):
+                            new['pending_stamp'] = snapshot_stamp(new['root'], partial=True)
+                    except (OSError, ValueError):
+                        pass  # Keep the old stamp so a stale confirmation cannot be used.
+                service._pending_partial = (pending[0], new)
         service._update(job, progress=95, detail='已切换到新位置，正在清理旧缓存…')
         freed = 0
         try:
@@ -380,7 +432,34 @@ def migrate(service, parent, job):
                 shutil.rmtree(target)
 
 
+def discard_pending_snapshot(service, pending, check):
+    """A retry supersedes the one unaccepted snapshot from this process."""
+    job_id, library = pending
+    path = Path(library['root'])
+    root = service.storage_root
+    if (path.parent.parent != root/'archives' or not re.fullmatch(r'[0-9a-f]{16}', path.parent.name)
+            or path.name != 'snapshot_' + job_id[:12]):
+        return
+    try:
+        managed_root(service, root)
+        checked_path(path)
+        if any(file.suffix != '.db' for file in files_below(path, check)):
+            return
+        with service.lock:
+            check()
+            if root == service.storage_root and not overlaps(path, protected_paths(service, root)):
+                checked_path(path)
+                shutil.rmtree(path)
+    except (OSError, ValueError):
+        pass  # Leave inaccessible snapshots for the ordinary cache cleanup.
+
+
 def cleanup(service, job, limit_bytes=None, total_bytes=None):
+    with mcp_lock(service.root):
+        return cleanup_locked(service, job, limit_bytes, total_bytes)
+
+
+def cleanup_locked(service, job, limit_bytes=None, total_bytes=None):
     check = lambda: service._check(job)
     if limit_bytes is not None and total_bytes is None:
         total_bytes = storage_info(service, check)['bytes']
@@ -413,9 +492,9 @@ def cleanup(service, job, limit_bytes=None, total_bytes=None):
             skipped += 1
             continue
         root_protected = protected_paths(service, root)
-        if root != service.storage_root:
-            root_protected.append(service.storage_root)
-        targets = []
+        # Treat a database and all of its SQLite sidecars as a single eviction unit.
+        targets = [p for cache in ('mcp-cache', 'transcript-cache') for p in children(root/cache)
+                   if re.fullmatch('[0-9a-f]{24}', p.name) and p.is_dir()]
         caches = [root/'previews', *(account/'downloads' for account in children(root/'media-cache'))]
         prune_avatars = limit_bytes is not None or root != service.storage_root
         if prune_avatars:

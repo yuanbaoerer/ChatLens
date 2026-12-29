@@ -15,6 +15,7 @@ export function PillDropdown<T extends string>({
   onChange,
   options,
   leadingAction,
+  trigger,
   disabled,
   ariaLabel,
   menuClassName,
@@ -24,6 +25,7 @@ export function PillDropdown<T extends string>({
   value: T
   onChange: (v: T) => void
   options: { value: T; label: string }[]
+  trigger?: React.ReactElement
   leadingAction?: { label: string; disabled?: boolean; onSelect: () => void }
   disabled?: boolean
   ariaLabel?: string
@@ -35,7 +37,7 @@ export function PillDropdown<T extends string>({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button
+        {trigger ?? <button
           type="button"
           disabled={disabled}
           aria-label={ariaLabel && current ? `${ariaLabel}，${current.label}` : ariaLabel}
@@ -43,7 +45,7 @@ export function PillDropdown<T extends string>({
         >
           <span className="whitespace-nowrap">{current?.label ?? ariaLabel}</span>
           <ChevronDown className="pill-trigger-chevron w-3.5 h-3.5" />
-        </button>
+        </button>}
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align={align}

@@ -36,32 +36,29 @@ export function StoragePage({
     }
   };
   const [limit, setLimit] = useState(state.storage_limit_gb ?? 0);
-  const limitQueue = useRef(Promise.resolve());
-  const pendingLimits = useRef(0);
+  const pendingLimit = useRef<number | null>(null);
   const savedLimit = useRef(state.storage_limit_gb ?? 0);
   useEffect(() => {
     savedLimit.current = state.storage_limit_gb ?? 0;
-    if (!pendingLimits.current) setLimit(savedLimit.current);
+    if (pendingLimit.current === null) setLimit(savedLimit.current);
   }, [state.storage_limit_gb]);
-  const changeLimit = (index: number) => {
-    const value = STORAGE_LIMITS[index];
-    setLimit(value);
-    pendingLimits.current += 1;
-    // Keep rapid keyboard/drag changes in order, including slow disk writes.
-    limitQueue.current = limitQueue.current.then(async () => {
+  const changeLimit = async (index: number) => {
+    const saving = pendingLimit.current !== null;
+    pendingLimit.current = STORAGE_LIMITS[index];
+    setLimit(pendingLimit.current);
+    if (saving) return;
+    // While a disk write is in flight only the final slider position matters.
+    while (pendingLimit.current !== null) {
+      const value = pendingLimit.current;
       try {
-        const result = await call('settings', {storage_limit_gb: value});
-        savedLimit.current = result.storage_limit_gb;
+        savedLimit.current = (await call('settings', {storage_limit_gb: value})).storage_limit_gb;
       } catch (error) {
         onError(error);
-      } finally {
-        pendingLimits.current -= 1;
-        if (!pendingLimits.current) {
-          setLimit(savedLimit.current);
-          await onChanged();
-        }
       }
-    }).catch(onError);
+      if (pendingLimit.current === value) pendingLimit.current = null;
+    }
+    setLimit(savedLimit.current);
+    await onChanged();
   };
   const loadSequence = useRef(0);
   const load = () => {
@@ -72,15 +69,19 @@ export function StoragePage({
       .catch((error) => { if (sequence === loadSequence.current) onError(error); })
       .finally(() => { if (sequence === loadSequence.current) setBusy(false); });
   };
+  // A quick cleanup can start and finish between two state polls.
+  const latestStorage = state.tasks?.find((task: any) =>
+    task.kind === "storage_cleanup" || task.kind === "storage_migrate",
+  );
   useEffect(() => {
     if (state.storage_busy) setBusy(false);
     else load();
     return () => { loadSequence.current += 1; };
-  }, [state.storage_dir, state.storage_busy]);
+  }, [state.storage_dir, state.storage_busy, latestStorage?.id]);
   const active = state.tasks?.some((task: any) =>
     ["queued", "running"].includes(task.status),
   );
-  const storageResult = state.tasks?.find((task: any) => task.id === storageJob);
+  const storageResult = latestStorage?.id === storageJob ? latestStorage : undefined;
   const act = async (action: string) => {
     setConfirm(false);
     setResetConfirm(false);
@@ -115,7 +116,7 @@ export function StoragePage({
                 {root.current ? "当前位置" : "旧位置剩余缓存"}{" "}
                 {formatBytes(root.bytes)}
               </span>
-              <div className="break-all text-[11px]">{root.path}</div><p className="text-[11px]">快照 {formatBytes(root.categories?.archives||0)} · 媒体缓存 {formatBytes(root.categories?.["media-cache"]||0)} · 头像 {formatBytes(root.categories?.["avatar-cache"]||0)} · 预览 {formatBytes(root.categories?.previews||0)}</p>
+              <div className="break-all text-[11px]">{root.path}</div><p className="text-[11px]">快照 {formatBytes(root.categories?.archives||0)} · 媒体缓存 {formatBytes(root.categories?.["media-cache"]||0)} · 头像 {formatBytes(root.categories?.["avatar-cache"]||0)} · 预览 {formatBytes(root.categories?.previews||0)}{root.categories?.["mcp-cache"] > 0 && <> · MCP 索引与查询 {formatBytes(root.categories["mcp-cache"])}</>}{root.categories?.["transcript-cache"] > 0 && <> · 语音转写 {formatBytes(root.categories["transcript-cache"])}</>}</p>
             </div>
           ))}
         </div>
@@ -176,7 +177,7 @@ export function StoragePage({
           <div className="space-y-2">
             <DialogTitle>清理过期缓存</DialogTitle>
             <DialogDescription className="text-sm leading-relaxed">
-              将清理过期快照和可重新生成的缓存，也会清除旧位置中已确认迁移的副本。当前快照和导出文件会保留。
+              将清理过期快照、MCP 索引与查询缓存、语音转写缓存等可重新生成的数据，以及旧位置中已确认迁移的副本。当前快照和导出文件会保留。
             </DialogDescription>
           </div>
           <div className="mt-6 flex flex-wrap justify-end gap-2">

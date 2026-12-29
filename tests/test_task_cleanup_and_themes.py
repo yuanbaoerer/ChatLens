@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core.service import Service,task_category
+from core.diagnostics import ConnectionProblem
 from core.data import Archive
 from core.exporting import export_session,materialize_forward
 from core.account_exporting import export_moments
@@ -28,6 +29,28 @@ class TaskCleanupTests(unittest.TestCase):
             task=self.service._new_job(kind,'Synthetic task');task.update(status=status,folder=str(self.file.parent))
             if category:task['category']=category
             self.tasks.append(task)
+
+    def test_first_failed_task_snapshot_contains_its_diagnostic_code(self):
+        task = self.service._new_job('connect', 'synthetic', diagnostic={'existing':1})
+        snapshots = []
+        update = self.service._update
+
+        def observe(job, **values):
+            update(job, **values)
+            if job['status'] == 'failed':
+                snapshots.append(self.service.public_task(job))
+
+        def fail():
+            raise ConnectionProblem('synthetic failure', 'partial_snapshot', {'sample':2})
+
+        with patch.object(self.service, '_update', side_effect=observe):
+            self.service._run(task, fail)
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]['error_code'], 'partial_snapshot')
+        self.assertEqual(snapshots[0]['diagnostic'], {'existing':1,'sample':2})
+        self.assertEqual(snapshots[0]['detail'], 'synthetic failure')
+        self.assertEqual(self.tasks[0]['status'], 'completed')
+        self.assertEqual(self.file.read_text(), 'saved archive')
 
     def test_category_clear_keeps_other_history_active_jobs_and_files(self):
         result=self.service.delete_tasks({'clear':True,'category':'moments'})

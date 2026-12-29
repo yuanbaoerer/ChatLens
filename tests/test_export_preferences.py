@@ -143,6 +143,48 @@ class ExportPreferenceTests(unittest.TestCase):
         self.assertEqual(len(all_rows)-len(filtered),2)
         self.assertFalse(any(row['kind']=='system' for row in filtered))
 
+    def test_appmsg_pats_preview_and_export_as_system_messages(self):
+        text='合成成员 拍了拍 合成好友'
+        appmsg='<msg><appmsg><type>62</type><title>'+text+'</title><des></des><url></url>'
+        pat=appmsg+'</appmsg></msg>'
+        finder=appmsg+'<finderFeed><objectId>1</objectId></finderFeed></appmsg></msg>'
+        template=('<msg><appmsg><type>62</type><pat><template>合成成员 拍了拍 合成好友</template>'
+                  '</pat></appmsg></msg>')
+        appmsg_type=(62 << 32) | 49
+        self.archive.close()
+        table='Msg_'+hashlib.md5(SESSION.encode()).hexdigest()
+        with closing(sqlite3.connect(self.root/'db/message/message_0.db')) as con,con:
+            for i,kind,content in ((30,appmsg_type,pat),(31,appmsg_type,finder),(32,1,text),(33,appmsg_type,template)):
+                con.execute('INSERT INTO "'+table+'" VALUES (?,?,?,?,?,?,?,?,?)',
+                            (i,str(i),kind,i,0,1800000100+i,content,None,None))
+        self.archive=Archive(self.lib)
+
+        service=Service(ASSETS,self.root/'pat-preview');service.library=self.lib
+        try:
+            messages={row['msgSeq']:row for row in service.qce_preview({'peer':{'peerUid':SESSION},'limit':20})['messages']}
+            self.assertTrue(messages[30]['isSystem'])
+            self.assertEqual(messages[30]['elements'][0]['textElement']['content'],text)
+            self.assertFalse(messages[31]['isSystem'])
+            self.assertFalse(messages[32]['isSystem'])
+        finally:service.shutdown()
+
+        for fmt in ('json','html'):
+            for include in (True,False):
+                with self.subTest(format=fmt, include_system_messages=include):
+                    result=self.export({'format':fmt,'quickExport':True,'includeSystemMessages':include},f'{fmt}-{include}')
+                    if fmt=='json':
+                        rows=json_rows(result)
+                    else:
+                        chunk=Path(result['path']).with_name('c000001.js').read_text(encoding='utf-8')
+                        rows=json.loads(chunk.split('=',1)[1].rstrip().removesuffix(';'))
+                    by_id={row['server_id']:row for row in rows}
+                    for key in ('30','33'):
+                        self.assertEqual(key in by_id,include)
+                        if include:
+                            self.assertEqual((by_id[key]['kind'],by_id[key]['text']),('system',text))
+                    self.assertTrue(by_id['31']['text'].startswith('[视频号]'))
+                    self.assertEqual((by_id['32']['kind'],by_id['32']['text']),('text',text))
+
     def test_html_cannot_restore_an_excluded_system_quote_from_fallback_metadata(self):
         message = next(self.archive.messages(SESSION))
         quote = {'type':10002,'server_id':'6789012','sender':'通知','text':'合成系统引用内容'}

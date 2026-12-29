@@ -42,7 +42,7 @@
   animation-delay: -1.2s;
 }
 
-.online-update-shortcut:is(:hover,:focus-visible) > svg {
+.online-update-shortcut:is(:hover,:focus-visible):not(:disabled) > svg {
   animation: moect-download-nudge 1.8s ease-in-out infinite;
 }
 
@@ -79,5 +79,5 @@
 @media (prefers-reduced-motion: reduce) {
   .theme-toggle-icon svg { transition: none; }
   .sidebar-theme-shortcut .theme-icon-loop *,
-  .sidebar-actions button > svg { animation: none !important; }
+  :is(.sidebar-actions button,.online-update-shortcut) > svg { animation: none !important; }
 }

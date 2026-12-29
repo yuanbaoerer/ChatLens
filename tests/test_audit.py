@@ -24,6 +24,7 @@ from core.update_apply import replace_portable
 from tests.test_core import fixture, SESSION
 from tests.test_resources import ASSETS, media_fixture
 from wx4.reader import Wx4Data
+from wx4.message_schema import message_rows
 from wx4.decrypt import merge_wal, PAGE_SZ
 
 
@@ -47,9 +48,8 @@ class AuditTests(unittest.TestCase):
         messages = Mock()
         first.execute.side_effect = [first_schema, messages]
         second.execute.return_value = second_schema
-        archive.data = Mock(msg_dbs=[first, second])
-        archive.data.msg_table_for.return_value = 'Msg_sample'
-        archive.data.tables_of.return_value = {'Msg_sample'}
+        archive.data = Mock(msg_dbs=[first, second], message_rows=message_rows, msg_table_for=Wx4Data.msg_table_for)
+        archive.data.tables_of.return_value = {Wx4Data.msg_table_for(SESSION)}
 
         with self.assertRaisesRegex(ValueError, '消息表结构不受支持'):
             next(archive._raw(SESSION))

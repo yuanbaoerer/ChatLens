@@ -83,11 +83,31 @@ class ZstdDecoderTests(unittest.TestCase):
 
 class CoreTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
-        self.lib=fixture(self.root/'db')
-        self.archive=Archive(self.lib)
-    def tearDown(self):
-        self.archive.close();self.temp.cleanup()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.lib = fixture(self.root/'db')
+        self.archive = self.enterContext(closing(Archive(self.lib)))
+
+    def test_nested_snapshots_are_not_extra_message_shards(self):
+        base = self.root/'selected'
+        chosen = fixture(base, count=4)
+        nested_shard = base/'message'/'2025'
+        nested_shard.mkdir()
+        (base/'message/message_1.db').rename(nested_shard/'message_1.db')
+        fixture(base/'older', count=7)
+        self.assertEqual(validate_root(base), str(base.resolve()))
+        with closing(Archive(chosen)) as opened:
+            self.assertEqual(opened.message_count(SESSION, {}), 4)
+            self.assertEqual(len(list(opened.messages(SESSION))), 4)
+
+    def test_old_wrapper_requires_one_unambiguous_backup(self):
+        base = self.root/'wrapper'
+        chosen = fixture(base/'one', count=6)
+        self.assertEqual(validate_root(base), str(base.resolve()))
+        with closing(Archive(dict(chosen, root=str(base)))) as opened:
+            self.assertEqual(opened.message_count(SESSION, {}), 6)
+        fixture(base/'two', count=9)
+        with self.assertRaisesRegex(ValueError, '多份备份'):
+            validate_root(base)
 
     def test_cursor_no_skips_or_duplicates_across_shards_and_ties(self):
         self.assertEqual(len(self.archive.sessions()),1)
@@ -206,6 +226,38 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(record['server_id'], identifier)
                 self.assertEqual(record['forward']['messages'][0]['extra']['url'], url)
 
+    def test_archive_switch_requires_saved_choice_and_current_request(self):
+        service = Service(Path(__file__).parents[1]/'ui', self.root/'switch-state')
+        self.addCleanup(service.shutdown)
+        service.demo()
+        with patch.object(service, 'save', side_effect=PermissionError), self.assertRaises(PermissionError):
+            service.import_archive(self.lib['root'])
+        self.assertTrue(service.library['demo'])
+        self.assertIsNone(service.config['library'])
+        service.import_archive(self.lib['root'])
+        with patch.object(service, 'save', side_effect=OSError), self.assertRaises(OSError):
+            service.logout()
+        self.assertEqual(service.library['root'], self.lib['root'])
+        self.assertIs(service.library, service.config['library'])
+        with patch.object(service, 'hydrate_profile', side_effect=lambda *_: service.logout()):
+            with self.assertRaisesRegex(ValueError, '已切换'):
+                service.import_archive(self.lib['root'])
+        self.assertIsNone(service.library)
+        self.assertIsNone(json.loads(service.config_path.read_text('utf-8'))['library'])
+
+    def test_incomplete_history_still_loads(self):
+        root = self.root/'legacy-state'
+        root.mkdir()
+        task = dict(id='old', kind='export', status='completed', title='保留的任务',
+                    files=[{}], session_progress=[None], finished_at=None)
+        (root/'config.json').write_text(json.dumps(dict(tasks=[task], library=dict(
+            root=self.lib['root'], assets_revision=None, media_revision=123, account_dir={'old':True}))), 'utf-8')
+        service = Service(Path(__file__).parents[1]/'ui', root)
+        self.addCleanup(service.shutdown)
+        self.assertEqual(service.state()['tasks'][0]['title'], '保留的任务')
+        self.assertEqual(service.task_session_progress({'id':'old'})['rows'], [])
+        self.assertTrue(service.state()['library']['data_revision'])
+
     def test_service_job_persistence_and_private_state(self):
         service=Service(Path(__file__).parent.parent/'ui',root=self.root/'state')
         service.config['export_dir']=str(self.root/'exports')
@@ -255,7 +307,8 @@ class CoreTests(unittest.TestCase):
 
     def test_date_time_filter_keeps_minutes(self):
         first=options_from({'start':'2026-10-30T10:30','end':'2026-10-30T10:31'})
-        self.assertEqual(first['end']-first['start'],119)
+        self.assertGreaterEqual(first['end']-first['start'], 119.999999)
+        self.assertLess(first['end']-first['start'], 120)
 
     def test_recent_export_clamps_dates_to_the_target_month(self):
         class EndOfMay(datetime):

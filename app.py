@@ -3,6 +3,17 @@ import argparse
 import json
 import os
 import sys
+
+if __name__ == '__main__' and getattr(sys, 'frozen', False):
+    from multiprocessing import freeze_support
+    freeze_support()
+
+# Use the shipping WebView2 entry point before importing Qt. Keep its parallel
+# startup and command-line handling identical for both Windows launch commands.
+if __name__ == '__main__' and sys.platform == 'win32' and '--qt' not in sys.argv:
+    import runpy
+    runpy.run_module('edge_app', run_name='__main__', alter_sys=True)
+
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -12,7 +23,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog, QMessageBo
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor, QWebEnginePage, QWebEngineSettings, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from core.service import Service
+from core.service import Service, check_request_size
 from core.version import SOURCE_URLS
 from core.window_chrome import configure_frame, native_message
 from core.window_state import DEFAULT_SIZE, MIN_SIZE
@@ -65,8 +76,7 @@ class Bridge(QObject):
             data=json.loads(raw); request_id=str(data['id'])[:80]
             action=data['action']; payload=data.get('payload') or {}
             if not isinstance(payload,dict): raise ValueError('请求无效')
-            bounded = {k: v for k, v in payload.items() if k != 'sessions'} if action == 'export' else payload
-            if len(json.dumps(bounded)) > 100000: raise ValueError('请求过大')
+            check_request_size(action, payload)
             if action.startswith('window_'):
                 if action=='window_drag':self.window.windowHandle().startSystemMove()
                 elif action=='window_resize':
@@ -82,15 +92,27 @@ class Bridge(QObject):
                 elif action=='window_close':self.window.close()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 self.send(request_id,{'maximized':self.window.isMaximized()});return
-            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics'):
-                title={'choose_archive':'选择已解密备份','choose_output':'选择导出位置','choose_storage':'选择微信账号数据目录','choose_cache':'选择缓存位置','choose_diagnostics':'选择诊断文件保存位置'}[action]
+            if action == 'plugin_import':
+                if payload.get('kind') == 'folder':
+                    source = QFileDialog.getExistingDirectory(self.window, '选择解压后的插件文件夹')
+                else:
+                    source, _ = QFileDialog.getOpenFileName(self.window, '导入插件压缩包', '', 'Moect 插件 (*.zip)')
+                if not source:
+                    self.send(request_id, {'cancelled': True})
+                    return
+            if action == 'choose_photo':
+                photo, _ = QFileDialog.getOpenFileName(self.window, '为这条消息选择图片', '', '图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp)')
+                if not photo:
+                    self.send(request_id, {'cancelled': True}); return
+            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics','choose_photos'):
+                title={'choose_archive':'选择已解密备份','choose_output':'选择导出位置','choose_storage':'选择微信账号数据目录','choose_cache':'选择缓存位置','choose_diagnostics':'选择诊断文件保存位置','choose_photos':'选择直接存放另存原图的文件夹'}[action]
                 folder=QFileDialog.getExistingDirectory(self.window,title)
                 if not folder:
                     self.send(request_id, {'cancelled':True}); return
                 if action=='choose_output':
                     self.send(request_id,self.service.set_export_directory(folder)); return
-                selected={'choose_archive':'import_path','choose_storage':'storage_path','choose_cache':'cache_path','choose_diagnostics':'diagnostics_path'}
-                action, payload=selected[action],{'path':folder,'id':payload.get('id')}
+                selected={'choose_archive':'import_path','choose_storage':'storage_path','choose_cache':'cache_path','choose_diagnostics':'diagnostics_path','choose_photos':'choose_photos'}
+                action, payload=selected[action],{'path':folder,'id':payload.get('id'),'scope':payload.get('scope')}
             if action in ('open_export','open_task_folder','open_output'):
                 if action=='open_task_folder' and os.name=='nt':
                     reveal_file(self.service.task_file(payload.get('id')))
@@ -114,7 +136,10 @@ class Bridge(QObject):
                 result=self.service.online.prepare_apply();self.send(request_id,result);self.window.close();return
             def work(rid=request_id, a=action, p=payload):
                 try:
-                    if a=='import_path': result=self.service.import_archive(p['path'])
+                    if a=='plugin_import': result=self.service.plugins.import_path(source)
+                    elif a=='import_path': result=self.service.import_archive(p['path'], interactive=True)
+                    elif a=='choose_photos': result=self.service.match_photos(folder,p['scope'])
+                    elif a=='choose_photo': result=self.service.set_photo(p,photo)
                     elif a=='storage_path': result=self.service.add_storage(p['path'])
                     elif a=='cache_path': result=self.service.storage_job('storage_migrate',p['path'])
                     elif a=='diagnostics_path':
@@ -183,13 +208,18 @@ class Window(QMainWindow):
 
 def main():
     parser=argparse.ArgumentParser()
+    parser.add_argument('--qt', action='store_true', help='使用旧版 Qt 窗口进行兼容性测试')
     parser.add_argument('--demo',action='store_true')
     parser.add_argument('--data-dir')
     parser.add_argument('--smoke',help='Synthetic UI test output directory')
     args=parser.parse_args()
     app=QApplication(sys.argv[:1])
     app.setApplicationName('Moect'); app.setOrganizationName('Moect')
-    service=Service(BASE/'ui',root=args.data_dir)
+    try:
+        service=Service(BASE/'ui', root=args.data_dir, desktop=True)
+    except OSError as exc:
+        QMessageBox.critical(None, 'Moect 启动失败', str(exc))
+        return 1
     if args.demo: service.demo()
     window=Window(service); window.show()
     if args.smoke:

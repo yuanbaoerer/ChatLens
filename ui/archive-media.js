@@ -4,7 +4,11 @@ const MoectMedia = {
     if (typeof path !== "string" || /^[a-z][a-z0-9+.-]*:|[\\\x00-\x1f]/i.test(path)) return "";
     const parts = path.split("/");
     if (parts.some(part => !part || part === "." || part === "..")) return "";
-    return parts.map(encodeURIComponent).join("/");
+    try {
+      return parts.map(encodeURIComponent).join("/");
+    } catch {
+      return ""; // A malformed filename must not interrupt the rest of the archive.
+    }
   },
   mount(root) {
     const dialog = document.createElement("dialog");
@@ -125,11 +129,18 @@ const MoectMedia = {
       status.textContent = "图片无法载入，请确认归档资源完整。";
     });
     new ResizeObserver(fit).observe(frame);
+    const photos = "a > img.attachment, a.photo-link > img, .sticker a > img, a > img.comment-media";
+    root.addEventListener("error", ({ target }) => {
+      // Chat attachments already have a specific error message and file link.
+      if (target.matches?.(photos) && !target.onerror) target.replaceWith("图片无法加载");
+    }, true);
     root.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       const anchor = event.target.closest?.("a");
       if (!anchor || !root.contains(anchor)) return;
-      const images = [...root.querySelectorAll("a > img.attachment, a.photo-link > img, .sticker a > img, a > img.comment-media")];
+      const images = [...root.querySelectorAll(photos)].filter(item =>
+        (!item.complete || item.naturalWidth) && !item.closest("details:not([open]), [hidden]")
+      );
       const selected = images.findIndex(item => item.parentElement === anchor);
       if (selected < 0) return;
       event.preventDefault();

@@ -3,6 +3,19 @@ import json
 import time
 
 
+# A computed animation name alone does not prove the shadow dialog resolved its keyframes.
+PICKER_MOTION = """(() => {
+    const picker = document.querySelector('.moect-chat-preview moect-date-range')?.shadowRoot;
+    if (!picker) return false;
+    picker.querySelector('.trigger').click();
+    const dialog = picker.querySelector('dialog');
+    const count = dialog.getAnimations().filter(a => a.animationName === 'dropdown-in').length;
+    const ok = dialog.open && count === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1);
+    dialog.close();
+    return ok;
+})()"""
+
+
 def run(window,api,directory):
     directory.mkdir(parents=True,exist_ok=True)
     svc=api._service;svc.config['export_dir']=str(directory/'exports')
@@ -45,9 +58,10 @@ def run(window,api,directory):
         capture('02-sessions')
         check('preview',"(window.__wce.showPreview('demo_design@chatroom'),true)")
         check('preview-loaded',"document.body.textContent.includes('周末的天气看起来不错')")
+        check('date-picker-motion',PICKER_MOTION)
         check('close-preview',"(window.__wce.closePreview(),true)")
         check('show-export',"(window.__wce.chooseItems(['demo_design@chatroom','demo_lin']),true)")
-        check('export-dialog',"document.querySelector('[role=dialog]')?.textContent.includes('配置就绪')")
+        check('export-dialog',"document.querySelector('.moect-workspace-dialog[data-state=open]:not(.moect-chat-preview)')?.textContent.includes('配置就绪')")
         check('export-options-ready',"[...document.querySelectorAll('button')].some(b=>b.textContent==='开始批量导出'&&!b.disabled)")
         check('start-export',"([...document.querySelectorAll('button')].find(b=>b.textContent==='开始批量导出').click(),true)")
         check('batch-completed',"window.__wce.state.tasks.some(t=>t.kind==='export'&&t.status==='completed'&&t.session_exported===2)")

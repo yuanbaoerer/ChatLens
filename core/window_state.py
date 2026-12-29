@@ -94,7 +94,7 @@ class WindowPlacement:
             except OSError:pass # Never let a storage error escape a native event callback.
         def changed(*_):
             if self.ready and form.WindowState!=FormWindowState.Minimized:self.timer.Stop();self.timer.Start()
-        def shown(*_):self.ready=True;changed()
+        def shown(*_):self.ready=True
         def closing(_sender,event):
             if not event.Cancel:save()
         def closed(*_):self.timer.Stop();self.timer.Dispose()

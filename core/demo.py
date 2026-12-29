@@ -26,7 +26,7 @@ class DemoArchive:
                      last_time=base-i*2700, sort_time=base-i*2700, has_messages=True,
                      unread=0, initial=a) for i, (u, n, t, s, a) in enumerate(SESSIONS)]
 
-    def messages(self, session, options=None, descending=False, before=None, cancel=None, on_scan=None):
+    def messages(self, session, options=None, descending=False, before=None, cancel=None, on_scan=None, *, for_export=False, for_stats=False):
         options = options or {}
         base = int(datetime(2026, 10, 30, 10, 10, tzinfo=WECHAT_TIME_ZONE).timestamp())
         text = [
@@ -60,6 +60,7 @@ class DemoArchive:
             if cancel: cancel()
             if on_scan is not None: on_scan(scanned)
             yield msg
+        if on_scan is not None: on_scan(len(rows))
 
     def message_count(self, session, options, cancel=lambda: None):
         return sum(1 for _ in self.messages(session, options, cancel=cancel))

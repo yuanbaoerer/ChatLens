@@ -1,0 +1,45 @@
+/* The two sheets sit behind the live panel. Only the native logo and track sit above it. */
+#startup:not([hidden]) { display: contents }
+#startup > * {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: 384px;
+  height: 304px;
+  z-index: 1;
+  user-select: none;
+  pointer-events: none;
+}
+#startup > img {
+  transform: translate(var(--x, 0px), var(--y, 0px));
+  will-change: transform;
+}
+#startup .startup-center { z-index: 3 }
+#startup .startup-brand {
+  z-index: 3;
+  top: -64px;
+  width: 80px;
+  height: 80px;
+}
+#startup .startup-track {
+  z-index: 3;
+  top: 303px;
+  width: 224px;
+  height: 5px;
+  background: var(--primary);
+  border-radius: 5px;
+}
+
+/* Keep the document at its final size while the real workspace unfolds. */
+body.opening { overflow: clip }
+body.opening [data-home-panel] {
+  position: relative;
+  z-index: 2;
+  clip-path: inset(0 round 12px);
+  will-change: clip-path;
+}
+body.opening [data-home-nav],
+body.opening [data-home-panel] > *,
+body.opening [data-home-avatar] {
+  will-change: transform, opacity;
+}

@@ -44,7 +44,7 @@
 .online-update-shortcut { grid-column: 1; }
 .online-notice-shortcut { grid-column: 2; }
 .sidebar-theme-shortcut { grid-column: 3; }
-.sidebar-actions button {
+:is(.sidebar-actions button,.online-update-shortcut) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -59,18 +59,22 @@
   border-radius: 50%;
   color: var(--muted-foreground);
   background: transparent;
+  /* Fade a fixed shadow instead of re-blurring it behind the opening dialog. */
+  box-shadow: 0 0 16px -5px transparent;
   transition: background .2s, color .2s, border-color .2s, box-shadow .2s;
   position: relative;
   gap: 6px;
   font-size: 12px;
 }
-.sidebar-actions button > svg { flex-shrink: 0; }
-.sidebar-actions button:is(:hover,:focus-visible):not(:disabled) {
+:is(.sidebar-actions button,.online-update-shortcut) > svg { flex-shrink: 0; }
+:is(.sidebar-actions button,.online-update-shortcut):is(:hover,:focus-visible):not(:disabled) {
   background: var(--accent);
   color: var(--primary);
   box-shadow: 0 0 16px -5px color-mix(in srgb,var(--primary) 60%,transparent);
 }
 .online-update-shortcut.available { color: var(--primary); }
+#nav-plugins .online-update-dot { top: 0; right: -9px; }
+.plugin-card .online-update-dot { box-shadow: 0 0 0 2px var(--card); }
 .online-update-dot, .online-notice-shortcut i {
   position: absolute;
   width: 6px;

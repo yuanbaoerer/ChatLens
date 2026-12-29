@@ -19,13 +19,14 @@ from urllib.parse import urlsplit
 from .account_assets import open_asset_db, tables, integer, text
 from .account_exporting import collection_media, metadata
 from .exporting import clean, markdown_attachment, markdown_escape, markdown_text, safe_name
-from .resources import ResourceStore
+from .resources import ResourceStore, voice_transcript_text
 from .themes import archive_theme, archive_viewer_template
 from .paths import is_link
 from .inline_faces import ArchiveFaces
 from .streaming import json_line, write_archive_data
 from .game_emojis import game_image
 from wx4.game_emojis import from_hash
+from wx4.message_schema import voice_rows
 from wx4.media import SIG_V1, SIG_V2, decode_dat, image_prefix
 from wx4.reader import ZSTD_MAGIC, decompress_zstd
 
@@ -114,6 +115,12 @@ def parse_favorite(row, name_of=lambda uid:uid):
                         ('fullmd5','thumbfullmd5')},
                       '_format':fmt,
                       '_server':value(node,'fromnewmsgid') or (default_server if depth==0 else '')}
+            if kind=='voice':
+                # Lookup stays inside this recording. A surrounding record can have many voices.
+                native = voice_transcript_text(node.find('voicetrans')) or voice_transcript_text(node.find('voicemsg/voicetrans'))
+                if not native and typ==3 and not depth and len(nodes)==1:
+                    native = voice_transcript_text(root.find('voicetrans'))
+                if native:result['_voice_text']=native
             nested = node.find('recorditem')
             if nested is not None and depth<6:
                 result['kind']='record'
@@ -295,9 +302,27 @@ class FavoriteResources:
             partial.unlink(missing_ok=True)
         return None
 
+    def needs_file(self, block):
+        return block['kind']!='voice' or ('audio' not in self.store.skipped and
+               not (self.store.voice_mode=='text' and block.get('_voice_text')))
+
+    @staticmethod
+    def add_transcript(block, text, source):
+        if text != block['text']:
+            block['text']=(block['text']+'\n'+text).strip()
+        block['voice_transcript_source']=source
+
     def resolve(self, block):
         store=self.store;kind=block['kind'];hints=block['_media']
         if kind not in ATTACHMENTS:return
+        if kind=='voice':
+            if 'audio' in store.skipped:
+                store.stats['skipped']+=1
+                block['notice']='已按导出设置跳过语音。'
+                return
+            if store.voice_mode and block.get('_voice_text'):
+                self.add_transcript(block,block['_voice_text'],'wechat')
+                if store.voice_mode=='text':return
         if kind=='image' and (game:=from_hash(hints['fullmd5'])):
             image=game_image(game)
             if image:
@@ -305,6 +330,7 @@ class FavoriteResources:
                 return
         candidates=[]
         for field,role in (('fullmd5','main'),('thumbfullmd5','thumbnail')):
+            if kind=='voice' and store.voice_mode=='text' and role=='thumbnail':continue
             digest=hints[field].lower()
             if not MD5.fullmatch(digest):continue
             self.index()
@@ -320,6 +346,16 @@ class FavoriteResources:
         voice_seen=set()
         for path,role,digest in candidates:
             store.cancel();resource=None
+            if kind=='voice' and role=='main':
+                try:
+                    if path.stat().st_size>16*1024*1024:continue
+                    blob=path.read_bytes()
+                except OSError:continue
+                content_hash=hashlib.sha256(blob).hexdigest()
+                if content_hash in voice_seen:continue
+                voice_seen.add(content_hash)
+                if self.export_voice(block,blob,digest):return
+                continue
             try:
                 if kind=='image' or role=='thumbnail':
                     if path.stat().st_size>128*1024*1024:continue
@@ -328,13 +364,6 @@ class FavoriteResources:
                     if image:
                         from .avatars import image_type
                         resource=store._copy(digest,'image',image,'.'+image_type(image)[0],role=role)
-                elif kind=='voice':
-                    if path.stat().st_size>16*1024*1024:continue
-                    blob=path.read_bytes()
-                    content_hash=hashlib.sha256(blob).hexdigest()
-                    if content_hash in voice_seen:continue
-                    voice_seen.add(content_hash)
-                    resource=self.export_voice(blob,digest)
                 elif kind=='video':
                     converted=store.codec.video(path,Path(store.tmp.name)/'favorite-video.mp4')
                     if converted:resource=store._copy(converted,'video',extension='.mp4',identity_source=digest)
@@ -356,11 +385,12 @@ class FavoriteResources:
                 for blob,digest in voices:
                     if original is None and original_voice is None:
                         original_voice=blob,digest
-                    try:resource=self.export_voice(blob,digest)
-                    except (OSError,ValueError):continue
-                    if resource:
-                        block['resources'].append(resource)
-                        return
+                    if self.export_voice(block,blob,digest):return
+            if store.voice_mode=='text' and (original or original_voice):
+                store.stats['unsupported']+=1
+                block['_failure']='unsupported'
+                block['notice']='语音数据无法解码，未能转写。'
+                return
         if original:
             path,digest=original
             fmt=re.sub(r'[^a-zA-Z0-9]','',block.get('_format',''))[:12] or 'bin'
@@ -375,13 +405,17 @@ class FavoriteResources:
             return
         block['notice']='原始附件已保留，但未能转换为浏览器可播放的格式。'
 
-    def export_voice(self, blob, identity):
+    def export_voice(self, block, blob, identity):
         store=self.store
         converted=store.codec.audio(blob,Path(store.tmp.name)/'favorite-voice.wav')
-        if converted is None:return None
-        resource=store._copy(converted,'audio',extension='.wav',identity_source=identity)
-        resource['name']=identity+'.wav'
-        return resource
+        if converted is None:return False
+        if store.voice_mode and not block.get('_voice_text'):
+            self.add_transcript(block,*store.transcribe_voice(blob,converted))
+        if store.voice_mode!='text':
+            resource=store._copy(converted,'audio',extension='.wav',identity_source=identity)
+            resource['name']=identity+'.wav'
+            block['resources'].append(resource)
+        return True
 
     def voice_candidates(self, block, seen):
         server=block.get('_server','')
@@ -403,8 +437,7 @@ class FavoriteResources:
             except (OSError,ValueError):continue
             if con is None:continue
             try:
-                if 'VoiceInfo' not in tables(con):continue
-                for blob, in con.execute('SELECT voice_data FROM VoiceInfo WHERE svr_id=? AND length(voice_data) BETWEEN 1 AND 16777216 ORDER BY create_time DESC LIMIT 8',(server,)):
+                for blob, in con.execute(f'SELECT voice_data FROM {voice_rows(con)} WHERE svr_id=? AND length(voice_data) BETWEEN 1 AND 16777216 ORDER BY create_time DESC LIMIT 8',(server,)):
                     self.store.cancel()
                     if not isinstance(blob,bytes):continue
                     digest=hashlib.sha256(blob).hexdigest()
@@ -413,7 +446,7 @@ class FavoriteResources:
                     yield blob,digest
                     checked+=1
                     if checked>=8:return
-            except sqlite3.Error:continue
+            except (sqlite3.Error,ValueError):continue
             finally:con.close()
 
 
@@ -437,20 +470,21 @@ def markdown(item):
     return '\n'.join(lines)
 
 
-def export_favorites(archive,library,payload,folder,assets,progress,cancel,status):
+def export_favorites(archive,library,payload,folder,assets,progress,cancel,status,*,transcribe=None):
     from .favorite_articles import fetch_article
     articles=payload.get('articles',True)
     if not isinstance(articles,bool):raise ValueError('文章下载选项无效')
     catalog=FavoriteCatalog(library,archive.data.name_of)
     searching=bool(text(payload.get('query')).strip())
     status('正在筛选待导出的收藏…')
-    total=0 if searching else catalog.count(payload,cancel)
+    total=payload.get('selectedCount',0) if searching else catalog.count(payload,cancel)
+    if type(total) is not int or total < 0:raise ValueError('收藏选择无效')
     if not total and not searching:
         raise ValueError('所选范围没有可导出的收藏，请刷新后重新选择。')
     profile=archive.profile()
     data=metadata(profile['name']+' · 收藏','favorites',profile)
     data.update(items=[],theme=archive_theme(payload.get('_theme')),notice=NOTICE)
-    store=ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})
+    store=ResourceStore(archive.data,'',folder,cancel,status,dict(payload,include_avatars=False),transcribe=transcribe)
     resolver=FavoriteResources(store,library)
     faces=ArchiveFaces(assets,cancel)
     md=folder/'Markdown'
@@ -472,7 +506,7 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
         # Hash the account's opaque cache once. Every worker reads the same finished index.
         if not resolver.indexed and any(
             MD5.fullmatch(digest) for item in items for block in attachments(item['blocks'])
-            for digest in block['_media'].values()
+            if resolver.needs_file(block) for digest in block['_media'].values()
         ):
             status('正在查找本机收藏附件…')
             resolver.index()
@@ -481,7 +515,7 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
     index = Path(store.tmp.name)/'index.db'
     with closing(store), closing(catalog.items(payload,cancel)) as source, closing(collection_media(
         source,store,with_media(resolver),lambda worker: with_media(FavoriteResources(worker,library,index_from=index)),
-        prepare,lambda item: any(attachments(item['blocks'])),status,
+        prepare,lambda item: any(resolver.needs_file(b) for b in attachments(item['blocks'])),status,
     )) as entries:
         md.mkdir()
         article_at=0
@@ -515,12 +549,23 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
             filename=item['id']+'_'+safe_name(item['title'])[:65]+'.md'
             (md/filename).write_text(markdown(cleaned),encoding='utf-8')
             cleaned['markdown']='Markdown/'+filename;data['items'].append(cleaned)
-            store.report.write(json_line({'id':item['id'],'article':item.get('article_notice',''),
-                'missing':sum(bool(b.get('notice')) for b in item['blocks'])}))
+            report=dict(id=item['id'],create_time=item['create_time'],article=item.get('article_notice',''),
+                        missing=0,unsupported=0,thumbnail_only=0)
+            for block in attachments(item['blocks']):
+                resources=block['resources']
+                roles={r.get('role','main') for r in resources if r.get('status')=='available'}
+                if 'main' in roles or not resolver.needs_file(block):continue
+                if store.voice_mode=='text' and block.get('voice_transcript_source'):continue
+                reason='unsupported' if block.get('_failure') or any(r.get('status')=='unsupported' for r in resources) else 'missing'
+                report[reason]+=1
+                if 'thumbnail' in roles:report['thumbnail_only']+=1
+            store.report.write(json_line(report))
             progress(count,total)
         data['resource_summary']=dict(store.stats)
     cancel()
     if not count:raise ValueError('所选范围没有可导出的收藏，请刷新后重新选择。')
+    if payload.get('selectedCount', count) != count:
+        raise ValueError('收藏列表已变化，请刷新后重新选择。')
     progress(count,count)
     status('正在写入收藏归档…')
     faces.write(folder)

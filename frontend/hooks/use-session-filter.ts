@@ -251,12 +251,8 @@ export function useSessionFilter(
   const resetFilters = useCallback(() => {
     setSearch("")
     setType('all')
-    setSortField('lastActivity')
-    setSortOrder('desc')
-    onSortPreferenceChange?.({field:'lastActivity',order:'desc'})
     setPage(1)
-    setPageSize(defaultPageSize)
-  }, [defaultPageSize,onSortPreferenceChange])
+  }, [])
 
   return {
     // State

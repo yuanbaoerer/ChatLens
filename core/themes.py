@@ -17,8 +17,8 @@ def mix(a,b,weight):
     return '#'+''.join(f'{round(x*(1-weight)+y*weight):02x}' for x,y in zip(left,right))
 
 
-def palette(mode,accent):
-    item=next((row for row in ACCENTS if row[0]==accent),ACCENTS[0])
+def palette(mode,accent,extra=()):
+    item=next((row for row in ACCENTS+extra if row[0]==accent),ACCENTS[0])
     if item[0]=='violet':
         # Preserve the accepted default appearance exactly.
         colors=(['#f7f5fb','#1d1b20','#fffbff','#fffbff','#7056c4','#ffffff','#eee8f7','#4b3a76','#f0ecf5','#625b71','#eae2f8','#4b3aa2','#e6deef','#8b76f5','#f1ecf8'] if mode!='dark' else
@@ -37,19 +37,26 @@ def palette(mode,accent):
     return result
 
 
-def accent_choices():return [{'id':i,'name':name,'color':light} for i,name,light,dark in ACCENTS]
+def accent_choices(extra=()):return [{'id':i,'name':name,'color':light} for i,name,light,dark in ACCENTS+extra]
 
 
 def archive_theme(value=None):
     value=value if isinstance(value,dict) else {}
-    return {'mode':'dark' if value.get('mode')=='dark' else 'light',
-            'accent':value.get('accent') if isinstance(value.get('accent'),str) and value['accent'] in ACCENT_IDS else 'violet'}
+    mode = 'dark' if value.get('mode') == 'dark' else 'light'
+    accent, colors = value.get('accent'), value.get('colors')
+    if isinstance(accent, str) and accent.startswith('plugin:') and isinstance(colors, list) and len(colors) == 2:
+        import re
+        if all(isinstance(color, str) and re.fullmatch('#[a-fA-F0-9]{6}', color) for color in colors):
+            return dict(mode=mode, accent=accent, colors=colors)
+    return dict(mode=mode, accent=accent if isinstance(accent, str) and accent in ACCENT_IDS else 'violet')
 
 
 def theme_archive(template,theme=None):
     """Color CSS only; message text, SVG payloads and transfer status keep intact."""
     import re
-    theme=archive_theme(theme);colors=palette(theme['mode'],theme['accent'])
+    theme=archive_theme(theme)
+    extra = ((theme['accent'], '', *theme['colors']),) if 'colors' in theme else ()
+    colors=palette(theme['mode'],theme['accent'],extra)
     groups={
         'background':('f7f5fb',),
         'foreground':('292137','292b31'),

@@ -116,6 +116,29 @@ class CloudflareR2:
             except OSError:
                 raise ValueError('无法连接 R2，请检查网络后重试。') from None
 
+    def get(self, key, limit):
+        """Read one bounded object directly from R2, bypassing public CDN caches."""
+        if not key or any(p in ('', '.', '..') for p in key.split('/')) or '\\' in key:
+            raise ValueError('发布资源路径无效。')
+        for attempt in range(2):
+            request = urllib.request.Request(self._path('/objects/' + urllib.parse.quote(key, safe='/')),
+                headers={'Authorization':'Bearer '+self.token(force=bool(attempt)), 'User-Agent':'MoectPublisher/1.0.0',
+                         'Cache-Control':'no-cache', 'Accept-Encoding':'identity'})
+            try:
+                with self.opener.open(request, timeout=15) as response:
+                    raw = response.read(limit + 1)
+                    if response.status != 200 or len(raw) > limit:
+                        raise ValueError('发布资源不完整或超出大小限制。')
+                    return raw
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    return None
+                if error.code == 401 and not attempt:
+                    continue
+                raise self._error(error) from None
+            except OSError:
+                raise ValueError('暂时无法读取 R2，请检查网络并重试。') from None
+
     def put(self, path, key, index=False, progress=None, expected=None):
         path = Path(path)
         if not key or any(p in ('', '.', '..') for p in key.split('/')) or '\\' in key:

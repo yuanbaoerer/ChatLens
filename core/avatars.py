@@ -8,7 +8,7 @@ from contextlib import closing
 from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlparse,quote
-from wx4.reader import sqlite_text
+from wx4.reader import backup_uri, sqlite_text
 from .paths import atomic_write_bytes
 
 
@@ -53,7 +53,7 @@ def local_avatar(con, tables, username):
 def snapshot_avatar(sources, username):
     for path, tables in sources:
         try:
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as con:
+            with closing(sqlite3.connect(backup_uri(path), uri=True)) as con:
                 con.text_factory = sqlite_text
                 blob = local_avatar(con, tables, username)
                 if blob:

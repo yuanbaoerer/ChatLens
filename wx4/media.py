@@ -273,12 +273,65 @@ def _account_image_key_candidates(handle, regions, wxid, deadline, cancel, diagn
             yield from pointer_candidates(base, buffer, deadline)
 
 
+def _kvcomm_image_key_candidates(wxid, cancel):
+    """Derive candidates from local kvcomm statistic filenames; acceptance requires DAT validation."""
+    appdata = os.environ.get('APPDATA', '')
+    if not appdata or not 1 <= len(wxid.encode('utf-8')) <= 128:
+        return
+    xwechat = os.path.join(appdata, 'Tencent', 'xwechat')
+    if not os.path.isdir(xwechat):
+        return
+    directories = []
+    try:
+        with os.scandir(xwechat) as listing:
+            for entry in listing:
+                cancel()
+                if not re.fullmatch(r'net(?:_[0-9]+)?', entry.name):
+                    continue
+                try:
+                    if entry.is_dir():
+                        directories.append(os.path.join(entry.path, 'kvcomm'))
+                except OSError:
+                    continue
+    except OSError:
+        return
+    entries = []
+    for kvcomm in directories:
+        if not os.path.isdir(kvcomm):
+            continue
+        try:
+            with os.scandir(kvcomm) as listing:
+                for entry in listing:
+                    cancel()
+                    match = re.match(r'^key_([0-9]+)_.*\.statistic$', entry.name)
+                    if not match:
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    entries.append((mtime, match.group(1)))
+        except OSError:
+            continue
+    seen = set()
+    for _mtime, code in sorted(entries, reverse=True):
+        cancel()
+        if code in seen:
+            continue
+        seen.add(code)
+        yield hashlib.md5((code + wxid).encode('utf-8')).hexdigest()[:16].encode('ascii')
+        if len(seen) >= 256:
+            return
+
+
 def find_dat_aes_key(sample_path: str,pids=None,progress=None,cancel=None,timeout=30,sample_paths=(),diagnostics=None,wxid=''):
     """Find account image keys using validated prefixes, without alignment assumptions.
 
     Includes 16/32/64-character strings, hex-encoded raw AES keys and binary
     protobuf key fields. Candidates must decrypt an actual image or WXGF header.
-    An optional wxid enables a bounded account-config derivation pass first.
+    An optional wxid enables bounded kvcomm and account-config derivation passes first.
     No credentials, process bytes or recovered keys are logged.
     """
     from . import key as memory
@@ -304,11 +357,8 @@ def find_dat_aes_key(sample_path: str,pids=None,progress=None,cancel=None,timeou
     if not templates:
         return None
     blocks = b''.join(probe[15:31] for probe in templates)
-    if pids is None:pids=[p['pid'] for p in memory.find_weixin_processes()]
-    if diagnostics is not None:diagnostics.update(processes_found=len(pids),processes_readable=0)
     deadline=time.monotonic()+timeout
-    checked=0;seen=set()
-    memory.enable_debug_privilege()
+    seen=set()
 
     def verified(candidate):
         plaintext = AES.new(candidate, AES.MODE_ECB).decrypt(blocks)
@@ -316,9 +366,33 @@ def find_dat_aes_key(sample_path: str,pids=None,progress=None,cancel=None,timeou
                    and decrypt_dat_prefix(probe, candidate) is not None
                    for index, probe in enumerate(templates))
 
+    if wxid and time.monotonic() < deadline:
+        fallback = None
+        for cand in _kvcomm_image_key_candidates(wxid, cancel):
+            if cand in seen:
+                continue
+            seen.add(cand)
+            if decrypt_dat_prefix(templates[0], cand) is not None:
+                if diagnostics is not None:
+                    diagnostics['key_source'] = 'kvcomm'
+                return cand
+            if fallback is None and len(templates) > 1 and verified(cand):
+                fallback = cand
+        if fallback is not None:
+            if diagnostics is not None:
+                diagnostics['key_source'] = 'kvcomm'
+            return fallback
+
+    if pids is None:pids=[p['pid'] for p in memory.find_weixin_processes()]
+    if diagnostics is not None:diagnostics.update(processes_found=len(pids),processes_readable=0)
+    checked=0
+    memory.enable_debug_privilege()
+
     for pid_index,pid in enumerate(pids):
         remaining=deadline-time.monotonic()
-        if remaining<=0:return None
+        if remaining<=0:
+            if diagnostics is not None:diagnostics['timed_out']=True
+            return None
         share=.7 if pid_index==0 and len(pids)>1 else 1/(len(pids)-pid_index)
         pid_deadline=min(deadline,time.monotonic()+max(2,remaining*share))
         h=memory.kernel32.OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,False,pid)
@@ -352,7 +426,9 @@ def find_dat_aes_key(sample_path: str,pids=None,progress=None,cancel=None,timeou
                     checked+=1
                     if checked%256==0:
                         cancel()
-                        if time.monotonic()>=pid_deadline:break
+                        if time.monotonic()>=pid_deadline:
+                            if diagnostics is not None:diagnostics['timed_out']=True
+                            break
                     if cand in seen:continue
                     if len(seen)<250000:seen.add(cand)
                     if verified(cand):

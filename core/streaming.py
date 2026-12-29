@@ -7,6 +7,7 @@ import json
 import os
 import time
 from collections import deque
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import psutil
@@ -20,6 +21,51 @@ def json_line(record):
     if '\x85' in line or '\u2028' in line or '\u2029' in line:
         line = line.translate(JSON_LINE_SEPARATORS)
     return line + '\n'
+
+
+def write_payload(path, data, *, media=False):
+    # Identical attachments may recur. The first complete copy wins.
+    try:
+        stream = path.open('xb' if media else 'wb')
+    except FileExistsError:
+        if media and path.is_file():
+            return
+        raise
+    with stream:
+        stream.write(data)
+        if not media:
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+@contextmanager
+def export_writes(parallel):
+    """Overlap file I/O with parsing. No database, codec or mutable message crosses threads."""
+    if not parallel:
+        yield write_payload
+        return
+    pending = deque()
+    queued = 0
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='export-write') as pool:
+        def write(path, data, *, media=False):
+            nonlocal queued
+            size = len(data)
+            while pending and (len(pending) >= 8 or queued + size > 8 * 1024**2 or pending[0][0].done()):
+                task, length = pending.popleft()
+                task.result()
+                queued -= length
+            if size > 8 * 1024**2:
+                return write_payload(path, data, media=media)
+            pending.append((pool.submit(write_payload, path, bytes(data), media=media), size))
+            queued += size
+
+        try:
+            yield write
+            for task, _ in pending:
+                task.result()
+        finally:
+            for task, _ in pending:
+                task.cancel()
 
 
 def export_worker_limit():
@@ -106,36 +152,10 @@ def write_archive_data(folder, template, marker, data, cancel):
         html.write(after)
 
 
-class BufferedTextWriter:
-    def __init__(self, path, threshold=DEFAULT_FLUSH_THRESHOLD, encoding='utf-8'):
-        self.file = open(path, 'w', encoding=encoding, newline='')
-        self.parts = []
-        self.size = 0
-        self.threshold = threshold
-
-    def write(self, text):
-        if not text:
-            return
-        self.parts.append(text)
-        self.size += len(text.encode('utf-8'))
-        if self.size >= self.threshold:
-            self.flush()
-
-    def flush(self):
-        if self.parts:
-            self.file.write(''.join(self.parts))
-            self.parts.clear()
-            self.size = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            if not exc_type:
-                self.flush()
-                self.file.flush()
-                os.fsync(self.file.fileno())
-        finally:
-            self.file.close()
-
+@contextmanager
+def buffered_text_writer(path, threshold=DEFAULT_FLUSH_THRESHOLD, encoding='utf-8'):
+    """Let TextIOWrapper encode once and buffer bytes in the underlying stream."""
+    with open(path, 'w', encoding=encoding, newline='', buffering=threshold) as writer:
+        yield writer
+        writer.flush()
+        os.fsync(writer.fileno())

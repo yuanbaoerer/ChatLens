@@ -5,18 +5,30 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' qrc:; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://*.qpic.cn https://*.qpic.cn http://*.qlogo.cn https://*.qlogo.cn https://*.weixin.qq.com; media-src data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
   <title>Moect</title>
-  <script type="module" crossorigin src="./assets/index-CyNRmZvC.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-DxyA4iGR.css">
+  <link rel="preload" href="./assets/HarmonyOS_Sans_SC_Regular-DdsgBYS9.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="./assets/HarmonyOS_Sans_SC_Medium-C0JYcCxp.ttf" as="font" type="font/ttf" crossorigin>
+  <script type="module" crossorigin src="./assets/index-10GMEwEH.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-CQqybPsP.css">
 </head>
 <body>
   <div id="root"></div>
-  <svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;pointer-events:none">
-    <filter id="moect-dialog-background-blur" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
-      <feGaussianBlur in="SourceGraphic" stdDeviation="8" edgeMode="duplicate" result="blurred"/>
-      <feFlood flood-opacity="0" result="mask"/>
-      <feComposite in="blurred" in2="mask" operator="in"/>
-      <feComposite in2="SourceGraphic" operator="over"/>
-    </filter>
-  </svg>
+  <div id="startup" hidden aria-hidden="true">
+    <img alt=""><img alt="">
+    <img class="startup-center" alt="">
+    <img class="startup-brand" alt="" src="./icon.svg">
+    <div class="startup-track"></div>
+  </div>
+  <!-- One alpha step keeps the compositor from discarding these inert layers. -->
+  <div id="dialog-warmup" hidden inert aria-hidden="true" class="pointer-events-none">
+    <span class="moect-centered-overlay frosted-dialog-overlay fixed inset-0 z-[100] opacity-[.004]" style="--dialog-fade-duration:90ms" data-state="open"></span>
+    <span class="moect-centered-dialog moect-dialog-reveal fixed inset-0 z-[101] m-auto h-[440px] w-full max-w-[630px] rounded-xl opacity-[.004]" style="--dialog-enter-duration:120ms" data-state="open">
+      <span class="moect-dialog-frame"><span class="moect-dialog-surface frosted-surface frosted-dialog"></span></span>
+      <span class="flex items-center gap-3 border-b p-6 font-semibold">
+        <span class="size-11 rounded-xl border bg-primary/10"></span>Moect
+      </span>
+      <span class="grid h-64 place-items-center font-medium"><span class="rounded-full bg-primary/10 p-4">软件更新</span></span>
+      <span class="block border-t p-5 text-xs">Moect</span>
+    </span>
+  </div>
 </body>
 </html>

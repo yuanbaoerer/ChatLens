@@ -1,4 +1,5 @@
 declare global {interface Window {QWebChannel:any; qt:any; pywebview:any; __wceNativeRegions?:boolean; __ready?:boolean; __wce?:any}}
+export const sourceLabel = '连接微信'
 let sequence=0
 const pending=new Map<string,{resolve:(value:any)=>void,reject:(e:Error)=>void}>()
 let bridge:any

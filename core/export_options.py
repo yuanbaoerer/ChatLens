@@ -11,11 +11,18 @@ def export_preferences(payload):
     types=payload.get('skip_resource_types',payload.get('skipDownloadResourceTypes',[]))
     if not isinstance(types,(list,tuple)) or any(not isinstance(t,str) or t not in RESOURCE_TYPES for t in types):
         raise ValueError('跳过的资源类型只支持 image、video、audio、file')
-    return {'include_system_messages':boolean('include_system_messages','includeSystemMessages',True),
+    voice=payload.get('voice_transcription',payload.get('voiceTranscription','off'))
+    if voice not in ('off','both','text'):
+        raise ValueError('语音转文字选项无效')
+    preferences={'include_system_messages':boolean('include_system_messages','includeSystemMessages',True),
             'include_avatars':boolean('include_avatars','includeAvatars',True) and not quick,
             'allow_remote_media':boolean('allow_remote_media','allowRemoteMedia',False) and not quick,
             'quick_export':quick,
             'skip_resource_types':[t for t in RESOURCE_TYPES if quick or t in types]}
+    # Off must serialize exactly like archives created before plugins.
+    if voice!='off' and 'audio' not in preferences['skip_resource_types']:
+        preferences['voice_transcription']=voice
+    return preferences
 
 
 def is_system_message(msg):

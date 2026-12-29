@@ -1,19 +1,21 @@
 "use client"
 
 import { useState, useEffect, useRef, useId } from "react"
-import { call } from "@/src/native"
 import {ArchiveOptions,useArchivePreferences} from "@/src/ArchiveOptions"
 import { Dialog, DialogContent, DialogTitle, type DialogTriggerShape } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import type { PreviewFilter } from "./message-preview-modal"
+import { SegmentedControl } from "./segmented-control"
 import { DateRangePicker } from "@/components/ui/date-range-picker"
 import { Users, User, FolderOpen, HelpCircle } from "lucide-react"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { toggleSkipResourceType, type SkipDownloadResourceType } from "@/lib/skip-resource-types"
+import { VoiceExportOptions, voiceExportOptions, type VoiceMode } from "./voice-export-options"
 import { EXPORT_OPTION_TOOLTIPS } from "@/lib/export-option-tooltips"
 import { toast } from "@/components/ui/toast"
 
@@ -22,7 +24,8 @@ const PILL_INPUT =
 const PILL_TEXTAREA =
   "px-3.5 py-2.5 rounded-[18px] border-0 bg-black/[0.04] dark:bg-white/[0.06] text-[13px] outline-none placeholder:text-muted-foreground/70 focus:bg-black/[0.06] dark:focus:bg-white/[0.09] transition-colors"
 const SECTION_TITLE = "text-[14px] font-medium text-foreground mb-5"
-
+const EXPORT_FORMATS = ['HTML', 'JSON', 'TXT', 'CSV', 'JSONL', 'MD', 'XLSX', 'SQLite'] as const
+type ExportFormat = typeof EXPORT_FORMATS[number]
 export interface BatchExportItem {
   type: 'group' | 'friend'
   id: string
@@ -30,19 +33,20 @@ export interface BatchExportItem {
   avatarUrl?: string
 }
 
-export type ExportDateRange = {start: string; end: string}
-
 interface BatchExportDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   items: BatchExportItem[]
-  initialDateRange?: ExportDateRange
+  outputDir: string
+  onChooseOutput: () => Promise<void>
+  initialFilter?: PreviewFilter
   triggerShape?: DialogTriggerShape
+  canTranscribe?: boolean
   onExport: (config: BatchExportConfig) => Promise<void>
 }
 
 export interface BatchExportConfig {
-  format: 'HTML' | 'TXT' | 'JSON' | 'CSV' | 'JSONL' | 'MD' | 'XLSX'
+  format: ExportFormat
   timeRange: 'all' | 'recent' | 'custom'
   customStartDate?: string
   customEndDate?: string
@@ -50,6 +54,7 @@ export interface BatchExportConfig {
   quickExport: boolean
   includeAvatars: boolean
   allowRemoteMedia: boolean
+  voiceTranscription: Exclude<VoiceMode, 'skip'>
   skipDownloadResourceTypes?: SkipDownloadResourceType[]
   keywords: string
   archiveZip: boolean
@@ -61,11 +66,11 @@ function ExportSwitch({id,title,description,checked,disabled,onChange}:{id:strin
   return <div className="flex items-center justify-between gap-6 px-5 py-4"><div className="min-w-0"><label htmlFor={id} className="block text-[13px] font-medium cursor-pointer">{title}</label><p id={id+'-description'} className="text-[12px] text-muted-foreground leading-relaxed mt-1">{description}</p></div><Switch id={id} aria-describedby={id+'-description'} checked={checked} disabled={disabled} onCheckedChange={onChange}/></div>
 }
 
-export function BatchExportDialog({ open, onOpenChange, items, initialDateRange, triggerShape, onExport }: BatchExportDialogProps) {
+export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChooseOutput, initialFilter, triggerShape, canTranscribe, onExport }: BatchExportDialogProps) {
   const didInitRef = useRef(false)
   const pathHeadingId = useId()
   const keywordsHeadingId = useId()
-  const [format, setFormat] = useState<'HTML' | 'TXT' | 'JSON' | 'CSV' | 'JSONL' | 'MD' | 'XLSX'>('HTML')
+  const [format, setFormat] = useState<ExportFormat>('HTML')
   const [timeRange, setTimeRange] = useState<'all' | 'recent' | 'custom'>('all')
   const [customStartDate, setCustomStartDate] = useState('')
   const [customEndDate, setCustomEndDate] = useState('')
@@ -73,6 +78,7 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
   const invalidDateRange = timeRange === "custom" && (!customStartDate && !customEndDate ||
     !!customStartDate && !!customEndDate && customEndDate < customStartDate)
   const [isExporting, setIsExporting] = useState(false)
+  const [choosingOutput, setChoosingOutput] = useState(false)
   
   const [itemsPage,setItemsPage]=useState(0)
   const itemPages=Math.max(1,Math.ceil(items.length/100)),itemPage=Math.min(itemsPage,itemPages-1)
@@ -83,7 +89,8 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
   const [includeAvatars, setIncludeAvatars] = useState(true)
   const [allowRemoteMedia, setAllowRemoteMedia] = useState(false)
   const [skipDownloadResourceTypes, setSkipDownloadResourceTypes] = useState<SkipDownloadResourceType[] | undefined>(undefined)
-  const [outputDir, setOutputDir] = useState('')
+  const [voiceMode,setVoiceMode] = useState<VoiceMode>('off')
+  const selectedVoice = quickExport ? 'skip' : voiceMode
   const [keywords, setKeywords] = useState('')
   const packaging=useArchivePreferences(open)
   const {zip:archiveZip,encrypt:archiveEncrypt,password:archivePassword}=packaging
@@ -92,9 +99,9 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
     if (didInitRef.current) return
     if (open) {
       setFormat('HTML')
-      setTimeRange(initialDateRange ? 'custom' : 'all')
-      setCustomStartDate(initialDateRange?.start || '')
-      setCustomEndDate(initialDateRange?.end || '')
+      setTimeRange(initialFilter?.start || initialFilter?.end ? 'custom' : 'all')
+      setCustomStartDate(initialFilter?.start || '')
+      setCustomEndDate(initialFilter?.end || '')
       setSubmitError(null)
       setIsExporting(false)
       setIncludeSystemMessages(true)
@@ -102,11 +109,11 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
       setIncludeAvatars(true)
       setAllowRemoteMedia(false)
       setSkipDownloadResourceTypes(undefined)
-      setOutputDir('')
-      setKeywords('')
+      setVoiceMode('off')
+      setKeywords(initialFilter?.query || '')
       didInitRef.current = true
     }
-  }, [open, initialDateRange])
+  }, [open, initialFilter])
 
   useEffect(() => {
     if (!open) {
@@ -117,7 +124,7 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
 
 
   const handleExport = async () => {
-    if (isExporting || invalidDateRange) return
+    if (isExporting || choosingOutput || invalidDateRange) return
     setSubmitError(null)
     setIsExporting(true)
 
@@ -125,8 +132,8 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
       format, timeRange,
       customStartDate: timeRange === 'custom' ? customStartDate : undefined,
       customEndDate: timeRange === 'custom' ? customEndDate : undefined,
-      includeSystemMessages, quickExport, includeAvatars, allowRemoteMedia: allowRemoteMedia && !quickExport,
-      skipDownloadResourceTypes: skipDownloadResourceTypes || [],
+      includeSystemMessages, quickExport, includeAvatars: format !== 'SQLite' && includeAvatars, allowRemoteMedia: allowRemoteMedia && !quickExport,
+      ...voiceExportOptions(canTranscribe || selectedVoice==='skip' ? selectedVoice : 'off', skipDownloadResourceTypes),
       keywords, archiveZip, archiveEncrypt, archivePassword:archivePassword||undefined,
     }
 
@@ -141,7 +148,7 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
   }
 
   const handleClose = async () => {
-    if (!isExporting) {
+    if (!isExporting && !choosingOutput) {
       try {
         await packaging.savePassword()
       } catch (error) {
@@ -149,6 +156,15 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
       } finally {
         onOpenChange(false)
       }
+    }
+  }
+
+  const chooseOutput = async () => {
+    setChoosingOutput(true)
+    try {
+      await onChooseOutput()
+    } finally {
+      setChoosingOutput(false)
     }
   }
 
@@ -190,28 +206,9 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
               {/* 导出格式 */}
               <section>
                 <h2 className={SECTION_TITLE}>导出格式</h2>
-                <div role="group" aria-label="导出格式" className="grid w-full max-w-xl grid-cols-[repeat(7,minmax(max-content,1fr))] gap-1 overflow-x-auto rounded-[20px] bg-black/[0.04] p-1 dark:bg-white/[0.06]">
-                  {(["HTML", "JSON", "TXT", "CSV", "JSONL", "MD", "XLSX"] as const).map((fmt) => {
-                    const active = format === fmt
-                    return (
-                      <button
-                        key={fmt}
-                        type="button"
-                        disabled={isExporting}
-                        aria-pressed={active}
-                        className={[
-                          "h-[30px] whitespace-nowrap rounded-full px-1 text-[13px] font-medium transition-colors",
-                          active
-                            ? "bg-white dark:bg-white/10 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
-                            : "text-muted-foreground hover:text-foreground"
-                        ].join(" ")}
-                        onClick={() => !isExporting && setFormat(fmt)}
-                      >
-                        {fmt}
-                      </button>
-                    )
-                  })}
-                </div>
+                <SegmentedControl<ExportFormat> label="导出格式" className="formats w-full" value={format}
+                  options={EXPORT_FORMATS.map(value=>({value,label:value}))} onChange={setFormat} disabled={isExporting}/>
+                {format==='SQLite'&&<p className="mt-2 text-xs text-muted-foreground">在 Chatlog Web 导入 chatlog.db，再按文件夹关联媒体。</p>}
               </section>
 
               {/* 时间范围 */}
@@ -228,44 +225,19 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
                   </Tooltip>
                 </h2>
                 <div className="space-y-2">
-                  <div className="inline-flex items-center flex-wrap gap-1 p-1 rounded-[20px] bg-black/[0.04] dark:bg-white/[0.06] w-fit max-w-full">
-                    {([
-                      { value: 'all', label: '全部消息' },
-                      { value: 'recent', label: '最近 3 个月' },
-                    ] as const).map((option) => {
-                      const active = timeRange === option.value
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          disabled={isExporting}
-                          aria-pressed={active}
-                          className={[
-                            "px-5 h-[30px] text-[13px] font-medium rounded-full transition-all",
-                            active
-                              ? "bg-white dark:bg-white/10 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
-                              : "text-muted-foreground hover:text-foreground"
-                          ].join(" ")}
-                          onClick={() => setTimeRange(option.value)}
-                        >
-                          {option.label}
-                        </button>
-                      )
-                    })}
-                    <DateRangePicker
-                      className="export-date-segment"
-                      triggerLabel="自定义"
-                      pressed={timeRange === 'custom'}
-                      disabled={isExporting}
-                      startTime={customStartDate}
-                      endTime={customEndDate}
-                      onChange={(start, end) => {
-                        setCustomStartDate(start)
-                        setCustomEndDate(end)
-                        setTimeRange(current => start && end ? 'custom' : current === 'custom' ? 'all' : current)
-                      }}
-                    />
-                  </div>
+                  <SegmentedControl<BatchExportConfig['timeRange']> label="时间范围" className="period" value={timeRange} onChange={setTimeRange}
+                    disabled={isExporting} options={[
+                      {value:'all',label:'全部消息'},
+                      {value:'recent',label:'最近 3 个月'},
+                      {value:'custom',trigger:pressed=><DateRangePicker
+                        triggerLabel="自定义" pressed={pressed} disabled={isExporting}
+                        startTime={customStartDate} endTime={customEndDate}
+                        onChange={(start,end)=>{
+                          setCustomStartDate(start)
+                          setCustomEndDate(end)
+                          setTimeRange(current=>start && end ? 'custom' : current==='custom' ? 'all' : current)
+                        }}/>},
+                    ]}/>
                   {timeRange === 'custom' && <p className="text-xs text-muted-foreground tabular-nums">{customStartDate.replace('T',' ') || '不限开始时间'} 至 {customEndDate.replace('T',' ') || '不限结束时间'}</p>}
                   {invalidDateRange && <p role="alert" className="text-[13px] text-red-600 dark:text-red-400">请选择有效的时间范围</p>}
                 </div>
@@ -278,12 +250,15 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
                   <ExportSwitch id="quick-export" title="快速导出（跳过全部资源）" description="保留消息与卡片信息，不复制或下载附件、缩略图和头像，不进行媒体解密与转码。" checked={quickExport} onChange={setQuickExport} disabled={isExporting}/>
                   {([
                     {type:'file', title:'仅保留文件元数据，不导出文件', description:'保留已有文件名、大小等信息，不复制或下载文档和其他文件；其他媒体按各自开关处理。'},
-                    {type:'image', title:'不导出图片和动画表情', description:'跳过图片、GIF 表情和卡片缩略图的复制、下载及解密。头像由下方开关单独控制。'},
+                    {type:'image', title:'不导出图片和动画表情', description:'跳过图片、GIF 表情和卡片缩略图的复制、下载及解密。'+(format==='SQLite'?'':'头像由下方开关单独控制。')},
                     {type:'video', title:'不导出视频', description:'不复制、下载或转码视频，减少磁盘占用；保留视频消息及已有信息。'},
-                    {type:'audio', title:'不导出语音', description:'不提取或下载语音文件，保留对应的语音消息记录。'},
                   ] as const).map(option=><ExportSwitch key={option.type} id={'skip-'+option.type} title={option.title} description={option.description} checked={quickExport || !!skipDownloadResourceTypes?.includes(option.type)} disabled={isExporting || quickExport} onChange={enabled=>setSkipDownloadResourceTypes(current=>toggleSkipResourceType(current,option.type,enabled))}/>)}
-                  <ExportSwitch id="include-avatars" title="导出头像" description="将可用头像一起保存到归档中；关闭后使用姓名首字作为占位。" checked={includeAvatars && !quickExport} onChange={setIncludeAvatars} disabled={isExporting || quickExport}/>
-                  <ExportSwitch id="allow-remote-media" title="联网补下载附件" description="默认读取本机已有资源。开启后，可尝试下载仍有有效链接的附件和头像。" checked={allowRemoteMedia && !quickExport} onChange={setAllowRemoteMedia} disabled={isExporting || quickExport}/>
+                  {!canTranscribe&&<ExportSwitch id="skip-audio" title="不导出语音" description="不提取或下载语音文件，保留对应的语音消息记录。" checked={selectedVoice==='skip'} disabled={isExporting||quickExport} onChange={skip=>setVoiceMode(skip?'skip':'off')}/>}
+                  {format!=='SQLite'&&<ExportSwitch id="include-avatars" title="导出头像" description="将可用头像一起保存到归档中；关闭后使用姓名首字作为占位。" checked={includeAvatars && !quickExport} onChange={setIncludeAvatars} disabled={isExporting || quickExport}/>}
+                  <ExportSwitch id="allow-remote-media" title="联网补下载附件" description={format==='SQLite'?'默认读取本机已有资源。开启后，可尝试下载仍有有效链接的附件。':'默认读取本机已有资源。开启后，可尝试下载仍有有效链接的附件和头像。'} checked={allowRemoteMedia && !quickExport} onChange={setAllowRemoteMedia} disabled={isExporting || quickExport}/>
+                  {canTranscribe&&<div className="space-y-2 px-5 py-4">
+                    <VoiceExportOptions value={selectedVoice} onChange={setVoiceMode} disabled={isExporting} quick={quickExport}/>
+                  </div>}
                 </div>
               </section>
 
@@ -292,7 +267,7 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
                   <h2 id={pathHeadingId} className={SECTION_TITLE}>导出路径</h2>
                   <div className="flex gap-2">
                     <Input aria-labelledby={pathHeadingId} placeholder="使用设置中的导出目录，可点击右侧文件夹更改" value={outputDir} readOnly disabled={isExporting} className={PILL_INPUT + " flex-1"} />
-                    <Button variant="outline" size="icon" disabled={isExporting} className="rounded-full shrink-0" title="选择文件夹" onClick={async () => { const result = await call("choose_output"); if (!result.cancelled) setOutputDir(result.export_dir) }}><FolderOpen className="w-4 h-4" /></Button>
+                    <Button variant="outline" size="icon" disabled={isExporting || choosingOutput} className="rounded-full shrink-0" title="选择文件夹" onClick={chooseOutput}><FolderOpen className="w-4 h-4" /></Button>
                   </div>
                 </section>
 
@@ -314,10 +289,10 @@ export function BatchExportDialog({ open, onOpenChange, items, initialDateRange,
             <span className="text-foreground">{isExporting ? '正在创建导出任务…' : `配置就绪，将导出 ${items.length} 个会话`}</span>
           </div>
           <div className="flex items-center gap-3">
-            <Button variant="outline" onClick={handleClose} disabled={isExporting} className="rounded-full text-[13px] h-8">
+            <Button variant="outline" onClick={handleClose} disabled={isExporting || choosingOutput} className="rounded-full text-[13px] h-8">
               取消
             </Button>
-            <Button onClick={handleExport} disabled={!packaging.loaded || !items.length || isExporting || invalidDateRange} className="rounded-full text-[13px] h-8 px-6 bg-primary text-primary-foreground hover:bg-primary/90">
+            <Button onClick={handleExport} disabled={!packaging.loaded || !items.length || isExporting || choosingOutput || invalidDateRange} className="rounded-full text-[13px] h-8 px-6 bg-primary text-primary-foreground hover:bg-primary/90">
               {isExporting ? '正在创建任务…' : '开始批量导出'}
             </Button>
           </div>

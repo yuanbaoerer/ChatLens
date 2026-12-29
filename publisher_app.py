@@ -9,6 +9,7 @@ from pathlib import Path
 
 import webview
 from core.publisher_service import PublisherService
+from core.publisher_plugins import READ_ONLY
 from core.online_protocol import web_url
 from core.publisher_startup import StartupGuard
 
@@ -26,7 +27,7 @@ class Api:
         try:
             if not isinstance(action,str) or not isinstance(payload or {},dict):raise ValueError('请求无效。')
             payload=payload or {}
-            if self._verification and action=='publisher_start':raise ValueError('运行验证期间不执行发布或删除。')
+            if self._verification and action=='publisher_start' and payload.get('kind') not in READ_ONLY:raise ValueError('运行验证期间不执行发布或删除。')
             if len(json.dumps(payload,ensure_ascii=False))>180000:raise ValueError('请求过大。')
             service=self._service;window=self._window
             if action.startswith('window_'):
@@ -56,7 +57,13 @@ class Api:
                 result={'ok':True}
             elif action=='publisher_save_editor':result=service.save_editor(payload)
             elif action=='publisher_check':result=service.check()
-            elif action=='publisher_start':result=service.start(payload)
+            elif action=='publisher_start':
+                if payload.get('kind') == 'official_publish':
+                    chosen = window.create_file_dialog(webview.FileDialog.OPEN, file_types=('插件包 (*.zip)',))
+                    if not chosen:
+                        return {'result': service.status()}
+                    payload = dict(payload, path=chosen[0])
+                result=service.start(payload)
             elif action=='publisher_inspect':result=service.inspect_retired(payload.get('id'))
             elif action=='publisher_theme':
                 result=service.set_theme(payload.get('theme'))

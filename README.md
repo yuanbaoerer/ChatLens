@@ -8,7 +8,7 @@
 
 [![系统](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-8771cf?labelColor=282333&style=flat-square)](docs/usage.md)
 [![许可证](https://img.shields.io/badge/license-GPL--3.0-8771cf?labelColor=282333&style=flat-square)](LICENSE)
-[![上游基线](https://img.shields.io/badge/upstream-Moect%201.4.0-8771cf?labelColor=282333&style=flat-square)](https://github.com/mofan6/Moect)
+[![上游基线](https://img.shields.io/badge/upstream-Moect%202.1.1-8771cf?labelColor=282333&style=flat-square)](https://github.com/mofan6/Moect/tree/v2.1.1)
 
 ---
 
@@ -20,7 +20,7 @@
 | **火星群友榜与 4 风格有据打趣** | 汇总群内高频复读排行与代表证据，支持 **温和调侃**、**火星救援播报**、**群聊颁奖词**、**鲁迅文风** 四种打趣风格；严格基于真实统计与 `u_<12hex>` 化名核验数字事实，杜绝捏造引用，并在本地缓存支持免重跑切换风格。 |
 | **可选 AI 与语义引擎配置** | 在“设置 → AI 模型与语义引擎”中可独立配置 **LLM 生成模型**（支持 `opencode-go`、`opencode-zen`、`openai-compatible`）与 **Jev 语义判定引擎**；自动规范化 Endpoint 短路径、为 `opencode-*` 自动生成并携带 `x-opencode-session` 请求头，支持推荐模型清单、实时 `/models` 拉取与保存前连接探测。 |
 | **脱敏导出、PNG 海报与保留控制** | 支持离线渲染 `1080px` 宽 **PNG 总结海报长图**（跟随桌面浅/深色模式、8 种强调色、选中打趣卡片与至多 3 条已选脱敏摘录），以及脱敏 **HTML / JSON** 导出（默认将内部化名脱敏为 `member_#N`）；支持分析历史保留策略设置与手工清理。 |
-| **保留 Moect 1.4.0 基础能力** | 延续微信 4.x 只读会话连接、朋友圈、收藏表情与微信收藏的本地浏览及 7 种格式导出，支持深浅色外观、8 种强调色、磨砂弹窗与鸿蒙字体；同时支持加载已授权的离线 JSONL / SQLite 导出副本。 |
+| **保留 Moect 2.1.1 基础能力** | 延续微信 4.x 只读会话连接、朋友圈（支持按月查看图片状态）、收藏表情与微信收藏的本地浏览及 8 种格式导出（新增 SQLite）；同步上游 HTML/JSON/JSONL 增量更新与附件补导、多层合并转发修复、导出 HTML 宽屏自适应侧栏、会话隐藏列表、插件与内置个人/双人年报、语音转文字、本地只读 MCP 接入及启动加载页等能力（见 [2.1.1 更新说明](docs/release-2.1.1.md)）。 |
 
 > 无模型或离线环境下，确定性检测器、统计图表、证据钻取与脱敏 HTML / JSON / PNG 基础导出仍可独立完整使用。
 
@@ -73,15 +73,15 @@ WSL2 + Windows 混合开发与测试分工说明见 [混合开发环境指南](d
 - `analytics/`：ChatLens 跨平台分析核心、检测器、聚类、模型 Provider 适配、配置存储、桌面桥接与海报渲染
 - `frontend/`、`ui-qce/`：桌面端 React + TypeScript 源码及预编译界面资源
 - `wx4/`、`core/`、`ui/`：上游 Moect 微信读取、媒体解码与归档模块（尽量保持上游边界以方便持续同步）
-- `scripts/`：构建、打包与 Windows 验收脚本
+- `scripts/`：构建、打包（含 `scripts/windows.spec`）与 Windows 验收脚本
 - `docs/chatlens/`：ChatLens 设计契约、路线图、上游同步策略（[11-upstream-strategy.md](docs/chatlens/11-upstream-strategy.md)）与 Windows 验收文档
-- `docs/usage.md`、`docs/build.md`：上游 Moect 基础操作与构建说明
+- `docs/usage.md`、`docs/build.md`、`docs/mcp.md`、`docs/plugins.md`：上游 Moect 基础操作、构建、MCP 接入与插件说明
 
 ---
 
 ## 上游致谢与许可证
 
-本项目依据 **[GNU GPL v3.0](LICENSE)** 开源发布，是基于 **[mofan6/Moect](https://github.com/mofan6/Moect)**（当前已同步至 `1.4.0`）的独立二次开发分支（Fork）。
+本项目依据 **[GNU GPL v3.0](LICENSE)** 开源发布，是基于 **[mofan6/Moect](https://github.com/mofan6/Moect)**（当前已同步至 `2.1.1`，`b5c6e15`）的独立二次开发分支（Fork）。
 
 ChatLens 是独立个人维护的衍生项目，与上游 Moect、微信、腾讯及相关开源项目均不存在官方隶属或授权关系。上游与第三方组件的原始著作权及许可证声明完整保留于：
 

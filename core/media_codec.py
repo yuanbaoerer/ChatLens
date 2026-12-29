@@ -155,7 +155,7 @@ class ImageKeys:
     def __init__(self,data,cancel,codec=None,progress=None):
         self.cancel=cancel;self.keys=[];self.xor=None;self.scanned=set()
         self.codec=codec or MediaCodec(cancel);self.progress=progress or (lambda _:None)
-        self.scan_remaining=70.;self.rendered=None;self.reason='';self.diagnostics={};self.xor_votes={}
+        self.scan_remaining=90.;self.rendered=None;self.reason='';self.diagnostics={};self.xor_votes={}
         self.account=Path(data.account_dir());self.wxid=data.wxid;self.xor_search_keys=None
         identity=hashlib.sha256((str(Path(data.account_dir()).resolve())+'\0'+data.wxid).encode()).hexdigest()
         self.path=Path(getattr(data,'cache_root',None) or app_data_root())/'media-cache'/identity/'image-keys.json'
@@ -307,6 +307,7 @@ class ImageKeys:
         if not lay:self.reason='invalid_dat_layout';return None
         if raw.startswith(SIG_V1):keys=[V1_KEY]
         matching=[key for key in keys if decrypt_dat_prefix(raw,key) is not None]
+        scan_diag={}
         if raw.startswith(SIG_V2) and not matching:
             signature=lay[0][:16]
             if signature not in self.scanned and len(self.scanned)<3 and self.scan_remaining>0:
@@ -314,7 +315,7 @@ class ImageKeys:
                 self.progress('正在重新获取并严格校验微信图片密钥…')
                 started=time.monotonic()
                 paths = tuple(islice(paths, 40))
-                recovered=find_dat_aes_key(str(source),cancel=self.cancel,timeout=min(35,self.scan_remaining),sample_paths=paths,wxid=self.wxid)
+                recovered=find_dat_aes_key(str(source),cancel=self.cancel,timeout=min(45,self.scan_remaining),sample_paths=paths,diagnostics=scan_diag,wxid=self.wxid)
                 self.scan_remaining-=time.monotonic()-started
                 if recovered:
                     if decrypt_dat_prefix(raw, recovered) is not None:
@@ -331,7 +332,11 @@ class ImageKeys:
                                 break
         self.diagnostics={'format':'v2' if raw.startswith(SIG_V2) else 'v1',
             'aes_verified':bool(matching),'xor_required':bool(lay[2])}
-        if not matching:self.reason='aes_key_unavailable';return None
+        if not matching:
+            for field in ('processes_found','processes_readable','account_strings','account_objects','timed_out'):
+                if field in scan_diag:
+                    self.diagnostics[field]=scan_diag[field]
+            self.reason='aes_key_unavailable';return None
         for key in matching:self._remember(key,raw)
         # Determine the account XOR independently. WXGF and WebP files cannot
         # reliably yield it themselves, whereas cached JPEG/PNG samples can.
